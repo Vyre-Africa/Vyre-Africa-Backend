@@ -1,0 +1,479 @@
+// src/payouts/providers/kora/conversion.ts
+//
+// Kora's currency conversion. Quote, execute, look up.
+//
+// ── Status of what is in here ───────────────────────────────────────
+//
+// Written from Kora's documentation, NOT yet measured. That distinction
+// matters more than usual with this provider: their docs have been wrong
+// three times already on the payout side — about where
+// `address_information` nests, about `intermediary_routing_number` being
+// required, and about `amount` being a number when a numeric string is
+// what the API accepts.
+//
+// So every unverified assumption below is marked UNVERIFIED with what the
+// probe should check. Nothing here should be trusted into production before
+// `kora-payout-probe --convert` has been run from a whitelisted machine.
+//
+// ── Four endpoints ──────────────────────────────────────────────────
+//
+//   POST /api/v1/conversions/rates    quote. NON-MUTATING.
+//   POST /api/v1/conversions/         execute. MOVES MONEY.
+//   GET  /api/v1/conversions/:ref     one conversion
+//   GET  /api/v1/conversions/         history, paged
+//
+// The split is the important part: the quote is free and repeatable, the
+// execute is neither.
+
+import {
+    type ConversionQuote,
+    type ConversionResult,
+    type ConversionStatus,
+    type Money,
+} from '../../core/conversion';
+import { PayoutError } from '../../core/errors';
+import clog from '../../core/log';
+import { koraRequest } from './client';
+
+const RATES_PATH = '/api/v1/conversions/rates';
+const CONVERSIONS_PATH = '/api/v1/conversions';
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Wire shapes
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * The rate response's `data`.
+ *
+ * Documented as "reference, rate, expiry_in_seconds and other details" —
+ * so the three named fields are the contract and everything else is
+ * whatever Kora adds. Optional fields below are read defensively because
+ * "and other details" is not a schema.
+ */
+interface KoraRateData {
+    /**
+     * UNVERIFIED: whether this ECHOES the reference we sent or is a new
+     * value Kora minted.
+     *
+     * It decides whether we own the handle or merely receive it, and
+     * therefore whether we can reconcile a timed-out execute against
+     * something we recorded beforehand. Read from the response either way,
+     * which is correct in both cases — but if Kora echoes ours, the service
+     * layer can record it BEFORE calling and that is strictly safer.
+     */
+    reference?: string;
+    rate?: number | string;
+    expiry_in_seconds?: number | string;
+
+    /** Sometimes present; never relied on. Computed locally instead. */
+    amount?: number | string;
+    converted_amount?: number | string;
+    from_currency?: string;
+    to_currency?: string;
+}
+
+/** The execute response's `data`. */
+interface KoraConversionData {
+    reference?: string;
+    converted_amount?: number | string;
+    exchange_rate?: number | string;
+    status?: string;
+    amount?: number | string;
+    from_currency?: string;
+    to_currency?: string;
+    message?: string;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Coercion
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Whatever Kora sent, as a decimal string.
+ *
+ * Numbers are stringified rather than arithmetic'd. The card module's fee
+ * handling learned this: a rate arriving as 1538.4615384615386 must be
+ * carried as those digits and not rounded on the way through, because the
+ * rounding decision belongs to whoever displays or reconciles it, not to
+ * the transport.
+ */
+function decimal(value: unknown): string | null {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+    return null;
+}
+
+function seconds(value: unknown): number | null {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim()) {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : null;
+    }
+    return null;
+}
+
+function toConversionStatus(raw: unknown): ConversionStatus {
+    const s = String(raw ?? '').toLowerCase();
+    if (!s) {
+        /**
+         * No status field at all most likely means it completed — the
+         * documented response names converted_amount and exchange_rate and
+         * no status — but "probably succeeded" is not a thing to record
+         * about money.
+         *
+         * UNKNOWN forces the caller to confirm rather than assume, and the
+         * probe settles whether a status is actually returned.
+         */
+        return 'UNKNOWN';
+    }
+    if (['success', 'successful', 'completed', 'complete'].includes(s)) return 'SUCCESS';
+    if (['processing', 'pending', 'in_progress'].includes(s)) return 'PROCESSING';
+    if (['failed', 'failure', 'declined', 'reversed'].includes(s)) return 'FAILED';
+    return 'UNKNOWN';
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Quote
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * What Kora would give us, and for how long. NON-MUTATING.
+ *
+ * Safe to call speculatively — to fill in a form, to check a corridor, to
+ * re-quote after an expiry. That is also why the probe can exercise this
+ * one for real while the execute call has to be kept inert.
+ */
+export interface QuoteOptions {
+    /**
+     * Our own reference for this quote. Worth passing.
+     *
+     * Kora's rate request takes a reference of ours and the rate response
+     * returns one. If the response ECHOES what we sent, then supplying it
+     * means we can write it to the ledger BEFORE calling — which is the
+     * only thing that makes a timed-out execute recoverable, since the
+     * execute call carries no idempotency key of its own.
+     *
+     * So the caller gets to choose it rather than having one generated here
+     * where nothing can record it.
+     */
+    reference?: string;
+
+    /**
+     * Which key. UNPINNED — default 'secret', and that is a guess.
+     *
+     * Kora uses two keys and they fail identically from outside. Measured:
+     * every `/api/v1/misc/*` endpoint wants the PUBLIC key and rejects the
+     * secret with "Invalid authentication token". `/conversions/rates` is
+     * not under /misc/, so secret is the reasonable default — but Kora's own
+     * code sample for this endpoint is a browser `fetch` with no
+     * Authorization header at all, which is the shape of a call meant for
+     * the publishable key.
+     *
+     * The sample cannot be complete, since no key would authenticate
+     * nothing. Rather than read tea leaves, the first-conversion script
+     * tries both on the dry run and reports which works. Pin it here
+     * afterwards and delete this note.
+     */
+    auth?: 'secret' | 'public';
+
+    /**
+     * Send `amount` as a JSON number instead of a decimal string.
+     * UNPINNED — default false, i.e. a string.
+     *
+     * Their docs type it `number` and their sample sends `10`. But disburse
+     * is also documented `number` and accepts a numeric string — proved by
+     * sending "abc" and getting "must be a number" back while "9516251"
+     * passed — so the documented type is not decisive for this provider.
+     *
+     * A string is the safer default: it cannot lose precision in transit.
+     * In practice the risk on the AMOUNT is small, since amounts are short
+     * clean decimals; the precision that matters is the RATE, which comes
+     * back from Kora and is read as a string regardless. So if the string
+     * is refused, switching this costs nothing real.
+     */
+    amountAsNumber?: boolean;
+}
+
+export async function quoteConversion(
+    from: Money,
+    toCurrency: string,
+    opts: QuoteOptions = {},
+): Promise<ConversionQuote> {
+    const fromCurrency = from.currency.toUpperCase();
+    const to = toCurrency.toUpperCase();
+
+    if (fromCurrency === to) {
+        /**
+         * Caught locally. Kora may well accept it and return a rate of 1,
+         * which would be a conversion that costs a round trip and achieves
+         * nothing — and more importantly would let a bug upstream silently
+         * "convert" NGN to NGN all day without anyone noticing.
+         */
+        throw new PayoutError('INVALID_REQUEST', `Cannot convert ${fromCurrency} to itself.`);
+    }
+
+    if (!decimal(from.amount)) {
+        throw new PayoutError('INVALID_REQUEST', `The amount to convert must be a decimal value, got "${from.amount}".`);
+    }
+
+    /**
+     * Two things on this request are UNPINNED and both are settled by the
+     * first-conversion script's dry run: which key it wants, and whether
+     * `amount` may be a string. See QuoteOptions above for the evidence on
+     * each. The defaults are the safer guess, not a measurement.
+     */
+    const data = await koraRequest<KoraRateData>({
+        method: 'POST',
+        path: RATES_PATH,
+        auth: opts.auth ?? 'secret',
+        operation: 'quoteConversion',
+        body: {
+            from_currency: fromCurrency,
+            to_currency: to,
+            amount: opts.amountAsNumber ? Number(from.amount) : from.amount,
+            /**
+             * Documented as "a string to reference this user... a customer
+             * ID, a session ID, or similar". So it is OURS to choose and is
+             * for reconciliation, not idempotency — a rate quote moves no
+             * money, so there is nothing to make idempotent.
+             */
+            reference: opts.reference ?? `vyre-rate-${Date.now()}`,
+        },
+    });
+
+    const rate = decimal(data.rate);
+    const expiry = seconds(data.expiry_in_seconds);
+    const rateReference = typeof data.reference === 'string' ? data.reference.trim() : '';
+
+    /**
+     * ── Each of these three is fatal, and separately ──────────────────
+     *
+     * A quote without a rate cannot be shown. One without a reference
+     * cannot be executed. One without an expiry cannot be checked before
+     * executing, which would mean executing a possibly-dead rate and
+     * reading the failure — on a call that moves money.
+     *
+     * So this does not fall back to a default expiry. A guessed 30 seconds
+     * that is really 10 would produce intermittent failures that look like
+     * a Kora problem.
+     */
+    if (!rateReference) {
+        throw new PayoutError('PROVIDER_PATH', 'Kora returned a conversion rate with no reference to execute against.', {
+            detail: `data keys: ${Object.keys(data).join(', ') || 'none'}`,
+        });
+    }
+    if (!rate) {
+        throw new PayoutError('PROVIDER_PATH', 'Kora returned a conversion quote with no rate.', {
+            detail: `data keys: ${Object.keys(data).join(', ') || 'none'}`,
+        });
+    }
+    if (expiry === null) {
+        throw new PayoutError('PROVIDER_PATH', 'Kora returned a conversion rate with no expiry_in_seconds.', {
+            detail: `data keys: ${Object.keys(data).join(', ') || 'none'}`,
+        });
+    }
+
+    /**
+     * What arrives, preferring Kora's own figure over our arithmetic.
+     *
+     * amount × rate is only correct if there is no fee and no rounding rule
+     * inside the rate, and the payout side already showed Kora applying a
+     * charge that initiation did not mention — ₦50.00 quoted, ₦53.75
+     * settled, the difference being 7.5% VAT. So a computed figure is a
+     * fallback for display, flagged as such, never a reconciliation input.
+     */
+    const converted = decimal(data.converted_amount) ?? decimalMultiply(from.amount, rate);
+
+    return {
+        rateReference,
+        rate,
+        from: { amount: from.amount, currency: fromCurrency },
+        to: { amount: converted, currency: to },
+        expiresInSeconds: expiry,
+        // Locally computed: a duration plus our clock, rather than
+        // reconciling a provider timestamp's timezone.
+        expiresAt: new Date(Date.now() + expiry * 1000),
+    };
+}
+
+/**
+ * Decimal multiply via integers, for the display fallback only.
+ *
+ * Not Number(a) * Number(b): 0.1 × 3 is 0.30000000000000004 in binary
+ * floating point, and a figure shown to a user converting their money
+ * should not have that in it. Still only a fallback — Kora's own
+ * converted_amount wins whenever it is present.
+ */
+export function decimalMultiply(a: string, b: string): string {
+    const [ai, af = ''] = a.split('.');
+    const [bi, bf = ''] = b.split('.');
+    const scale = af.length + bf.length;
+    const product = BigInt(`${ai}${af}` || '0') * BigInt(`${bi}${bf}` || '0');
+
+    if (scale === 0) return product.toString();
+
+    const digits = product.toString().padStart(scale + 1, '0');
+    const whole = digits.slice(0, digits.length - scale);
+    const frac = digits.slice(digits.length - scale).replace(/0+$/, '');
+    return frac ? `${whole}.${frac}` : whole;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Execute
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Move the money. MUTATING, and NOT safely retryable.
+ *
+ * ── Read this before calling it from anywhere ─────────────────────────
+ *
+ * Kora's execute body is rate_reference, amount, from_currency,
+ * to_currency, customer_name, customer_email, narration. There is NO
+ * reference of our own in it — no idempotency key we control.
+ *
+ * So a request that times out may have converted. Resending it may convert
+ * twice, and a double conversion is quieter than a double payout: there is
+ * no recipient to call and complain, it surfaces weeks later as a balance
+ * nobody can account for.
+ *
+ * This function therefore never retries, and a caller must treat a timeout
+ * as UNKNOWN and reconcile with `fetchConversion()` rather than resend.
+ *
+ * Whether re-posting the same rate_reference is refused — which would make
+ * the quote itself the idempotency key, and would be the sane design — is
+ * UNVERIFIED and is the most important question the probe answers.
+ */
+export async function executeConversion(
+    quote: ConversionQuote,
+    customer: { name: string; email?: string },
+    narration?: string,
+): Promise<ConversionResult> {
+    if (!quote.rateReference) {
+        throw new PayoutError('INVALID_REQUEST', 'Cannot execute a conversion without a rate reference.');
+    }
+
+    /**
+     * ── Expiry is checked HERE, not left to Kora ──────────────────────
+     *
+     * An expired rate is a round trip on a money-moving endpoint to learn
+     * something we already knew, and — worse — a stale quote whose expiry
+     * Kora has decided to honour loosely would convert at a rate the user
+     * was not shown.
+     *
+     * No grace window. A quote that has run out is re-quoted, which costs
+     * one free non-mutating call.
+     */
+    if (quote.expiresAt.getTime() <= Date.now()) {
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            'This exchange rate has expired. Fetch a fresh rate and try again.',
+            {
+                detail:
+                    `rate ${quote.rate} for ${quote.from.currency}->${quote.to.currency} ` +
+                    `expired at ${quote.expiresAt.toISOString()}`,
+            },
+        );
+    }
+
+    clog.info('Executing currency conversion', {
+        rateReference: quote.rateReference,
+        from: quote.from.currency,
+        to: quote.to.currency,
+        amount: quote.from.amount,
+        rate: quote.rate,
+        expiresInMs: quote.expiresAt.getTime() - Date.now(),
+    });
+
+    const data = await koraRequest<KoraConversionData>({
+        method: 'POST',
+        path: `${CONVERSIONS_PATH}/`,
+        auth: 'secret',
+        operation: 'executeConversion',
+        body: {
+            rate_reference: quote.rateReference,
+            amount: quote.from.amount,
+            from_currency: quote.from.currency,
+            to_currency: quote.to.currency,
+            customer_name: customer.name,
+            ...(customer.email ? { customer_email: customer.email } : {}),
+            ...(narration ? { narration } : {}),
+        },
+    });
+
+    return fromWire(data, quote.from, quote.to.currency);
+}
+
+function fromWire(data: KoraConversionData, from: Money, toCurrency: string): ConversionResult {
+    return {
+        reference: typeof data.reference === 'string' ? data.reference : null,
+        status: toConversionStatus(data.status),
+        convertedAmount: decimal(data.converted_amount),
+        rate: decimal(data.exchange_rate),
+        from,
+        toCurrency,
+        message: typeof data.message === 'string' ? data.message : null,
+    };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Look up
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * One conversion, or null when Kora has no record of that reference.
+ *
+ * The reconciliation path for a timed-out execute, so the absence has to
+ * be a DEFINITE absence: a 404 means no such conversion, and anything else
+ * throws. A 401 is not evidence that a conversion did not happen, and
+ * treating it as one is how a converted balance gets converted again.
+ *
+ * UNVERIFIED which reference this takes — the rate's, or one minted by the
+ * execute response. The payout side had exactly this confusion: a status
+ * path was claimed to take Kora's id, from a single 404 observed before any
+ * transfer existed, when it in fact takes ours. The probe checks both.
+ */
+export async function fetchConversion(reference: string): Promise<ConversionResult | null> {
+    try {
+        const data = await koraRequest<KoraConversionData>({
+            method: 'GET',
+            path: `${CONVERSIONS_PATH}/${encodeURIComponent(reference)}`,
+            auth: 'secret',
+            operation: 'fetchConversion',
+        });
+
+        return fromWire(
+            data,
+            {
+                amount: decimal(data.amount) ?? '0',
+                currency: (data.from_currency ?? '').toUpperCase(),
+            },
+            (data.to_currency ?? '').toUpperCase(),
+        );
+    } catch (e) {
+        if (e instanceof PayoutError && e.code === 'NOT_FOUND_AT_PROVIDER') return null;
+        throw e;
+    }
+}
+
+/**
+ * Conversion history, paged.
+ *
+ * Returned as `unknown` on purpose: the documented shape is
+ * `data.history` as "a list of balance history records", which does not
+ * describe the records. Typing it from that sentence would be inventing a
+ * contract. The probe prints a real page and the type comes from that.
+ */
+export function listConversions(opts: { page?: number; limit?: number; dateFrom?: string; dateTo?: string } = {}): Promise<unknown> {
+    const q = new URLSearchParams();
+    q.set('page', String(opts.page ?? 1));
+    q.set('limit', String(opts.limit ?? 10));
+    if (opts.dateFrom) q.set('date_from', opts.dateFrom);
+    if (opts.dateTo) q.set('date_to', opts.dateTo);
+
+    return koraRequest<unknown>({
+        method: 'GET',
+        path: `${CONVERSIONS_PATH}/?${q.toString()}`,
+        auth: 'secret',
+        operation: 'listConversions',
+    });
+}

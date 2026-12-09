@@ -1,0 +1,195 @@
+// src/payouts/config/payouts.config.ts
+//
+// WHICH CURRENCIES ARE LIVE, AND WHO PAYS THEM OUT.
+//
+// This is the file to edit when enabling a currency or moving a corridor
+// between providers. It replaces the PAYOUT_ROUTES env string, which did not
+// survive contact with more than a handful of currencies.
+//
+// ── Why a typed file and not env or a database ───────────────────────
+//
+// Env:      a thirty-currency route string is unreadable, unreviewable and
+//           a typo in it fails silently. It is still the right place for
+//           the two OVERRIDES below, because those are operational and must
+//           not need a deploy.
+//
+// Database: the right answer eventually, and it needs an admin screen
+//           nobody has built. Until then a table is config you cannot
+//           review in a pull request, cannot see the history of, and can
+//           change by accident with a SQL client.
+//
+// A typed file gets reviewed, gets a commit message, and — because every
+// key is checked against the catalogue — makes `NGM` a compile error rather
+// than a currency that quietly never routes.
+//
+// The cost is that a change needs a deploy. That cost is paid off by
+// PAYOUT_DISABLED, which turns a currency off from env in seconds, because
+// a kill switch is the one thing that genuinely cannot wait.
+//
+// ── Enabling a currency: the checklist ───────────────────────────────
+//
+//   1. It is in core/currencies.ts.
+//   2. A provider's adapter declares the currency AND the kind in
+//      `supports` — measured against the live API, not read from docs.
+//   3. A real payout has gone through it, and the adapter's `proven` list
+//      says so. If not, enable it knowing the first customer payout is the
+//      test.
+//   4. There is float in that currency. A payout spends the pot in the
+//      destination currency — Kora's conversion is a separate step that
+//      refills that pot, not something the payout call does — so an
+//      enabled currency with an empty pot fails after the user has been
+//      told it would work.
+//   5. Flip `enabled` here.
+//
+// Step 4 is the one that gets forgotten. `auditRoutes()` cannot check it,
+// because a balance at boot says nothing about a balance at 3pm.
+
+import type { CurrencyCode, DestinationKind } from '../core/currencies';
+import type { ProviderName } from '../core/port';
+
+/**
+ * Who serves a currency.
+ *
+ * A bare name covers every destination kind. An object assigns per kind,
+ * which is the case that matters as providers specialise: one may be strong
+ * on Nigerian bank transfers and another on East African mobile money, and
+ * forcing one provider per currency would mean picking the weaker rail for
+ * one of them.
+ *
+ * A kind missing from the object is NOT served — not "served by someone
+ * else". Omission is a refusal, so a half-filled object cannot leak a
+ * payout to a provider nobody chose for it.
+ */
+export type Route = ProviderName | Partial<Record<DestinationKind, ProviderName>>;
+
+export interface CurrencyPayoutConfig {
+    /**
+     * Whether payouts in this currency are live.
+     *
+     * Deliberately separate from `route`, so a currency can be fully
+     * configured and switched off — which is the state you want when a
+     * provider is misbehaving, and the state you want while a corridor is
+     * built but untested.
+     *
+     * `false` surfaces to the user as "not available yet", which the app
+     * can show as coming soon rather than hiding the currency entirely.
+     */
+    enabled: boolean;
+    route: Route;
+    /**
+     * Optional ceiling per payout, in major units as a decimal string.
+     *
+     * Worth setting on a corridor that has never carried money. The first
+     * live payout through Kora was deliberately capped at ₦2,000 in the
+     * script for the same reason: a schema that validates is not a corridor
+     * that works, and the difference is cheaper to learn at ₦2,000.
+     */
+    maxPerPayout?: string;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The table
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * `Partial` because a currency may be catalogued and not yet configured.
+ * Absent means unavailable, same as `enabled: false`, but it reads as "no
+ * decision taken" rather than "decided against".
+ */
+export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> = {
+    /* ── LIVE ─────────────────────────────────────────────────────── */
+
+    /**
+     * The only proven corridor. A real ₦100 reached a Kuda account, and the
+     * fee settled at ₦53.75 against a quote of ₦50.00.
+     */
+    NGN: {
+        enabled: true,
+        route: { bank: 'kora' },
+    },
+
+    /* ── CONFIGURED, NOT YET LIVE ─────────────────────────────────── */
+    //
+    // Kora's Payout API supports exactly four corridors: NGN bank, KES
+    // mobile money, ZAR bank, GHS mobile money. The three below are the
+    // other three. None has moved money, so enabling any of them makes the
+    // first customer payout the test — hence a ceiling on each.
+
+    /**
+     * Mobile money ONLY. Kora does not serve GHS to a bank account.
+     *
+     * An earlier version of this table routed GHS bank to Kora as well,
+     * because the validator accepted that pairing. It is not a corridor —
+     * see the retraction note in the adapter.
+     *
+     * The payload needs only `mobile_number`: no operator field, Kora
+     * routes from the number.
+     */
+    GHS: {
+        enabled: false,
+        route: { mobileMoney: 'kora' },
+        maxPerPayout: '500',
+    },
+
+    /** Mobile money only. M-Pesa is the rail that matters here regardless. */
+    KES: {
+        enabled: false,
+        route: { mobileMoney: 'kora' },
+        maxPerPayout: '5000',
+    },
+
+    /**
+     * Documented by Kora and NOT measured at all — no probe has touched
+     * this corridor, so its field set is unknown. NGN needs
+     * { bank, account }; USD needed ten fields plus a full address. ZAR
+     * could be either.
+     *
+     * So before enabling: probe a ZAR bank destination and find out what it
+     * asks for, because the payout form depends on the answer.
+     */
+    ZAR: {
+        enabled: false,
+        route: { bank: 'kora' },
+        maxPerPayout: '200',
+    },
+
+    /* ── CATALOGUED, NO PROVIDER YET ──────────────────────────────── */
+    //
+    // Left out of this table on purpose rather than listed with a route
+    // nobody can serve. Yellow Card is the expected answer for most of
+    // them; adding one is an entry here once its adapter declares it.
+    //
+    //   West:      XOF
+    //   East:      UGX, TZS, RWF, ETB
+    //   Southern:  ZMW, MWK, BWP
+    //   North:     EGP, MAD
+    //   Central:   XAF
+    //   Diaspora:  USD, GBP, EUR, CAD
+    //
+    // USD sits here rather than above deliberately. Kora's validator has a
+    // complete USD bank schema and Kora's Payout API does not list USD, so
+    // a route to Kora for USD would pass every local check and then fail at
+    // the API — exactly the mistake the adapter's retraction note
+    // describes.
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Env overrides — operational, no deploy
+   ═══════════════════════════════════════════════════════════════════════ */
+//
+// Both are EXCEPTIONS and both are logged loudly at boot, because an
+// override that outlives the incident it was created for becomes a mystery.
+// If one has been in place long enough to be normal, it belongs in the
+// table above.
+//
+//   PAYOUT_DISABLED="KES,GHS"
+//       Turns currencies off whatever the table says. The kill switch —
+//       a provider having a bad hour, which is why Nuvion is being removed.
+//       Cannot turn anything ON: enabling needs the checklist above, and a
+//       thing you can enable by env is a thing you can enable by accident.
+//
+//   PAYOUT_ROUTE_OVERRIDES="KES:mobileMoney=yellowcard,GHS=yellowcard"
+//       Re-points a corridor. Same syntax as the table: a bare provider
+//       covers every kind, `CURRENCY:kind=provider` one kind. Still checked
+//       against the provider's declared capabilities, so this cannot route
+//       a currency to a provider that does not claim it.

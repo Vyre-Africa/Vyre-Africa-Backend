@@ -27,6 +27,7 @@ import { validateTreasuryMap } from '../config/nuvionTreasury.config';
 import { collectPushReceipts } from '../services/push.service';
 import logger from '../config/logger';
 import liveActivityService from '../services/liveActivity.service';
+import { CARD_WEBHOOK_JOB, handleCardWebhookJob } from '../cards/webhook/handler';
 
 // const SWEEP_CHAINS = ['ETH', 'MATIC', 'BSC', 'BASE', 'ARB', 'OPTIMISM', 'TRON']
 const SWEEP_CHAINS = [
@@ -176,6 +177,9 @@ export function startGeneralWorker() {
                             throw err; // let BullMQ's retry/failure handling see this
                         }
                         break;
+
+                    case 'CARD_WEBHOOK_JOB':
+                        return await handleCardWebhookJob(job.data);
 
 
                     default:

@@ -16136,3 +16136,248 @@ Error: Route.post() requires a callback function but got a [object Undefined]
     at TracingChannel.traceSync (node:diagnostics_channel:322:14)
     at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
     at Module.require (node:internal/modules/cjs/loader:1463:12)
+2026-11-28 04:30:48 [error] uncaughtException: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14) 
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+2026-11-28 04:32:59 [error] uncaughtException: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14) 
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+[96msrc/cards/service/identityImages.ts[0m:[93m298[0m:[93m43[0m - [91merror[0m[90m TS2307: [0mCannot find module 'sharp' or its corresponding type declarations.
+
+[7m298[0m         const mod: unknown = await import('sharp');
+[7m   [0m [91m                                          ~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+2026-11-28 04:56:47 [error] uncaughtException: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14) 
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+2026-11-28 04:59:14 [error] uncaughtException: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14) 
+TSError: ⨯ Unable to compile TypeScript:
+[96msrc/cards/service/identityImages.ts[0m:[93m68[0m:[93m47[0m - [91merror[0m[90m TS2339: [0mProperty 'DIDIT_IMAGE_HOSTS' does not exist on type '{ host: string; port: string | number; nodeEnv: string; FRONTEND_URL: string; redisHost: string; redisPort: string; redisPassWord: string; redisServerName: string; queueConcurrency: string; ... 67 more ...; USDT: { ...; }; }'.
+
+[7m68[0m const ALLOWED_HOSTS: string[] = String(config.DIDIT_IMAGE_HOSTS ?? '')
+[7m  [0m [91m                                              ~~~~~~~~~~~~~~~~~[0m
+
+    at createTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:859:12)
+    at reportTSError (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:863:19)
+    at getOutput (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1077:36)
+    at Object.compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1433:41)
+    at Module.m._compile (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1617:30)
+    at node:internal/modules/cjs/loader:1839:10
+    at Object.require.extensions.<computed> [as .ts] (/Users/user/Vyre-Africa-Backend/node_modules/ts-node/src/index.ts:1621:12)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+2026-12-09 19:23:12 [error] uncaughtException: Route.delete() requires a callback function but got a [object Undefined]
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12) 
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12)
+2026-12-09 19:24:55 [error] uncaughtException: Route.delete() requires a callback function but got a [object Undefined]
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12) 
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12)
+2026-12-09 19:24:59 [error] uncaughtException: Route.delete() requires a callback function but got a [object Undefined]
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12) 
+Error: Route.delete() requires a callback function but got a [object Undefined]
+    at Route.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/route.js:216:15)
+    at proto.<computed> [as delete] (/Users/user/Vyre-Africa-Backend/node_modules/express/lib/router/index.js:521:19)
+    at Object.<anonymous> (/Users/user/Vyre-Africa-Backend/build/routes/index.js:168:14)
+    at Module._compile (node:internal/modules/cjs/loader:1706:14)
+    at Object..js (node:internal/modules/cjs/loader:1839:10)
+    at Module.load (node:internal/modules/cjs/loader:1441:32)
+    at Function._load (node:internal/modules/cjs/loader:1263:12)
+    at TracingChannel.traceSync (node:diagnostics_channel:322:14)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:237:24)
+    at Module.require (node:internal/modules/cjs/loader:1463:12)

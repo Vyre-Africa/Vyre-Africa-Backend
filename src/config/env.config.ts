@@ -122,6 +122,39 @@ const config = {
         production: process.env.APNS_PRODUCTION === 'true',
     },
 
+    payshiga:{
+        PAYSHIGA_BASE_URL: process.env.PAYSHIGA_BASE_URL || 'https://api.payshiga.com',
+        PAYSHIGA_SECRET_KEY: process.env.PAYSHIGA_SECRET_KEY || '',
+        PAYSHIGA_WEBHOOK_SECRET: process.env.PAYSHIGA_WEBHOOK_SECRET || '',
+    },
+
+    kora:{
+        KORA_BASE_URL: process.env.KORA_BASE_URL || 'https://api.korapay.com/merchant',
+        KORA_SECRET_KEY: process.env.KORA_SECRET_KEY || '',
+        KORA_PUBLIC_KEY: process.env.KORA_PUBLIC_KEY || '',
+        KORA_WEBHOOK_SECRET: process.env.KORA_WEBHOOK_SECRET || '',
+
+
+        KORA_MAX_ACTIVE_CARDS: process.env.KORA_MAX_ACTIVE_CARDS || '100',
+        KORA_SUSPEND_ACTION: process.env.KORA_SUSPEND_ACTION || 'deactivate',
+        KORA_STATUS_PATH: process.env.KORA_STATUS_PATH || '/api/i',
+
+        MAX_CARDS_PER_USER: process.env.MAX_CARDS_PER_USER,
+        DIDIT_IMAGE_HOSTS:  process.env.DIDIT_IMAGE_HOSTS || 'service-didit-verification-production-a1c5f9b8.s3.amazonaws.com',
+
+        KORA_MAX_IMAGE_DOWNLOAD_BYTES: process.env.KORA_MAX_IMAGE_DOWNLOAD_BYTES || '12000000',
+        KORA_MAX_IMAGE_BASE64_BYTES: process.env.KORA_MAX_IMAGE_BASE64_BYTES || '1500000',
+    },
+
+    payout:{
+        PAYOUT_DISABLED: process.env.PAYOUT_DISABLED || '',
+        PAYOUT_ROUTE_OVERRIDES: process.env.PAYOUT_ROUTE_OVERRIDES || '',
+    },
+
+    providers: {
+        CARD_PROVIDER: process.env.CARD_PROVIDER || 'kora',
+    },
+
 
     Admin_Id: process.env.Admin_Id || '',
     defaultCurrency: process.env.DEFAULT_CURRENCY || 'NGN',
