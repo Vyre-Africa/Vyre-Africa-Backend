@@ -1,0 +1,697 @@
+// src/payouts/providers/kora/client.ts
+//
+// The HTTP seam for Kora payouts. Nothing above this file knows Kora exists.
+//
+// ── Everything here was established against the live API ────────────
+//
+// Not from their documentation, which was wrong about at least six things on
+// the card integration. Each claim below is something a probe run returned:
+//
+//   · Base path is https://api.korapay.com/merchant and the /merchant
+//     segment is load-bearing. The bare host answers 200 from something
+//     that is not the API at all.
+//
+//   · TWO KEYS, which is the non-obvious one. /api/v1/misc/* refuses the
+//     secret key with 401 "Invalid authentication token" while
+//     /api/v1/balances accepts it. The misc endpoints want the PUBLIC key.
+//     A single-key client reports the bank list as broken credentials
+//     forever.
+//
+//   · The envelope carries its own `status`, and a 200 can contain a
+//     failure. On cards it appeared as a quoted string, an unquoted boolean
+//     and was documented as a string — three sources, three answers. Both
+//     forms are handled.
+//
+//   · `bank` accepts the 3-digit legacy code AND the 6-digit NIBSS code,
+//     normalising internally. 92 of 285 Nigerian banks have different
+//     values in those two columns, so this is what makes saved
+//     beneficiaries portable without a remap.
+//
+//   · An unrecognised bank is 404 "Invalid bank provided" — a business
+//     answer, not a routing one. So 404 here is ambiguous and has to be
+//     split by message, exactly as the card client splits it.
+
+import axios, { type AxiosInstance } from 'axios';
+import config from '../../../config/env.config';
+import clog from '../../core/log';
+import {
+    PayoutError,
+    type PayoutErrorCode,
+} from '../../core/errors';
+import type { PayoutRequest, PayoutResult } from '../../core/types';
+import { toDisbursePayload, toFeeString, toPayoutStatus } from './mapper';
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Configuration
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * `||` and not `??`.
+ *
+ * A key present but empty in .env is the common case, and `??` only guards
+ * null and undefined. On the card probe an empty KORA_BASE_URL won the
+ * fallback chain, every request went to a bare path, and the tool reported
+ * that the CREDENTIALS were wrong — a diagnosis pointing at the one thing
+ * that was fine.
+ */
+const BASE =
+    (config.kora.KORA_BASE_URL || '').trim() || 'https://api.korapay.com/merchant';
+
+const SECRET = (config.kora.KORA_SECRET_KEY || '').trim();
+const PUBLIC = (config.kora.KORA_PUBLIC_KEY || '').trim();
+
+/** Tolerates a key that already carries the scheme. */
+function bearer(raw: string): string {
+    return raw.toLowerCase().startsWith('bearer ') ? raw : `Bearer ${raw}`;
+}
+
+/**
+ * Which key an endpoint wants.
+ *
+ * `secret` moves money and reads balances. `public` reads reference data:
+ * banks, payout countries, mobile-money operators, and name enquiry.
+ */
+export type KoraAuth = 'secret' | 'public';
+
+const http: AxiosInstance = axios.create({
+    baseURL: BASE,
+    timeout: 30_000,
+    headers: { 'Content-Type': 'application/json' },
+    /**
+     * Never throw on status.
+     *
+     * An axios error object carries the request config, headers included —
+     * which is how a secret key reached a terminal twice during the card
+     * work, via an unhandled error dump. Every status is handled here as
+     * data and no axios error escapes this file.
+     */
+    validateStatus: () => true,
+});
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Envelope
+   ═══════════════════════════════════════════════════════════════════════ */
+
+interface Envelope<T> {
+    status?: unknown;
+    message?: unknown;
+    data?: T;
+}
+
+/**
+ * Whether the envelope reports a failure, whatever type it used to say so.
+ *
+ * Boolean `false`, the string `"false"`, `"failed"` and `"error"` all mean
+ * the same thing, and Kora has used more than one of them. A client that
+ * reads only the HTTP code treats a 200-with-failure as a success — which a
+ * probe run did, reporting a name enquiry as OK while the envelope
+ * disagreed.
+ */
+export function isFailure(status: unknown): boolean {
+    if (status === false) return true;
+    if (typeof status === 'string') {
+        const v = status.trim().toLowerCase();
+        return v === 'false' || v === 'failed' || v === 'error';
+    }
+    return false;
+}
+
+/**
+ * Renders one field's validation detail.
+ *
+ * `String(detail)` prints `[object Object]`, and the object IS the
+ * constraint. A probe run produced eight such lines and harvested nothing,
+ * which is worse than no output because it looks like output.
+ */
+function renderDetail(detail: unknown): string {
+    if (detail === null || detail === undefined) return String(detail);
+    if (typeof detail === 'string') return detail;
+    if (typeof detail === 'number' || typeof detail === 'boolean') return String(detail);
+    if (Array.isArray(detail)) return detail.map(renderDetail).join('; ');
+
+    if (typeof detail === 'object') {
+        const o = detail as Record<string, unknown>;
+        for (const k of ['message', 'msg', 'error', 'description', 'detail']) {
+            if (typeof o[k] === 'string') return o[k] as string;
+        }
+        try {
+            return JSON.stringify(detail);
+        } catch {
+            return '[unserialisable]';
+        }
+    }
+
+    return String(detail);
+}
+
+/**
+ * Flattens a 422's per-field detail into one readable line.
+ *
+ * Kora's 422 carries a constant top-level message — "One or more fields are
+ * invalid. Please fix them and try again." — and puts the real reasons in
+ * `data`, keyed by field. Logging only the top-level message loses every
+ * useful thing about the failure.
+ */
+function fieldErrors(data: unknown): string {
+    if (!data || typeof data !== 'object') return '';
+    return Object.entries(data as Record<string, unknown>)
+        .map(([field, detail]) => `${field}: ${renderDetail(detail)}`)
+        .join(' | ');
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Errors
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * 404 messages that are business answers rather than wrong paths.
+ *
+ * Kora answers an unrecognised bank code with 404 "Invalid bank provided",
+ * which is about the payload, not the route. Without this split a bad bank
+ * code is reported as a missing endpoint and sends whoever reads the log
+ * looking for a routing bug. The card client needed the same distinction
+ * for card-scoped paths.
+ */
+const BUSINESS_404 = [
+    /invalid bank/i,
+    /not found for this/i,
+    // `/api/v1/transactions/{ref}` answers this for a reference that does
+    // not exist — a business answer about a transaction, not a wrong route.
+    // Reporting it as a bad path would send somebody hunting a routing bug
+    // over a transfer that simply was not created.
+    /transaction not found/i,
+];
+
+/**
+ * ── Kora's 401 messages, and what they actually distinguish ──────────
+ *
+ * Measured, all on keys that were valid at the time:
+ *
+ *   "Invalid authentication token"              the wrong KEY — the misc
+ *                                               endpoints want the public
+ *                                               one and refuse the secret
+ *   "Please whitelist your IP Address …"        IP not on the list
+ *   "You are not authorized to access this …"   ALSO the IP, as it turned
+ *                                               out — observed on a valid
+ *                                               payload and misread as an
+ *                                               account permission problem
+ *
+ * The last one is why these are not three codes. That message was taken as
+ * "the account is not enabled for payouts", which produced an email asking
+ * Kora to enable something that was already enabled; the real cause was a
+ * laptop IP that had rotated since being whitelisted. Two messages, one
+ * cause, and no way to tell them apart from the text.
+ *
+ * So: the key-specific message keeps its own code, because "wrong key" is
+ * unambiguous and names which key. Everything else becomes
+ * PROVIDER_UNAUTHORIZED with a message naming both checks, IP first.
+ */
+const WRONG_KEY = /invalid authentication token|no authorization token/i;
+
+function classify(status: number, message: string): PayoutErrorCode {
+    switch (status) {
+        case 400:
+            // Validated, looked up, and the answer is no — a name enquiry
+            // against an account that does not exist lands here.
+            return 'NOT_FOUND_AT_PROVIDER';
+
+        case 401:
+            // Only an explicit token complaint is treated as a key problem.
+            // Anything else 401 is an authorization refusal whose cause the
+            // message does not reveal.
+            return WRONG_KEY.test(message) ? 'PROVIDER_CREDENTIALS' : 'PROVIDER_UNAUTHORIZED';
+
+        case 403:
+            // Entitlement, not credentials. Card issuing answers exactly
+            // this on an account that has not been enabled for it, and the
+            // fix is an email to Kora rather than an env var.
+            return 'PROVIDER_NOT_ENTITLED';
+
+        case 404:
+            return BUSINESS_404.some((re) => re.test(message))
+                ? 'INVALID_DESTINATION'
+                : 'PROVIDER_PATH';
+
+        case 409:
+            // "Already carried out" — the idempotency collision signal, and
+            // the one status that must NOT be retried blindly.
+            return 'DUPLICATE_REFERENCE';
+
+        case 422:
+            return 'INVALID_REQUEST';
+
+        case 429:
+            return 'PROVIDER_RATE_LIMIT';
+
+        default:
+            // Everything unmapped is treated as transient, which is the
+            // safe default: a retry with the same reference cannot double
+            // pay, and a genuinely permanent failure will exhaust its
+            // attempts and surface as one needing a human.
+            return 'PROVIDER_UNAVAILABLE';
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The one request function
+   ═══════════════════════════════════════════════════════════════════════ */
+
+export interface KoraRequest {
+    method: 'GET' | 'POST';
+    path: string;
+    auth: KoraAuth;
+    body?: unknown;
+    /** For the log line, so a failure says what was being attempted. */
+    operation: string;
+}
+
+/**
+ * Every call to Kora goes through here.
+ *
+ * A single choke point because the two things that must never happen —
+ * an axios error escaping with the key in its config, and an envelope
+ * failure being read as a success — are each one forgotten line away, and
+ * one function is the only place that can be reviewed properly.
+ */
+export async function koraRequest<T>(req: KoraRequest): Promise<T> {
+    const key = req.auth === 'public' ? PUBLIC : SECRET;
+
+    if (!key) {
+        /**
+         * Named precisely, because the two keys fail identically from the
+         * outside. "Invalid authentication token" on a bank list means the
+         * PUBLIC key, and someone who does not know that checks the secret
+         * one, finds it present and correct, and looks elsewhere.
+         */
+        throw new PayoutError(
+            'PROVIDER_CREDENTIALS',
+            `${req.auth === 'public' ? 'KORA_PUBLIC_KEY' : 'KORA_SECRET_KEY'} is not set. ` +
+                'Kora uses two keys: the public one for /api/v1/misc/* and the secret one ' +
+                'for balances and disbursement.',
+        );
+    }
+
+    let status = 0;
+    let body: Envelope<T> | undefined;
+
+    try {
+        const res = await http.request<Envelope<T>>({
+            method: req.method,
+            url: req.path,
+            data: req.body,
+            headers: { Authorization: bearer(key) },
+        });
+        status = res.status;
+        body = res.data;
+    } catch (e: unknown) {
+        // Transport, not HTTP. The message only — never the error object.
+        const message = (e as Error)?.message ?? 'unknown transport error';
+        clog.error('Kora payout request could not be sent', {
+            operation: req.operation,
+            path: req.path,
+            auth: req.auth,
+            error: message,
+        });
+        throw new PayoutError('PROVIDER_UNAVAILABLE', 'Could not reach the payout provider.');
+    }
+
+    const message = typeof body?.message === 'string' ? body.message : '';
+    const httpOk = status >= 200 && status < 300;
+    const envelopeFailed = isFailure(body?.status);
+
+    if (httpOk && !envelopeFailed) {
+        return body?.data as T;
+    }
+
+    const code = classify(status, message);
+    const detail = status === 422 ? fieldErrors(body?.data) : '';
+
+    clog.error('Kora payout request failed', {
+        operation: req.operation,
+        path: req.path,
+        auth: req.auth,
+        httpStatus: status,
+        // Worth recording explicitly: a 200 whose envelope says otherwise is
+        // the failure mode this client exists to catch, and it reads as a
+        // success in any log that only has the status code.
+        envelopeStatus: JSON.stringify(body?.status),
+        code,
+        message,
+        detail,
+    });
+
+    /**
+     * PROVIDER_UNAUTHORIZED carries its own guidance, because the code
+     * cannot say which of two causes applies and the IP is the one the
+     * reader can check in ten seconds.
+     */
+    const advice =
+        code === 'PROVIDER_UNAUTHORIZED'
+            ? ' Check the calling IP against the provider whitelist first — ' +
+              'a rotated address produces this, and it has been mistaken for an ' +
+              'account permission problem before. If the IP is current, the ' +
+              'account may not be enabled for this operation.'
+            : '';
+
+    throw new PayoutError(
+        code,
+        (message || 'The payout provider rejected the request.') + advice,
+        { httpStatus: status, detail },
+    );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The confirmed read surface
+   ═══════════════════════════════════════════════════════════════════════
+
+   These three are live-verified end to end. Disbursement is deliberately
+   NOT here yet: its payload has to come out of a 422 against a test key,
+   and writing a mapper from their field table is what produced two green
+   test suites that the live API refused.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+export interface KoraBank {
+    name: string;
+    slug: string;
+    /** The 3-digit legacy code. What their own list is keyed on. */
+    code: string;
+    country: string;
+    /** The 6-digit NIBSS code. Differs from `code` for 92 of 285 NG banks. */
+    nibss_bank_code: string | null;
+}
+
+/**
+ * The bank list a beneficiary is built against. Public key.
+ *
+ * 285 entries for NG, so this is cached rather than fetched per request.
+ */
+export function listBanks(countryCode: string): Promise<KoraBank[]> {
+    return koraRequest<KoraBank[]>({
+        method: 'GET',
+        path: `/api/v1/misc/banks?countryCode=${encodeURIComponent(countryCode)}`,
+        auth: 'public',
+        operation: 'listBanks',
+    });
+}
+
+export interface KoraResolvedAccount {
+    bank_name: string;
+    bank_code: string;
+    account_number: string;
+    account_name: string;
+}
+
+/**
+ * Name enquiry. Public key.
+ *
+ * ── Call this before every payout, not just when saving a beneficiary ──
+ *
+ * A transfer to a wrong-but-valid account number is not recoverable, and
+ * this is the only thing standing in front of that. Bank details change,
+ * accounts close, and a beneficiary saved six months ago is not evidence
+ * about today.
+ *
+ * `bank` takes either the 3-digit or 6-digit code — Kora normalises and
+ * echoes back whichever was sent.
+ */
+export function resolveAccount(bank: string, account: string): Promise<KoraResolvedAccount> {
+    return koraRequest<KoraResolvedAccount>({
+        method: 'POST',
+        path: '/api/v1/misc/banks/resolve',
+        auth: 'public',
+        body: { bank, account },
+        operation: 'resolveAccount',
+    });
+}
+
+/** One currency's pots, as /api/v1/balances returns them. */
+export interface KoraPot {
+    pending_balance: number;
+    available_balance: number;
+    /** Present under USD only. The CARD float — not spendable by a payout. */
+    issuing_balance?: number;
+}
+
+/**
+ * Balances per currency. Secret key.
+ *
+ * ── available_balance, never issuing_balance ─────────────────────────
+ *
+ * A live account showed USD holding both: available_balance 1.81 beside
+ * issuing_balance 12. They are different pots and the second one backs
+ * issued cards. A payout preflight that read the wrong field would report
+ * funds it cannot spend, and the transfer would fail after the user had
+ * been told it would work.
+ *
+ * `payoutFloat()` below exists so no caller has to remember which.
+ */
+export function listBalances(): Promise<Record<string, KoraPot>> {
+    return koraRequest<Record<string, KoraPot>>({
+        method: 'GET',
+        path: '/api/v1/balances',
+        auth: 'secret',
+        operation: 'listBalances',
+    });
+}
+
+/**
+ * What is actually available to pay out in one currency, as a decimal string.
+ *
+ * A string because every amount in this system is one: `Money.amount` never
+ * becomes a float, and converting here to compare would reintroduce exactly
+ * what that avoids. Kora sends these as JSON numbers, so this is the
+ * boundary where that is corrected.
+ */
+export async function payoutFloat(currency: string): Promise<string | null> {
+    const pots = await listBalances();
+    const pot = pots[currency.toUpperCase()];
+    if (!pot || typeof pot.available_balance !== 'number') return null;
+    return pot.available_balance.toFixed(2);
+}
+
+/**
+ * Destination countries supported for a currency. Public key.
+ *
+ * Their docs call this conditionally required before a payout, and say to
+ * use the returned iso2 as `bank_country` in the payload. Worth checking
+ * what the response actually names that field — a documented example used
+ * `countryCode`, and where those disagree the response is right.
+ */
+export function listPayoutCountries(currencyCode: string): Promise<unknown> {
+    return koraRequest<unknown>({
+        method: 'GET',
+        path: `/api/v1/misc/payout-countries-by-currency-code/${encodeURIComponent(currencyCode)}`,
+        auth: 'public',
+        operation: 'listPayoutCountries',
+    });
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Disbursement
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * A transaction as Kora returns it. Shape confirmed from a live payout.
+ *
+ * Note the mixed types, which is why nothing here is parsed optimistically:
+ * `amount` came back as the STRING "100.00" while `fee` came back as the
+ * NUMBER 53.75, in the same response.
+ */
+interface KoraTransaction {
+    reference?: string;
+    batch_reference?: string | null;
+    status?: unknown;
+    /** A number on one response and a string on another. See toFeeString. */
+    fee?: unknown;
+    amount?: unknown;
+    currency?: string;
+    narration?: string;
+    channel?: string;
+    /** null while processing; set when it settles. */
+    completion_date?: string | null;
+    /** Their sentence, e.g. "Payout processing". */
+    message?: string | null;
+    /** Not present on a payout — the reference is the key. */
+    id?: string;
+}
+
+/**
+ * Send money. Secret key.
+ *
+ * ── Three things about this function that are not optional ───────────
+ *
+ * 1. IT NEVER RETRIES. Not on a timeout, not on a 5xx, not on a transport
+ *    failure. A disburse that times out may well have been accepted, and a
+ *    retry is how one transfer becomes two. Retrying is the CALLER's
+ *    decision and it must reuse `req.reference` — Kora answers 409 on a
+ *    repeat, which is the protection, and a fresh reference discards it.
+ *
+ * 2. A SUCCESSFUL CALL IS NOT A COMPLETED TRANSFER. Kora answers
+ *    `processing` on initiation and settles later, so PROCESSING is the
+ *    normal result here and nothing may tell a user the money has arrived.
+ *
+ * 3. The payload comes from the mapper, which validates locally and throws
+ *    INVALID_REQUEST rather than letting a known-bad request reach a money
+ *    endpoint.
+ */
+export async function disburse(req: PayoutRequest): Promise<PayoutResult> {
+    const body = toDisbursePayload(req);
+
+    clog.info('Kora disburse initiated', {
+        reference: req.reference,
+        currency: req.money.currency,
+        amount: req.money.amount,
+        destinationKind: req.destination.kind,
+        // Deliberately NOT the account number or the mobile number. Those
+        // are the recipient's details and a log is not the place for them;
+        // the reference is enough to find the transfer at either end.
+    });
+
+    const data = await koraRequest<KoraTransaction>({
+        method: 'POST',
+        path: DISBURSE_PATH,
+        auth: 'secret',
+        body,
+        operation: 'disburse',
+    });
+
+    const status = toPayoutStatus(data?.status);
+
+    /**
+     * ── This fee is PROVISIONAL and must not be recorded ─────────────
+     *
+     * Measured on a live ₦100 payout: the disburse response said fee 50.00
+     * and the status lookup on the same reference said 53.75 — fifty plus
+     * 7.5% VAT, added at settlement and not quoted at initiation.
+     *
+     * railFee.service learns from what was actually charged and tracks the
+     * MAXIMUM on purpose, because an underestimate is absorbed by Vyre
+     * silently while an overestimate is refunded visibly. Feeding it the
+     * initiation figure would understate every NGN payout by the VAT and
+     * lose that difference quietly, forever.
+     *
+     * So it is returned for logging and comparison, and the SETTLED fee
+     * from findTransferByReference or the webhook is the one to record.
+     */
+    clog.info('Kora disburse accepted', {
+        reference: req.reference,
+        status,
+        providerStatus: String(data?.status),
+        quotedFee: toFeeString(data?.fee),
+        note: 'quoted fee excludes VAT — record the settled fee, not this',
+    });
+
+    return {
+        reference: data?.reference ?? req.reference,
+        status,
+        fee: toFeeString(data?.fee),
+        feeIsProvisional: true,
+        providerId: data?.id ?? null,
+        message: null,
+    };
+}
+
+const DISBURSE_PATH = '/api/v1/transactions/disburse';
+
+/**
+ * Find a transfer by OUR reference. Confirmed against a live payout.
+ *
+ * ── A correction worth recording ─────────────────────────────────────
+ *
+ * This file previously used the query form and carried a comment arguing
+ * that `/api/v1/transactions/{reference}` takes KORA's own id rather than
+ * ours, so it would report a real payout as missing. That reasoning was
+ * wrong, and it was built on a single 404 observed before any transfer
+ * existed: the 404 was a correct not-found, not evidence about the path.
+ *
+ * Once a payout existed, that path returned it keyed on our reference, as
+ * one object:
+ *
+ *   { reference, batch_reference, status, amount, fee, currency,
+ *     narration, channel, completion_date, message, customer, metadata }
+ *
+ * So it is the primary. The query form stays as a fallback — it answers
+ * 200 with an empty `data` array for an unknown reference, which cannot be
+ * confused with a transport failure, and that makes it the better check
+ * when the direct path is ambiguous.
+ *
+ * `null` means no transfer exists for that reference. After a timeout that
+ * is the one thing worth knowing before deciding anything.
+ */
+export async function findTransferByReference(
+    reference: string,
+): Promise<KoraTransaction | null> {
+    const direct = `/api/v1/transactions/${encodeURIComponent(reference)}`;
+
+    try {
+        return await koraRequest<KoraTransaction>({
+            method: 'GET',
+            path: direct,
+            auth: 'secret',
+            operation: 'findTransferByReference',
+        });
+    } catch (e) {
+        const err = e as PayoutError;
+
+        /**
+         * A definite "no such transfer" only. Anything else — a 401, a 5xx,
+         * a timeout — is NOT evidence that the payout is absent, and must
+         * not be flattened into null: a caller deciding whether to retry
+         * would read that as "nothing happened".
+         */
+        if (err.code !== 'INVALID_DESTINATION' && err.code !== 'NOT_FOUND_AT_PROVIDER') {
+            throw err;
+        }
+
+        // Second opinion. The list form distinguishes "no rows" from
+        // "something went wrong" more clearly than a 404 does.
+        const page = await koraRequest<{ data?: KoraTransaction[] }>({
+            method: 'GET',
+            path: `/api/v1/transactions?reference=${encodeURIComponent(reference)}`,
+            auth: 'secret',
+            operation: 'findTransferByReference.fallback',
+        });
+
+        const rows = page?.data;
+        if (!Array.isArray(rows) || rows.length === 0) return null;
+
+        /**
+         * Impossible if idempotency holds — the reference IS the key and
+         * Kora answers 409 on a repeat. If it ever happens it is a double
+         * payment, and it must not be summarised away by quietly returning
+         * the first row.
+         */
+        if (rows.length > 1) {
+            clog.error('MORE THAN ONE transfer for one reference — possible double payment', {
+                reference,
+                count: rows.length,
+            });
+        }
+
+        return rows[0];
+    }
+}
+
+/**
+ * The SETTLED fee for a reference, as a decimal string, or null while it is
+ * still processing.
+ *
+ * This is the figure railFee.service should record — not the one disburse
+ * returns. A live ₦100 payout quoted 50.00 and settled at 53.75.
+ */
+export async function settledFee(reference: string): Promise<string | null> {
+    const tx = await findTransferByReference(reference);
+    if (!tx) return null;
+    if (toPayoutStatus(tx.status) === 'PROCESSING') return null;
+    return toFeeString(tx.fee);
+}
+
+/** Mobile-money operators. GH for GHS, KE for KES. Public key. */
+export function listMobileMoneyOperators(countryCode: string): Promise<unknown> {
+    return koraRequest<unknown>({
+        method: 'GET',
+        path: `/api/v1/misc/mobile-money?countryCode=${encodeURIComponent(countryCode)}`,
+        auth: 'public',
+        operation: 'listMobileMoneyOperators',
+    });
+}

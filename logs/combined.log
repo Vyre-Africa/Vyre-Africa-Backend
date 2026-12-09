@@ -5593,3 +5593,122 @@ Error: simulated SMTP failure
 2026-11-18 22:31:27 [info] [APNS] LA end sent on attempt 2 
 2026-11-18 22:31:27 [info] [LA] ended 
 2026-11-18 22:31:28 [info] [APNS] provider shut down 
+2026-11-28 04:36:35 [info] Card provider registered 
+2026-11-28 04:59:32 [info] Card provider registered 
+2026-11-28 05:02:56 [info] Card provider registered 
+2026-11-28 05:09:55 [info] Card provider registered 
+2026-11-28 05:10:02 [info] Cardholder identity incomplete after Didit 
+2026-11-28 05:35:12 [info] Card provider registered 
+2026-11-28 05:35:17 [warn] Kora cardholder: sending NIN as national_id for a Nigerian cardholder — their docs scope national_id to non-Nigerians. A 400 naming country_identity means a BVN is required after all. 
+2026-11-28 05:41:52 [info] Card provider registered 
+2026-11-28 05:41:57 [warn] Kora cardholder: sending NIN as national_id for a Nigerian cardholder — their docs scope national_id to non-Nigerians. A 400 naming country_identity means a BVN is required after all. 
+2026-11-28 05:45:56 [info] Card provider registered 
+2026-11-28 05:46:00 [warn] Kora cardholder: sending NIN as national_id for a Nigerian cardholder — their docs scope national_id to non-Nigerians. A 400 naming country_identity means a BVN is required after all. 
+2026-11-28 05:49:20 [info] Card provider registered 
+2026-11-28 05:49:24 [warn] Kora cardholder: sending NIN as national_id for a Nigerian cardholder — their docs scope national_id to non-Nigerians. A 400 naming country_identity means a BVN is required after all. 
+2026-11-28 05:49:24 [info] Kora cardholder: sending the base64-only shape (identity.image, no references). Live validation did not require the reference fields. 
+2026-11-28 05:49:26 [info] Document image prepared 
+2026-11-28 05:49:28 [error] Kora [createCardholder] failed 
+2026-11-28 05:50:18 [info] Card provider registered 
+2026-11-28 05:50:22 [warn] Kora cardholder: sending NIN as national_id for a Nigerian cardholder — their docs scope national_id to non-Nigerians. A 400 naming country_identity means a BVN is required after all. 
+2026-11-28 05:50:22 [info] Kora cardholder: sending the base64-only shape (identity.image, no references). Live validation did not require the reference fields. 
+2026-11-28 05:50:24 [info] Document image prepared 
+2026-11-28 05:50:25 [error] Kora [createCardholder] failed 
+2026-11-28 05:54:11 [info] Card provider registered 
+2026-11-28 09:43:48 [info] Card provider registered 
+2026-11-28 09:43:53 [info] Kora cardholder: sending the base64-only shape (identity.image, no references). Live validation did not require the reference fields. 
+2026-11-28 09:43:55 [info] Document image prepared 
+2026-11-28 09:43:57 [error] Kora [createCardholder] failed 
+2026-11-28 19:30:26 [info] Card provider registered 
+2026-11-28 19:31:22 [info] Card provider registered 
+2026-11-28 19:32:46 [info] Card provider registered 
+2026-12-02 11:51:51 [error] Kora payout request failed operation=resolveAccount path=/api/v1/misc/banks/resolve auth=public httpStatus=400 envelopeStatus=false code=NOT_FOUND_AT_PROVIDER message=We couldn't find this bank account. Please check the details and try again. detail= 
+2026-12-02 11:59:09 [info] Kora disburse initiated reference=vyre-payout-1796209148497 currency=NGN amount=100 destinationKind=bank 
+2026-12-02 11:59:09 [error] Kora payout request failed operation=disburse path=/api/v1/transactions/disburse auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_CREDENTIALS message=You are not authorized to access this resource detail= 
+2026-12-02 11:59:10 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/vyre-payout-1796209148497 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=Transaction not found detail= 
+2026-12-02 11:59:10 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/reference/vyre-payout-1796209148497 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=resource not found detail= 
+2026-12-02 12:05:38 [info] Kora disburse initiated reference=vyre-payout-1796209535347 currency=NGN amount=100 destinationKind=bank 
+2026-12-02 12:05:39 [error] Kora payout request failed operation=disburse path=/api/v1/transactions/disburse auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_CREDENTIALS message=You are not authorized to access this resource detail= 
+2026-12-02 12:05:40 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/vyre-payout-1796209535347 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=Transaction not found detail= 
+2026-12-02 12:05:41 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/reference/vyre-payout-1796209535347 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=resource not found detail= 
+2026-12-02 12:20:28 [info] Kora disburse initiated reference=vyre-payout-1796210427302 currency=NGN amount=100 destinationKind=bank 
+2026-12-02 12:20:29 [error] Kora payout request failed operation=disburse path=/api/v1/transactions/disburse auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_CREDENTIALS message=You are not authorized to access this resource detail= 
+2026-12-02 12:20:29 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/vyre-payout-1796210427302 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=Transaction not found detail= 
+2026-12-02 12:20:29 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/reference/vyre-payout-1796210427302 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=resource not found detail= 
+2026-12-02 15:16:53 [info] Kora disburse initiated reference=vyre-payout-1796221011202 currency=NGN amount=100 destinationKind=bank 
+2026-12-02 15:16:53 [error] Kora payout request failed operation=disburse path=/api/v1/transactions/disburse auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_NOT_ENABLED message=You are not authorized to access this resource detail= 
+2026-12-02 15:16:53 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/vyre-payout-1796221011202 auth=secret httpStatus=404 envelopeStatus=false code=INVALID_DESTINATION message=Transaction not found detail= 
+2026-12-02 15:16:54 [error] Kora payout request failed operation=fetchTransaction path=/api/v1/transactions/reference/vyre-payout-1796221011202 auth=secret httpStatus=404 envelopeStatus=false code=PROVIDER_PATH message=resource not found detail= 
+2026-12-02 15:20:51 [info] Kora disburse initiated reference=vyre-payout-1796221250547 currency=NGN amount=100 destinationKind=bank 
+2026-12-02 15:20:52 [info] Kora disburse accepted reference=vyre-payout-1796221250547 status=PROCESSING providerStatus=processing fee=50.00 
+2026-12-09 12:49:19 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:49:19 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:49:19 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 12:49:19 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 12:56:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:56:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:56:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 12:56:52 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 12:57:33 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:57:34 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 12:57:34 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 12:57:34 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 18:45:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 18:45:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 18:45:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 18:45:51 [error] Kora payout request failed operation=quoteConversion path=/api/v1/conversions/rates auth=public httpStatus=403 envelopeStatus=false code=PROVIDER_NOT_ENTITLED message=invalid authorization key detail= 
+2026-12-09 19:03:17 [error] Kora payout request failed operation=listBalances path=/api/v1/balances auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 19:05:25 [error] Kora payout request failed operation=listBalances path=/api/v1/balances auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 19:12:24 [error] Kora payout request failed operation=listBalances path=/api/v1/balances auth=secret httpStatus=401 envelopeStatus=false code=PROVIDER_UNAUTHORIZED message=You are not authorized to access this resource detail= 
+2026-12-09 19:20:07 [info] Server running on port 4000 
+2026-12-09 19:20:08 [info] Connected to Ably! 
+2026-12-09 19:20:32 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:20:32 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:20:32 [info] Server running on port 4000 
+2026-12-09 19:20:33 [info] Connected to Ably! 
+2026-12-09 19:23:12 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:24:54 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:24:59 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:25:38 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:25:38 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:25:38 [info] Server running on port 4000 
+2026-12-09 19:25:39 [info] Connected to Ably! 
+2026-12-09 19:30:46 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:30:46 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:30:46 [info] Server running on port 4000 
+2026-12-09 19:30:47 [info] Connected to Ably! 
+2026-12-09 19:30:49 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:30:50 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:30:50 [info] Server running on port 4000 
+2026-12-09 19:30:51 [info] Connected to Ably! 
+2026-12-09 19:30:53 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:30:54 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:30:54 [info] Server running on port 4000 
+2026-12-09 19:30:55 [info] Connected to Ably! 
+2026-12-09 19:33:17 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:33:18 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:33:18 [info] Server running on port 4000 
+2026-12-09 19:33:18 [info] Connected to Ably! 
+2026-12-09 19:36:06 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:36:07 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:36:07 [info] Server running on port 4000 
+2026-12-09 19:36:14 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:36:15 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:36:15 [info] Server running on port 4000 
+2026-12-09 19:36:16 [info] Connected to Ably! 
+2026-12-09 19:36:34 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:36:34 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:36:34 [info] Server running on port 4000 
+2026-12-09 19:36:35 [info] Connected to Ably! 
+2026-12-09 19:39:49 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:39:49 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:39:49 [info] Server running on port 4000 
+2026-12-09 19:39:50 [info] Connected to Ably! 
+2026-12-09 19:40:47 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:40:48 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:40:48 [info] Server running on port 4000 
+2026-12-09 19:40:48 [info] Connected to Ably! 
+2026-12-09 19:41:17 [info] Card provider registered provider=kora capabilities={"canLabel":false,"canTopUp":true,"canWithdraw":true,"canTerminate":true,"canListTransactions":true,"canFilterTransactionsByCard":true,"canReveal":true,"canIssuePhysical":false,"hasSignedWebhooks":true,"requiresBvnForNigeria":true,"maxActiv…(+12) 
+2026-12-09 19:41:18 [warn] cards: POST /cards/:id/reveal has NO rate limiter. A stolen session can enumerate card numbers as fast as the network allows. Pass deps.revealLimiter. 
+2026-12-09 19:41:18 [info] Server running on port 4000 
+2026-12-09 19:41:19 [info] Connected to Ably! 

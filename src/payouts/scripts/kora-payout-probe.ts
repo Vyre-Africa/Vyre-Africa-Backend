@@ -1,0 +1,1836 @@
+// Side-effect import, first — a standalone script loads no .env on its own.
+import 'dotenv/config';
+
+/* eslint-disable no-console */
+// src/payouts/scripts/kora-payout-probe.ts
+//
+// Finds out what Kora's payout API actually is, before a line of adapter is
+// written against what their documentation says it is.
+//
+//   npx ts-node src/payouts/scripts/kora-payout-probe.ts --auth
+//   npx ts-node src/payouts/scripts/kora-payout-probe.ts --banks NG
+//   npx ts-node src/payouts/scripts/kora-payout-probe.ts --balance
+//   npx ts-node src/payouts/scripts/kora-payout-probe.ts --resolve 0123456789 058
+//   npx ts-node src/payouts/scripts/kora-payout-probe.ts --schema
+//
+// ── Why this exists, and why it comes first ─────────────────────────
+//
+// On the card integration their published field table was wrong about at
+// least six things: `phone` was really `phone_number` and required when the
+// table said optional, validation errors came back 422 not 400, the identity
+// image had to be a data URL rather than raw base64, `national_id` was
+// rejected as an enum value, and four field minimums were undocumented.
+//
+// Twice a test suite of mine was green while the live API refused the exact
+// payload it asserted — because the test encoded the documentation. A test
+// that asserts vendor docs rather than vendor behaviour is worse than no
+// test, and the cost was paid in live debugging.
+//
+// The cheapest fix turned out to be deliberate failure. One intentionally
+// invalid payload against a 422 enumerates real field names, which are
+// required, their enums and their minimums, for free and without moving
+// money. `--schema` does that for disbursement. Everything the adapter then
+// hardcodes will have come from the API, not from a document.
+//
+// ── Already settled by a live run on 30 Nov ─────────────────────────
+//
+//   · Base path is https://api.korapay.com/merchant — /api/v1/balances
+//     answers 200 with the envelope. /api/v1/balance does not exist.
+//
+//   · TWO KEYS. /api/v1/misc/* refuses the secret key with 401 "Invalid
+//     authentication token" while /api/v1/balances accepts it. Their docs
+//     show pk_live_… on the payout-country and mobile-money endpoints.
+//
+//   · Name enquiry is POST /api/v1/misc/banks/resolve with { bank, account }.
+//     Proved by status code, not by a field list: that shape returned 400
+//     "We couldn't find this bank account" — validated and looked up — while
+//     bank_code/account_number and bankCode/accountNumber both got 422.
+//
+//   · `bank` accepts BOTH the 3-digit legacy code and the 6-digit NIBSS
+//     code, and normalises internally. Access Bank resolved identically on
+//     044 and 000014, echoing back whichever was sent. 92 of 285 NG banks
+//     have differing values in the two columns, so this mattered: it means
+//     saved beneficiaries need NO remapping whichever generation of code
+//     they hold. An unknown code is a 404 "Invalid bank provided", so the
+//     bank value is validated independently of the account.
+//
+//   · Balances come back as per-currency pots with available_balance and
+//     pending_balance, plus issuing_balance under USD only. A payout must
+//     read available_balance and must not be able to spend the card float.
+//
+// ── Nothing here moves money ────────────────────────────────────────
+//
+// There is no stage that completes a transfer. `--schema` sends a payload
+// built to be rejected, and the live-key guard below refuses to run it on a
+// live key at all. Reading balances, banks and name enquiry are all
+// non-mutating.
+
+import axios, { AxiosError } from 'axios';
+
+declare const process: {
+    argv: string[];
+    env: Record<string, string | undefined>;
+    exit(code?: number): never;
+};
+declare const console: { log(...a: unknown[]): void; error(...a: unknown[]): void };
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Setup
+   ═══════════════════════════════════════════════════════════════════════ */
+
+const argv = process.argv.slice(2);
+const has = (f: string) => argv.includes(f);
+
+function valueAfter(flag: string): string | undefined {
+    const i = argv.indexOf(flag);
+    if (i === -1) return undefined;
+    const next = argv[i + 1];
+    return next && !next.startsWith('--') ? next : undefined;
+}
+
+/**
+ * EVERY occurrence of a repeatable flag.
+ *
+ * `--mmo GH --mmo KE` previously ran GH only: `valueAfter` finds the first
+ * index and stops, so the second pair was read, accepted and silently
+ * dropped. A flag that is quietly ignored is worse than one that errors —
+ * the output looked complete.
+ */
+function allValuesAfter(flag: string, fallback: string): string[] {
+    const found: string[] = [];
+    argv.forEach((a, i) => {
+        if (a !== flag) return;
+        const next = argv[i + 1];
+        if (next && !next.startsWith('--')) found.push(next);
+    });
+    return found.length ? found : [fallback];
+}
+
+function positionalsAfter(flag: string, count: number): string[] {
+    const i = argv.indexOf(flag);
+    if (i === -1) return [];
+    return argv.slice(i + 1, i + 1 + count).filter((v) => v && !v.startsWith('--'));
+}
+
+const KEY = (process.env.KORA_SECRET_KEY || '').trim();
+
+/**
+ * ── Kora uses TWO keys, and this is not in the obvious place ─────────
+ *
+ * `/api/v1/misc/*` answered 401 "Invalid authentication token" to the same
+ * secret key that gets 200 from `/api/v1/balances`. Their payout-country
+ * and mobile-money docs show `pk_live_…` in the Authorization header and
+ * state that requests without a valid PUBLIC key return 401.
+ *
+ * So: secret key for money movement, public key for the reference data
+ * (banks, countries, mobile-money operators, name enquiry). A single-key
+ * client would have reported the bank list as an auth failure forever.
+ */
+const PUBLIC_KEY = (process.env.KORA_PUBLIC_KEY || '').trim();
+
+/**
+ * `||` and not `??`.
+ *
+ * A key present but empty in .env is the common case, and `??` only guards
+ * null and undefined — so an empty string won the fallback chain, every
+ * request went out against a bare path, and the probe reported that the
+ * CREDENTIALS were wrong. The diagnosis pointed at the wrong thing entirely.
+ */
+const BASE =
+    (valueAfter('--base-url') || '').trim() ||
+    (process.env.KORA_BASE_URL || '').trim() ||
+    'https://api.korapay.com/merchant';
+
+/**
+ * Guarded on the KEY PREFIX, not on NODE_ENV.
+ *
+ * The card probe checked NODE_ENV, which meant a live key with NODE_ENV=dev
+ * would happily have issued a real card while the banner read "dev". The key
+ * itself is the only honest signal of which environment you are pointed at.
+ */
+const IS_LIVE = KEY.startsWith('sk_live') || KEY.includes('_live_');
+
+function bearer(raw: string): string {
+    return raw.toLowerCase().startsWith('bearer ') ? raw : `Bearer ${raw}`;
+}
+
+const http = axios.create({
+    baseURL: BASE,
+    timeout: 30_000,
+    headers: { 'Content-Type': 'application/json' },
+    // Never throw: every status is information here, and an axios error
+    // object carries the request headers — which is how a secret key got
+    // printed into a terminal twice during the card work.
+    validateStatus: () => true,
+});
+
+/**
+ * ── Kora's envelope `status` is not the HTTP status ──────────────────
+ *
+ * On the card integration it came back as a quoted string in the success
+ * example, an unquoted boolean in the error example, and documented as a
+ * string — three sources, three answers. So both forms have to be handled,
+ * and the card client carries this same function.
+ *
+ * It matters here because Kora answers 200 with `status: false` for
+ * business failures. A probe that reads only the HTTP code calls those
+ * successes — which is exactly what happened on the first --bank-column
+ * run: a deliberately non-existent account reported OK.
+ */
+function envelopeFailed(status: unknown): boolean {
+    if (status === false) return true;
+    if (typeof status === 'string') {
+        const v = status.trim().toLowerCase();
+        return v === 'false' || v === 'failed' || v === 'error';
+    }
+    return false;
+}
+
+interface Probe {
+    /** HTTP 2xx AND the envelope did not report a failure. */
+    ok: boolean;
+    /** 2xx on the wire — kept separate so the two can be reported apart. */
+    httpOk: boolean;
+    /** True when HTTP said 2xx but the envelope said otherwise. */
+    envelopeLies: boolean;
+    /** 0 means no HTTP response: either not attempted, or transport failed. */
+    status: number;
+    /** True when no request was even sent, so the status is not a verdict on the API. */
+    skipped?: boolean;
+    /** Kora's envelope `status`, which is boolean in some responses and a string in others. */
+    envelope: unknown;
+    message: string;
+    data: unknown;
+    /** True when the body looks like Kora's envelope at all. */
+    isKoraEnvelope: boolean;
+}
+
+/**
+ * The only function that touches the network.
+ *
+ * Single choke point on purpose: an axios error thrown anywhere else can be
+ * caught by a logger upstream and printed whole, headers included. Nothing
+ * here throws and nothing returns the raw error.
+ */
+async function send(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    /** Which key this endpoint wants. `/api/v1/misc/*` wants the public one. */
+    auth: 'secret' | 'public' = 'secret',
+): Promise<Probe> {
+    const raw = auth === 'public' ? PUBLIC_KEY : KEY;
+
+    if (!raw) {
+        return {
+            ok: false,
+            httpOk: false,
+            envelopeLies: false,
+            status: 0,
+            envelope: undefined,
+            message: `${auth} key is not set — add ${
+                auth === 'public' ? 'KORA_PUBLIC_KEY' : 'KORA_SECRET_KEY'
+            } to .env`,
+            data: undefined,
+            isKoraEnvelope: false,
+            skipped: true,
+        };
+    }
+
+    try {
+        const res = await http.request({
+            method,
+            url: path,
+            data: body,
+            headers: { Authorization: bearer(raw) },
+        });
+        const d = res.data as { status?: unknown; message?: unknown; data?: unknown } | undefined;
+
+        const isEnvelope =
+            !!d && typeof d === 'object' && ('status' in d || 'message' in d);
+
+        const httpOk = res.status >= 200 && res.status < 300;
+        const failed = envelopeFailed(d?.status);
+
+        return {
+            ok: httpOk && !failed,
+            httpOk,
+            envelopeLies: httpOk && failed,
+            status: res.status,
+            envelope: d?.status,
+            message: typeof d?.message === 'string' ? d.message : '',
+            data: d?.data,
+            isKoraEnvelope: isEnvelope,
+        };
+    } catch (e) {
+        // A transport failure, not an HTTP response. Only the message —
+        // never the error object.
+        const msg = (e as AxiosError)?.message ?? 'unknown transport error';
+        return {
+            ok: false,
+            httpOk: false,
+            envelopeLies: false,
+            status: 0,
+            envelope: undefined,
+            message: msg,
+            data: undefined,
+            isKoraEnvelope: false,
+        };
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Reporting
+   ═══════════════════════════════════════════════════════════════════════ */
+
+const line = (s = '') => console.log(s);
+const rule = () => line('─'.repeat(72));
+
+function show(label: string, p: Probe): void {
+    /**
+     * `NOT ATTEMPTED` and `NO RESPONSE` are different facts and were being
+     * reported identically. One means a missing local config value, the
+     * other means the API did not answer — and conflating them sends you
+     * reading network logs for a line you could have added to .env.
+     */
+    const verdict = p.skipped
+        ? 'NOT ATTEMPTED'
+        : p.status === 0
+          ? 'NO RESPONSE'
+          : p.envelopeLies
+            ? `${p.status} but status=${JSON.stringify(p.envelope)}`
+            : p.ok
+              ? 'OK'
+              : `HTTP ${p.status}`;
+
+    line(`  ${label.padEnd(44)} ${verdict}`);
+    if (p.message) line(`      message: ${p.message}`);
+
+    if (p.envelopeLies) {
+        line('      ⚠ 2xx on the wire, FAILURE in the envelope. This is a business');
+        line('        failure, not a success — read `message`, not the status code.');
+    }
+    if (!p.isKoraEnvelope && p.status >= 200 && p.status < 300) {
+        line('      ⚠ 200 but NOT a Kora envelope — this is probably not the API');
+    }
+}
+
+/**
+ * Renders one field's constraint detail.
+ *
+ * ── This function is the whole point of the script ───────────────────
+ *
+ * The first version did `String(detail)`, which prints `[object Object]`
+ * for every nested value — and the nested value IS the constraint. A live
+ * run produced eight lines of `[object Object]` and harvested nothing,
+ * which is worse than useless: it looked like output.
+ *
+ * Known message keys first, then full JSON. Never `String()` on an object.
+ */
+function renderDetail(detail: unknown): string {
+    if (detail === null || detail === undefined) return String(detail);
+    if (typeof detail === 'string') return detail;
+    if (typeof detail === 'number' || typeof detail === 'boolean') return String(detail);
+    if (Array.isArray(detail)) return detail.map(renderDetail).join('; ');
+
+    if (typeof detail === 'object') {
+        const o = detail as Record<string, unknown>;
+        for (const k of ['message', 'msg', 'error', 'description', 'detail']) {
+            if (typeof o[k] === 'string') return o[k] as string;
+        }
+        try {
+            return JSON.stringify(detail);
+        } catch {
+            return '[unserialisable]';
+        }
+    }
+
+    return String(detail);
+}
+
+/** Pretty-prints whatever a 422 put in `data`, which is where the real schema lives. */
+function showFieldErrors(p: Probe): void {
+    const d = p.data;
+    if (!d || typeof d !== 'object') {
+        line('      (no per-field detail)');
+        return;
+    }
+
+    for (const [field, detail] of Object.entries(d as Record<string, unknown>)) {
+        line(`      ${field.padEnd(30)} ${renderDetail(detail)}`);
+    }
+
+    /**
+     * The raw body too, always.
+     *
+     * A backstop against exactly the bug above: if `renderDetail` ever
+     * misses a shape, the real content is still on screen rather than
+     * silently flattened. Costs a line, saves a live run.
+     */
+    try {
+        line(`      raw: ${JSON.stringify(d).slice(0, 900)}`);
+    } catch {
+        line('      raw: [unserialisable]');
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Candidate paths
+   ═══════════════════════════════════════════════════════════════════════
+
+   Candidates rather than one assumed path, for the same reason the card
+   probe tried seven base paths: the documented one was not the working one,
+   and the bare host answered 200 from something that was not the API at all.
+   Whichever of these returns a Kora envelope is the real one.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/*
+   CONFIRMED against the live API on 30 Nov. Candidates that 404'd are gone:
+   keeping them would mean re-reading nine lines of noise on every run.
+
+     /api/v1/balances                    200, secret key
+     /api/v1/balance                     404 — does not exist
+     /api/v1/misc/banks                  401 on the SECRET key; wants public
+     /api/v1/banks                       404 — does not exist
+     /api/v1/misc/banks/resolve          exists; takes { bank, account }
+     /api/v1/misc/bank-account/resolve   404
+     /api/v1/account/resolve             404
+*/
+
+const BALANCE_PATH = '/api/v1/balances';
+const BANKS_PATH = '/api/v1/misc/banks';
+const RESOLVE_PATH = '/api/v1/misc/banks/resolve';
+
+/** Documented, pk-authenticated. USD/GBP bank support by destination country. */
+const COUNTRIES_PATH = '/api/v1/misc/payout-countries-by-currency-code';
+
+/** Documented, pk-authenticated. Mobile-money operators — GH for GHS, KE for KES. */
+const MMO_PATH = '/api/v1/misc/mobile-money';
+
+/**
+ * Documented as the single disbursement endpoint for both bank and crypto
+ * destinations, distinguished by `destination.type`. Still probed rather
+ * than assumed, because one path being documented correctly is not evidence
+ * about the payload.
+ */
+const DISBURSE_PATH = '/api/v1/transactions/disburse';
+
+/**
+ * Beneficiaries. Documented, secret key, keyed on a MERCHANT-supplied
+ * `reference` rather than a Kora id — which means Vyre's own
+ * BeneficiaryPaymentDetail.id can be the reference and no new column is
+ * needed to join the two systems.
+ */
+const BENEFICIARY_PATH = '/api/v1/payouts/beneficiaries';
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Stages
+   ═══════════════════════════════════════════════════════════════════════ */
+
+async function stageAuth(): Promise<void> {
+    rule();
+    line('AUTH — both keys, because this API wants both');
+    rule();
+
+    show(`GET ${BALANCE_PATH}  [secret]`, await send('GET', BALANCE_PATH, undefined, 'secret'));
+    show(`GET ${BANKS_PATH}?countryCode=NG  [public]`,
+        await send('GET', `${BANKS_PATH}?countryCode=NG`, undefined, 'public'));
+
+    line();
+    line('  The misc endpoint 401s on the secret key and the balances endpoint');
+    line('  works with it. If the second line above is also 401, the PUBLIC key');
+    line('  is wrong or unset — not the secret one.');
+    line();
+}
+
+async function stageBalance(): Promise<void> {
+    rule();
+    line('BALANCE — which currency pots exist, and is a payout float funded?');
+    rule();
+
+    const p = await send('GET', BALANCE_PATH);
+    show(`GET ${BALANCE_PATH}`, p);
+
+    if (p.ok && p.data) {
+        line(`      ${JSON.stringify(p.data).slice(0, 700)}`);
+        line();
+        line('      A live run returned per-currency pots with `available_balance` and');
+        line('      `pending_balance`, plus `issuing_balance` under USD only — the same');
+        line('      card-side shape. So payouts draw on `available_balance`, and the');
+        line('      card float is a THIRD pot that a payout must not be able to spend.');
+        line('      Whatever the adapter reads, it should not be the issuing one.');
+    }
+    line();
+}
+
+async function stageBanks(country: string): Promise<void> {
+    rule();
+    line(`BANKS — the list beneficiaries are built against (${country})`);
+    rule();
+
+    const path = `${BANKS_PATH}?countryCode=${country}`;
+    const p = await send('GET', path, undefined, 'public');
+    show(`GET ${path}  [public]`, p);
+
+    if (p.ok && Array.isArray(p.data)) {
+        line(`      ${p.data.length} banks`);
+        line(`      first: ${JSON.stringify(p.data[0])}`);
+        line(`      last:  ${JSON.stringify(p.data[p.data.length - 1])}`);
+        line();
+        line('      The CODE field name above is what a beneficiary row must store, and');
+        line('      it is the field `resolve` and `disburse` take as `bank`.');
+        line();
+        line('      Nuvion bank codes are NOT assumed portable. If these are');
+        line('      Kora-internal ids rather than NIP codes, every saved beneficiary');
+        line('      needs remapping and this is a migration, not a swap.');
+    } else if (p.status === 401) {
+        line('      401 here means KORA_PUBLIC_KEY is unset or wrong. The secret key');
+        line('      cannot read this endpoint at all.');
+    }
+    line();
+}
+
+interface KoraBank {
+    name: string;
+    slug: string;
+    code: string;
+    country: string;
+    nibss_bank_code: string;
+}
+
+async function fetchBanks(country: string): Promise<KoraBank[] | null> {
+    const p = await send('GET', `${BANKS_PATH}?countryCode=${country}`, undefined, 'public');
+    return p.ok && Array.isArray(p.data) ? (p.data as KoraBank[]) : null;
+}
+
+/**
+ * How big the beneficiary migration actually is.
+ *
+ * ── Why this is not a formality ──────────────────────────────────────
+ *
+ * A live list showed `code` and `nibss_bank_code` agreeing for one bank and
+ * disagreeing for another — 9 Payment Service Bank is 120001/120001, while
+ * ZINTERNET-KONGAPAY is 939/100025. So Kora's `code` is Kora's own
+ * identifier and happens to equal the NIP code often enough to look like
+ * the same field.
+ *
+ * Nigerian beneficiaries are stored against NIP codes almost everywhere, so
+ * any saved Nuvion beneficiary has to be re-keyed. Copying the old column
+ * across would work for most banks and silently send money to the wrong
+ * institution for the rest — which is the worst available outcome, because
+ * it fails for a minority and therefore survives testing.
+ *
+ * This stage says how many rows that is before anyone decides how to handle
+ * it.
+ */
+async function stageCodes(country: string): Promise<void> {
+    rule();
+    line(`BANK CODES — how far Kora's \`code\` differs from the NIP code (${country})`);
+    rule();
+
+    const banks = await fetchBanks(country);
+    if (!banks) {
+        line('  Could not read the bank list — run --banks first to see why.');
+        line();
+        return;
+    }
+
+    const same = banks.filter((b) => b.code === b.nibss_bank_code);
+    const differ = banks.filter((b) => b.code !== b.nibss_bank_code);
+    const missing = banks.filter((b) => !b.nibss_bank_code);
+
+    line(`  ${banks.length} banks`);
+    line(`  ${same.length} where code === nibss_bank_code`);
+    line(`  ${differ.length} where they DIFFER`);
+    if (missing.length) line(`  ${missing.length} with no nibss_bank_code at all`);
+    line();
+
+    if (differ.length) {
+        line('  The ones that would be silently misrouted by a straight column copy:');
+        line();
+        line(`      ${'name'.padEnd(38)} ${'kora code'.padEnd(11)} nibss`);
+        for (const b of differ.slice(0, 25)) {
+            line(`      ${b.name.slice(0, 36).padEnd(38)} ${b.code.padEnd(11)} ${b.nibss_bank_code}`);
+        }
+        if (differ.length > 25) line(`      … and ${differ.length - 25} more`);
+        line();
+    }
+
+    // Duplicate NIP codes would make the reverse mapping ambiguous, which is
+    // worth knowing before writing a migration that assumes it is a function.
+    const byNibss = new Map<string, KoraBank[]>();
+    for (const b of banks) {
+        if (!b.nibss_bank_code) continue;
+        const list = byNibss.get(b.nibss_bank_code) ?? [];
+        list.push(b);
+        byNibss.set(b.nibss_bank_code, list);
+    }
+    const ambiguous = [...byNibss.entries()].filter(([, v]) => v.length > 1);
+
+    if (ambiguous.length) {
+        line(`  ⚠ ${ambiguous.length} NIP codes map to MORE THAN ONE Kora bank.`);
+        line('    A NIP-code to Kora-code migration is not a function for these —');
+        line('    each one needs a decision, not a lookup.');
+        line();
+        for (const [nip, list] of ambiguous.slice(0, 10)) {
+            line(`      ${nip}  ->  ${list.map((b) => `${b.name} (${b.code})`).join(' | ')}`);
+        }
+        line();
+    } else {
+        line('  Every nibss_bank_code maps to exactly one Kora bank, so the');
+        line('  migration is a clean lookup keyed on nibss_bank_code.');
+        line();
+    }
+}
+
+/**
+ * Which column does `bank` actually mean?
+ *
+ * The earlier run passed 058 — GTBank's NIP code — and got back "We couldn't
+ * find this bank account", which proves the PAYLOAD shape but not which
+ * identifier was accepted: that message is about the account, so the bank
+ * value may have been taken, or ignored, or never reached.
+ *
+ * This settles it by comparison rather than by reading docs. Three calls
+ * with the same dummy account: a bank where the two codes differ, tried both
+ * ways, plus a code that exists in neither column. Whichever of the first two
+ * produces the same error as the nonsense one is the column Kora does NOT
+ * accept.
+ *
+ * Non-mutating — name enquiry moves nothing.
+ */
+async function stageBankColumn(country: string, account: string): Promise<void> {
+    rule();
+    line('BANK COLUMN — does `bank` mean Kora\'s code or the NIP code?');
+    rule();
+
+    const banks = await fetchBanks(country);
+    if (!banks) {
+        line('  Could not read the bank list — run --banks first.');
+        line();
+        return;
+    }
+
+    const probe = banks.find((b) => b.code !== b.nibss_bank_code && b.nibss_bank_code);
+    if (!probe) {
+        line('  No bank in this list has differing codes, so the question cannot be');
+        line('  decided here — and it also does not matter for this country.');
+        line();
+        return;
+    }
+
+    /**
+     * ── The account number is supplied, never invented ───────────────
+     *
+     * This used a hardcoded 0000000000, described in a comment as
+     * "well-formed, not a real account". That was an assumption with
+     * nothing behind it, and it was wrong: the number resolved to a real
+     * Access Bank customer, and a stranger's name was printed to a terminal
+     * as a side effect of a schema probe.
+     *
+     * Nigerian name enquiry is open by design — anyone can resolve any
+     * account before sending money — so the harm was small. The reasoning
+     * was still bad: "certainly fake" is not something you can know about
+     * somebody else's account numbering, and the script had no need to find
+     * out. Pass an account you own.
+     */
+    line(`  using ${probe.name}`);
+    line(`      kora code  ${probe.code}`);
+    line(`      nibss code ${probe.nibss_bank_code}`);
+    line(`      account    ${account} (supplied)`);
+    line();
+
+    const trials: Array<[string, string]> = [
+        ['kora code', probe.code],
+        ['nibss code', probe.nibss_bank_code],
+        ['nonsense', '00000'],
+    ];
+
+    const seen: Array<{ label: string; status: number; message: string }> = [];
+
+    for (const [label, bank] of trials) {
+        const p = await send('POST', RESOLVE_PATH, { bank, account }, 'public');
+        show(`${label.padEnd(12)} bank=${bank}`, p);
+
+        /**
+         * The data matters as much as the status.
+         *
+         * A first run reported OK for a deliberately fake account, because
+         * only the HTTP code was read. If an account name comes back, the
+         * lookup genuinely succeeded and that account exists; if `data` is
+         * empty behind a 200, it did not.
+         */
+        if (p.data !== undefined) line(`      data: ${JSON.stringify(p.data).slice(0, 300)}`);
+        if (p.status === 422) showFieldErrors(p);
+
+        seen.push({ label, status: p.status, message: p.message });
+    }
+
+    line();
+    const nonsense = seen[2];
+    const matchesNonsense = seen
+        .slice(0, 2)
+        .filter((t) => t.status === nonsense.status && t.message === nonsense.message);
+
+    if (matchesNonsense.length === 1) {
+        const rejected = matchesNonsense[0].label;
+        const accepted = rejected === 'kora code' ? 'nibss code' : 'kora code';
+        line(`  VERDICT: \`bank\` is the ${accepted}.`);
+        line(`  The ${rejected} answered identically to a nonsense value.`);
+    } else if (matchesNonsense.length === 2) {
+        line('  Both real codes answered like the nonsense one. Either this bank');
+        line('  is not resolvable, or the bank value is not validated at all here —');
+        line('  in which case only a real account number can settle it.');
+    } else {
+        line('  Neither real code answered like the nonsense one, so BOTH appear to');
+        line('  be accepted — Kora normalises internally and either column resolves.');
+        line();
+        line('  Read the two `data` lines before trusting that. If both are empty');
+        line('  behind a 200, neither lookup actually found anything and this stage');
+        line('  has only proved that both codes are RECOGNISED, not that either');
+        line('  resolves. Recognition is still the answer to the migration question,');
+        line('  but it is a weaker claim than it looks.');
+        line();
+        line('  Send the Kora `code` regardless — it is the field their own list is');
+        line('  keyed on, and the one their examples use.');
+    }
+    line();
+}
+
+/** Bank support by destination country, per currency. Public key. */
+async function stageCountries(currencies: string[]): Promise<void> {
+    rule();
+    line(`PAYOUT COUNTRIES — where bank payouts are supported (${currencies.join(', ')})`);
+    rule();
+
+    for (const currency of currencies) {
+        const path = `${COUNTRIES_PATH}/${currency}`;
+        const p = await send('GET', path, undefined, 'public');
+        show(`GET ${path}  [public]`, p);
+
+        if (p.ok && p.data) {
+            line(`      ${JSON.stringify(p.data).slice(0, 700)}`);
+            line();
+            line('      The response says `countryCode` while their integration note');
+            line('      says to send `iso2`. The response is the one to believe.');
+        }
+        line();
+    }
+}
+
+/**
+ * The beneficiary contract, harvested the same way.
+ *
+ * ── Why this needs its own stage ─────────────────────────────────────
+ *
+ * Their beneficiary doc marks SIX address fields required — country, state,
+ * city, zip_code, street, full_address — plus first_name, last_name,
+ * beneficiary_type, account_type, account_number_type, payment_method and
+ * routing_number. That is more than Nuvion asked for, not less, and it
+ * decides whether a USD payout can be built from what Vyre already holds
+ * about a recipient or needs a new set of questions.
+ *
+ * It also settles a contradiction in their own docs: the field table lists
+ * `address_information.country` at the TOP level while their sample request
+ * nests the whole block inside `bank_account`. Both cannot be right, and a
+ * 422 says which.
+ *
+ * Safe to run outright. Creating a beneficiary moves no money, and this
+ * payload is malformed so it creates nothing either.
+ */
+async function stageBeneficiarySchema(): Promise<void> {
+    rule();
+    line('BENEFICIARY SCHEMA — what a USD recipient actually requires');
+    rule();
+
+    const cases: Array<{ label: string; body: unknown }> = [
+        {
+            // Their SAMPLE's shape: address_information nested in bank_account.
+            label: 'address_information nested inside bank_account (their sample)',
+            body: {
+                reference: '',
+                destination: {
+                    type: 'bank_account',
+                    currency: 'XXX',
+                    customer: { name: '', email: 'not-an-email' },
+                    bank_account: {
+                        account: '',
+                        account_name: '',
+                        bank_name: '',
+                        beneficiary_type: 'not_a_type',
+                        first_name: '',
+                        last_name: '',
+                        account_type: 'not_a_type',
+                        account_number_type: 'not_a_type',
+                        payment_method: 'not_a_method',
+                        routing_number: '',
+                        address_information: {
+                            country: '',
+                            state: '',
+                            city: '',
+                            zip_code: '',
+                            street: '',
+                            full_address: '',
+                        },
+                    },
+                },
+            },
+        },
+        {
+            // Their TABLE's shape: address_information one level up.
+            label: 'address_information as a sibling of bank_account (their table)',
+            body: {
+                reference: '',
+                destination: {
+                    type: 'bank_account',
+                    currency: 'XXX',
+                    customer: { name: '', email: 'not-an-email' },
+                    bank_account: { account: '', account_name: '', bank_name: '' },
+                    address_information: { country: '', state: '', city: '' },
+                },
+            },
+        },
+        {
+            // Nothing but the envelope. Whatever it names is the true
+            // required set, with no help from a document.
+            label: 'bare envelope — let Kora list the requirements itself',
+            body: { reference: '', destination: { type: 'bank_account' } },
+        },
+    ];
+
+    for (const c of cases) {
+        line(`  ── ${c.label} ──`);
+        const p = await send('POST', BENEFICIARY_PATH, c.body);
+        show(`POST ${BENEFICIARY_PATH}`, p);
+        if (p.status === 422 || p.status === 400) showFieldErrors(p);
+        if (p.status === 404) line('      404 — wrong path, not a payload problem.');
+        line();
+    }
+
+    line('  Read out of the above:');
+    line();
+    line('    1. WHERE address_information lives. Their table and their own');
+    line('       sample disagree, and only one shape validates.');
+    line();
+    line('    2. Whether the six address fields are genuinely required. If they');
+    line('       are, a USD payout needs a real recipient address, and the');
+    line('       placeholder arrangement Nuvion allowed on the African rails');
+    line('       does not carry over to this one.');
+    line();
+    line('    3. Whether a beneficiary is required for a payout at all, or only');
+    line('       a convenience. The NG rail resolves on { bank, account } alone,');
+    line('       so inline details may still work for local payouts.');
+    line();
+}
+
+/**
+ * What a bank_account needs, PER CURRENCY.
+ *
+ * ── Why this is the only way to ask ──────────────────────────────────
+ *
+ * A first run sent `currency: 'XXX'` and got back every documented
+ * bank_account field marked "is not allowed" — account, account_name,
+ * bank_name, first_name, routing_number, address_information, all of them.
+ * That reads like Kora rejecting its own documentation, and it is not:
+ * `destination.currency` was invalid, so Kora could not choose a sub-schema
+ * and disallowed every field belonging to any of them.
+ *
+ * The bank_account shape is CONDITIONAL ON THE CURRENCY. Which means the
+ * question "does a Naira payout need the recipient's address" cannot be
+ * answered from the USD documentation at all — only by sending a valid NGN
+ * and an empty bank_account, and reading what Kora then says is required.
+ *
+ * That distinction matters for the product and not just the code: six
+ * address fields on a Naira transfer is a form nobody fills in, and the
+ * answer decides whether the NG flow stays as short as it is today.
+ *
+ * Creates nothing — an empty bank_account cannot validate.
+ */
+async function stageCurrencySchema(currencies: string[]): Promise<void> {
+    rule();
+    line(`BANK ACCOUNT SCHEMA PER CURRENCY — ${currencies.join(', ')}`);
+    rule();
+    line('  The schema is gated on a VALID currency, so each of these asks');
+    line('  Kora what THAT corridor requires rather than what the USD docs say.');
+    line();
+
+    for (const currency of currencies) {
+        line(`  ── ${currency} ──`);
+
+        const p = await send('POST', BENEFICIARY_PATH, {
+            // Non-empty: "reference is not allowed to be empty" otherwise
+            // masks everything else behind one complaint.
+            reference: `vyre-schema-probe-${currency.toLowerCase()}`,
+            destination: {
+                type: 'bank_account',
+                currency,
+                customer: { name: 'Probe Probe', email: 'probe@example.com' },
+                // Empty on purpose: Kora then has to enumerate what belongs
+                // in here for this currency.
+                bank_account: {},
+            },
+        });
+
+        show(`POST ${BENEFICIARY_PATH}  currency=${currency}`, p);
+
+        if (p.status === 422 || p.status === 400) {
+            showFieldErrors(p);
+        } else if (p.ok) {
+            // Should not happen with an empty bank_account. If it does, a
+            // beneficiary was created and that reference needs deleting.
+            line('      ⚠ ACCEPTED. An empty bank_account validated, which means a');
+            line(`        beneficiary now exists under the probe reference above.`);
+            line(`      ${JSON.stringify(p.data).slice(0, 400)}`);
+        }
+
+        line();
+    }
+
+    line('  Read the per-field lines above, not the docs:');
+    line();
+    line('    · a field listed as REQUIRED is one this corridor cannot go without');
+    line('    · a field listed as NOT ALLOWED belongs to a different corridor');
+    line('    · if address_information is absent from the NGN list entirely, the');
+    line('      Naira flow needs no recipient address and the form stays short');
+    line();
+}
+
+/** Mobile-money operators. GH for GHS, KE for KES. Public key. */
+async function stageMmo(countries: string[]): Promise<void> {
+    rule();
+    line(`MOBILE MONEY — operators for ${countries.join(', ')}`);
+    rule();
+
+    for (const country of countries) {
+        const path = `${MMO_PATH}?countryCode=${country}`;
+        const p = await send('GET', path, undefined, 'public');
+        show(`GET ${path}  [public]`, p);
+
+        if (p.ok && p.data) {
+            line(`      ${JSON.stringify(p.data).slice(0, 900)}`);
+            line();
+            line('      Note `min` and `max` per operator — a per-network amount limit');
+            line('      that nothing in the Nuvion rail table had. A payout above an');
+            line('      operator ceiling has to be refused before it is attempted,');
+            line('      which means these numbers belong in the rail config.');
+        }
+        line();
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   CONVERSION — finding the endpoint, then its schema
+   ═══════════════════════════════════════════════════════════════════════
+
+   Kora DOES convert between currencies. What was measured earlier is
+   narrower than what got written down: `disburse` carries no from_currency,
+   source_currency, fx or quote field, so the PAYOUT CALL does not convert
+   and debits the pot matching the destination currency. Conversion is a
+   separate operation that moves money between our own pots beforehand.
+
+   Reading "no FX on disburse" as "no FX at Kora" was a wrong
+   generalisation, and it reached six files before being caught. This stage
+   exists to replace that guess with a measurement.
+
+   ── This stage CANNOT move money, by construction ───────────────────
+
+   Conversion debits one real pot and credits another. Unlike name enquiry
+   or a bank list, a successful call here has a financial effect — so the
+   usual "send it and read the error" approach is not safe unmodified.
+
+   Every payload below is deliberately malformed in at least one way that
+   no reasonable API could interpret as a valid conversion:
+
+     · the currency is XTS, the ISO 4217 code reserved for testing, which
+       Kora cannot hold a pot in
+     · or the amount is absent, or a non-numeric string
+     · or the two currencies are identical, which is not a conversion
+
+   The 422 that comes back still names the fields, which is the whole point.
+   Schema discovery costs nothing; execution is left to a separate
+   first-conversion script with its own ceiling, the way the first payout
+   was done at ₦100 rather than discovered at scale.
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Paths worth trying. None of these is claimed to exist — that is what the
+ * stage is for. Ordered roughly by how Kora names things elsewhere
+ * (`/transactions/disburse`, `/misc/*`, `/balances`).
+ */
+const CONVERT_CANDIDATES: Array<{ path: string; method: 'GET' | 'POST' }> = [
+    { path: '/api/v1/transactions/convert', method: 'POST' },
+    { path: '/api/v1/transactions/exchange', method: 'POST' },
+    { path: '/api/v1/conversions', method: 'POST' },
+    { path: '/api/v1/conversion', method: 'POST' },
+    { path: '/api/v1/convert', method: 'POST' },
+    { path: '/api/v1/exchange', method: 'POST' },
+    { path: '/api/v1/fx/convert', method: 'POST' },
+    { path: '/api/v1/fx/quote', method: 'POST' },
+    { path: '/api/v1/swap', method: 'POST' },
+    { path: '/api/v1/balances/convert', method: 'POST' },
+    { path: '/api/v1/currency-conversion', method: 'POST' },
+];
+
+/** Rate lookups, which are usually GET and often on the public key. */
+const RATE_CANDIDATES: string[] = [
+    '/api/v1/fx/rates',
+    '/api/v1/rates',
+    '/api/v1/misc/fx-rates',
+    '/api/v1/misc/rates',
+    '/api/v1/misc/exchange-rates',
+    '/api/v1/conversions/rates',
+    '/api/v1/transactions/rates',
+];
+
+/**
+ * A payload that is structurally plausible and financially inert.
+ *
+ * XTS is reserved by ISO 4217 for testing and no provider holds a pot in
+ * it, so even a wholly permissive endpoint cannot execute this. The field
+ * names are guesses on purpose: the 422 tells us the real ones, and a
+ * guessed name that comes back "is not allowed" is as informative as one
+ * that comes back required.
+ */
+function inertConvertPayload(): Record<string, unknown> {
+    return {
+        from_currency: 'XTS',
+        to_currency: 'XTS',
+        amount: 'not-a-number',
+        reference: `vyre-probe-convert-${Date.now()}`,
+    };
+}
+
+/**
+ * Was this path real?
+ *
+ * 404 means no. Anything that answers in Kora's envelope — 401, 403, 422,
+ * 200 — means the route exists and something else stopped us. That
+ * distinction is the entire first phase: with eleven candidates, telling
+ * "wrong path" from "right path, wrong payload" is what narrows it to one.
+ */
+function pathVerdict(p: Probe): 'MISSING' | 'EXISTS' | 'UNCLEAR' {
+    if (p.skipped || p.status === 0) return 'UNCLEAR';
+    if (p.status === 404) return 'MISSING';
+    if (p.status === 422 || p.status === 400) return 'EXISTS';
+    if (p.status === 401 || p.status === 403) return 'EXISTS';
+    if (p.status >= 200 && p.status < 300) return 'EXISTS';
+    return 'UNCLEAR';
+}
+
+async function stageConvert(): Promise<void> {
+    rule();
+    line('CONVERSION — path discovery, then schema');
+    rule();
+    line('  Kora has conversion; this establishes WHERE and WHAT IT TAKES.');
+    line('  No payload here can execute: every one names XTS (ISO 4217 test');
+    line('  currency) with a non-numeric amount. Schema only.');
+    line();
+
+    const found: Array<{ path: string; method: string; auth: string; status: number }> = [];
+
+    /* ── Phase 1: which path answers at all ──────────────────────────── */
+
+    line('  PHASE 1 — does the route exist');
+    line();
+
+    for (const c of CONVERT_CANDIDATES) {
+        /**
+         * Secret key first. Conversion moves money, so it belongs on the
+         * secret key the way balances and disburse do — but 401 is
+         * ambiguous at Kora (wrong key, or an un-whitelisted IP, or
+         * "not authorized to access this resource" which turned out to
+         * ALSO be the IP), so a 401 is retried on the public key to tell
+         * those apart.
+         */
+        const p = await send(c.method, c.path, inertConvertPayload(), 'secret');
+        const verdict = pathVerdict(p);
+
+        if (verdict === 'MISSING') {
+            line(`    404  ${c.method.padEnd(4)} ${c.path}`);
+            continue;
+        }
+
+        show(`${c.method} ${c.path}  [secret]  → ${verdict}`, p);
+
+        if (p.status === 401) {
+            const pub = await send(c.method, c.path, inertConvertPayload(), 'public');
+            if (pub.status !== 401) {
+                line('      ↑ answered on the PUBLIC key, so the 401 above was the key,');
+                line('        not the IP. Conversion on a public key would be surprising');
+                line('        for an endpoint that moves money — worth querying with Kora.');
+                show(`${c.method} ${c.path}  [public]`, pub);
+                found.push({ path: c.path, method: c.method, auth: 'public', status: pub.status });
+                if (pub.status === 422) showFieldErrors(pub);
+                line();
+                continue;
+            }
+            line('      ↑ 401 on BOTH keys. At Kora that is usually the IP whitelist,');
+            line('        not the credentials. Confirm this machine\'s egress IP is');
+            line('        whitelisted before concluding the route is unavailable.');
+        }
+
+        if (p.status === 422) showFieldErrors(p);
+        found.push({ path: c.path, method: c.method, auth: 'secret', status: p.status });
+        line();
+    }
+
+    /* ── Phase 2: rate lookups ───────────────────────────────────────── */
+
+    line();
+    line('  PHASE 2 — is there a rate or quote lookup');
+    line();
+    line('    A read-only rate endpoint matters more than it looks: it is what');
+    line('    lets the app show a user what they will receive BEFORE committing,');
+    line('    and what lets a conversion be reconciled against the rate quoted.');
+    line();
+
+    for (const path of RATE_CANDIDATES) {
+        // Public key first: every /misc/* endpoint wants the public one, and
+        // a rate table is public information at most providers.
+        const pub = await send('GET', path, undefined, 'public');
+
+        if (pathVerdict(pub) === 'MISSING') {
+            const sec = await send('GET', path, undefined, 'secret');
+            if (pathVerdict(sec) === 'MISSING') {
+                line(`    404  GET  ${path}`);
+                continue;
+            }
+            show(`GET ${path}  [secret]`, sec);
+            if (sec.ok && sec.data) line(`      ${JSON.stringify(sec.data).slice(0, 700)}`);
+            found.push({ path, method: 'GET', auth: 'secret', status: sec.status });
+            line();
+            continue;
+        }
+
+        show(`GET ${path}  [public]`, pub);
+        if (pub.ok && pub.data) line(`      ${JSON.stringify(pub.data).slice(0, 700)}`);
+        found.push({ path, method: 'GET', auth: 'public', status: pub.status });
+        line();
+    }
+
+    /* ── Phase 3: squeeze the schema out of whatever answered ─────────── */
+
+    const schemaTargets = found.filter((f) => f.status === 422 || f.status === 400);
+
+    if (schemaTargets.length) {
+        line();
+        line('  PHASE 3 — field names, from the validation errors');
+        line();
+
+        /**
+         * Several deliberately-wrong shapes, so a field's real name shows up
+         * whether it comes back "required" or "not allowed".
+         *
+         * This is the technique that produced the whole disburse contract at
+         * zero cost, and it beat their documentation three times — on where
+         * address_information nests, on intermediary_routing_number, and on
+         * amount's type.
+         */
+        const shapes: Array<[string, Record<string, unknown>]> = [
+            ['empty body', {}],
+            ['snake_case', { from_currency: 'XTS', to_currency: 'XTS', amount: 'x' }],
+            ['camelCase', { fromCurrency: 'XTS', toCurrency: 'XTS', amount: 'x' }],
+            ['source/destination', { source_currency: 'XTS', destination_currency: 'XTS', amount: 'x' }],
+            ['from/to', { from: 'XTS', to: 'XTS', amount: 'x' }],
+            ['currency + target', { currency: 'XTS', target_currency: 'XTS', amount: 'x' }],
+            ['nested source', { source: { currency: 'XTS', amount: 'x' }, destination: { currency: 'XTS' } }],
+        ];
+
+        for (const t of schemaTargets) {
+            line(`    ── ${t.method} ${t.path} [${t.auth}] ──`);
+            for (const [label, body] of shapes) {
+                const p = await send(
+                    t.method as 'GET' | 'POST',
+                    t.path,
+                    body,
+                    t.auth as 'secret' | 'public',
+                );
+                line(`      ${label.padEnd(22)} ${p.status}  ${p.message.slice(0, 90)}`);
+                if (p.status === 422 || p.status === 400) showFieldErrors(p);
+            }
+            line();
+        }
+    }
+
+    /* ── What to do with the output ───────────────────────────────────── */
+
+    line();
+    rule();
+    line('WHAT THIS TELLS YOU');
+    rule();
+
+    if (!found.length) {
+        line('  Nothing answered. Two readings, and they are NOT the same:');
+        line();
+        line('   1. every candidate 404\'d — the path is none of the eleven guessed');
+        line('      here, and the answer is Kora\'s own documentation or support.');
+        line('   2. everything 401\'d — almost certainly this machine\'s IP. That');
+        line('      rotates on consumer broadband; it caused a wrong diagnosis');
+        line('      once already and an email to Kora that should not have been');
+        line('      sent. Check the egress IP before concluding anything.');
+        line();
+        line('  Scroll up: a wall of 404s is reading 1, a wall of 401s is reading 2.');
+        line();
+        return;
+    }
+
+    line('  Routes that answered:');
+    for (const f of found) line(`    ${String(f.status).padEnd(4)} ${f.method.padEnd(4)} ${f.path}  [${f.auth}]`);
+    line();
+    line('  Then, from the field lines above, settle these four and nothing else:');
+    line();
+    line('   1. FIELD NAMES — the exact spelling of the source currency, the');
+    line('      destination currency and the amount. Guessed names that came back');
+    line('      "not allowed" are as informative as ones that came back required.');
+    line();
+    line('   2. WHICH AMOUNT. A conversion can be quoted on the amount you SEND');
+    line('      or the amount you want to RECEIVE, and the difference is the whole');
+    line('      user experience: "convert ₦50,000" versus "I need $30". If both');
+    line('      are accepted, the app should send the one the user typed.');
+    line();
+    line('   3. QUOTE, OR STRAIGHT THROUGH. If a rate endpoint exists, or if the');
+    line('      convert response carries a quote id to confirm, then conversion is');
+    line('      TWO calls and a rate can expire between them. If it is one call,');
+    line('      the rate is whatever Kora applies and we learn it afterwards.');
+    line('      This decides whether the app can show "you will receive X".');
+    line();
+    line('   4. IDEMPOTENCY. Does it take a reference, and does a repeat return');
+    line('      409 the way disburse does? A conversion retried without one is a');
+    line('      double conversion, and unlike a double payout there is no');
+    line('      recipient to notice.');
+    line();
+    line('  Do NOT run a real conversion from this script. It has no ceiling and');
+    line('  no confirmation. The first live one belongs in its own script with a');
+    line('  hard cap and a dry run, the way the first payout was done at ₦100.');
+    line();
+}
+
+async function stageResolve(account: string, bank: string): Promise<void> {
+    rule();
+    line('NAME ENQUIRY — resolving an account number to its holder');
+    rule();
+    line('  Non-mutating, and the single most valuable pre-send check there is:');
+    line('  a payout to a wrong-but-valid account number is not recoverable.');
+    line();
+
+    /**
+     * ── The field names are settled, and the status code is why ──────
+     *
+     * A live run against all three spellings gave:
+     *
+     *   { bank, account }                 400  "We couldn't find this bank
+     *                                          account. Please check the
+     *                                          details and try again."
+     *   { bank_code, account_number }     422  one-or-more-fields-invalid
+     *   { bankCode, accountNumber }       422  one-or-more-fields-invalid
+     *
+     * The 400 is the informative one. It is a BUSINESS failure — the payload
+     * validated, the lookup ran, and that account simply does not exist. The
+     * other two never got that far. So `bank` and `account` are the real
+     * names, established without a single valid account number.
+     *
+     * Kept as a single call now rather than nine: the question is answered,
+     * and re-asking it on every run is how output stops being read.
+     */
+    const p = await send('POST', RESOLVE_PATH, { bank, account }, 'public');
+    show(`POST ${RESOLVE_PATH}  { bank, account }  [public]`, p);
+
+    if (p.ok && p.data) {
+        line(`      ${JSON.stringify(p.data).slice(0, 400)}`);
+        line();
+        line('      Store the resolved name against the beneficiary and show it back');
+        line('      before sending. A payout to a wrong-but-valid account number is');
+        line('      not recoverable, and this call is the only thing standing in');
+        line('      front of that.');
+    }
+
+    if (p.status === 422) showFieldErrors(p);
+
+    if (p.status === 400) {
+        line('      400 = validated, looked up, no such account. The payload is right.');
+    }
+
+    if (p.status === 401) {
+        line('      401 = this endpoint wants the PUBLIC key; check KORA_PUBLIC_KEY.');
+    }
+    line();
+}
+
+/**
+ * An amount provably larger than anything Kora could fund, derived live.
+ *
+ * The second of the two guards on any disburse probe. Returns null when the
+ * balance cannot be read, and callers must then send nothing at all: without
+ * a known ceiling there is no guard, and the only safe move is to stop.
+ *
+ * A thousand times the largest pot covers both readings of `amount` — major
+ * units or minor — with room over. Derived rather than hardcoded because a
+ * literal is safe only until the float is funded past it, and then silently
+ * is not.
+ */
+async function unfundableAmount(): Promise<number | null> {
+    const pots = await send('GET', BALANCE_PATH);
+
+    /**
+     * ── Always SHOW the balance call ─────────────────────────────────
+     *
+     * This printed only "Could not read balances … run --balance first",
+     * with no status and no message. Refusing to send was right; refusing
+     * silently was not — a 401 (the IP moved), a 429 (too many probe calls)
+     * and a transport failure are three different problems and that line
+     * described none of them.
+     *
+     * The cost was a round trip to work out what a single status code would
+     * have said.
+     */
+    show(`GET ${BALANCE_PATH}  [guard]`, pots);
+
+    let ceiling = 0;
+
+    if (pots.ok && pots.data && typeof pots.data === 'object') {
+        for (const pot of Object.values(pots.data as Record<string, { available_balance?: unknown }>)) {
+            const v = pot?.available_balance;
+            if (typeof v === 'number' && Number.isFinite(v)) ceiling = Math.max(ceiling, v);
+        }
+    } else {
+        line();
+        line('  REFUSING TO SEND. The guard needs a known ceiling and there is none.');
+        line();
+
+        if (pots.status === 401) {
+            line('  401 on BALANCES, which worked before — so this is the whitelist,');
+            line('  not the key. A 102.89.x.x address is Nigerian consumer broadband');
+            line('  and rotates; it has very likely changed since it was added.');
+            line();
+            line('      curl -s https://api.ipify.org');
+            line();
+            line('  Compare that with what is in the Kora dashboard.');
+        } else if (pots.status === 429) {
+            line('  429 — rate limited by the probing itself. Wait and re-run.');
+        } else if (pots.status === 0) {
+            line('  No HTTP response at all: network, DNS or TLS, not Kora.');
+        } else {
+            line(`  HTTP ${pots.status}. The message above is Kora's own.`);
+        }
+
+        line();
+        return null;
+    }
+
+    if (ceiling <= 0) {
+        line();
+        line('  Balances read, but every available_balance is zero or missing.');
+        line('  A ceiling of zero makes the guard meaningless rather than safe,');
+        line('  so nothing is sent.');
+        line();
+        return null;
+    }
+
+    const amount = Math.floor(ceiling * 1000) + 1;
+    line(`      largest available pot   ${ceiling}`);
+    line(`      amount being sent       ${amount}  (unfundable by design)`);
+    line();
+    return amount;
+}
+
+/**
+ * The disbursement contract, per currency — the three questions left.
+ *
+ * ── Why the earlier run could not answer them ────────────────────────
+ *
+ * It sent `currency: 'XXX'`, and disburse gates its bank_account sub-schema
+ * on a valid currency exactly as beneficiaries do: both `bank` and `account`
+ * came back "is not allowed" rather than "is required". So the run proved
+ * the gating exists and learned nothing about any real corridor.
+ *
+ * With a valid currency and an empty bank_account, Kora has to enumerate
+ * what that corridor needs. Three things fall out:
+ *
+ *   1. The NGN disburse field set — which may differ from the NGN
+ *      BENEFICIARY field set. A saved beneficiary and an inline payout are
+ *      different endpoints and there is no reason to assume one contract.
+ *
+ *   2. Whether `amount` is a number or a string. Their table says number,
+ *      their own example sends "100". The control case below sends a
+ *      non-numeric string: if that is rejected while a numeric string is
+ *      accepted, strings are coerced and the adapter can keep sending the
+ *      decimal string it uses everywhere else.
+ *
+ *   3. WHETHER FX EXISTS. If no from_currency, source_currency or quote
+ *      field is ever named, and `currency` is the destination's alone, then
+ *      paying out naira requires holding naira — a treasury change, not an
+ *      adapter change. That is the finding that decides the architecture.
+ *
+ * Both guards still apply: an empty bank_account cannot validate, and the
+ * amount is unfundable if it somehow did.
+ */
+async function stageDisburseSchema(currencies: string[]): Promise<void> {
+    rule();
+    line(`DISBURSE SCHEMA PER CURRENCY — ${currencies.join(', ')}`);
+    rule();
+
+    const unfundable = await unfundableAmount();
+    if (unfundable === null) return;
+
+    for (const currency of currencies) {
+        line(`  ── ${currency} ──`);
+
+        const base = {
+            reference: `vyre-disburse-probe-${currency.toLowerCase()}-${Date.now()}`,
+            destination: {
+                type: 'bank_account',
+                currency,
+                narration: 'schema probe',
+                customer: { name: 'Probe Probe', email: 'probe@example.com' },
+                bank_account: {},
+            },
+        };
+
+        const cases: Array<[string, unknown]> = [
+            ['amount as NUMBER', { ...base, destination: { ...base.destination, amount: unfundable } }],
+            ['amount as STRING', { ...base, destination: { ...base.destination, amount: String(unfundable) } }],
+            // The control. If this is NOT rejected, `amount` is not being
+            // validated at all here and cases 1 and 2 prove nothing.
+            ['amount as "abc" (control)', { ...base, destination: { ...base.destination, amount: 'abc' } }],
+        ];
+
+        for (const [label, body] of cases) {
+            const p = await send('POST', DISBURSE_PATH, body);
+            show(`${label.padEnd(28)} currency=${currency}`, p);
+            if (p.status === 422 || p.status === 400) showFieldErrors(p);
+            line();
+        }
+    }
+
+    line('  Compare the three amount cases for each currency:');
+    line();
+    line('    · "abc" rejected, number and numeric-string accepted  -> send a string');
+    line('    · "abc" rejected, only number accepted                -> convert at the');
+    line('      adapter boundary, and NOWHERE above it');
+    line('    · "abc" NOT rejected  -> amount is unvalidated here and these cases');
+    line('      say nothing; the answer has to come from a real payout');
+    line();
+    line('  And scan every field name printed for from_currency / source_currency /');
+    line('  fx / quote. If none appears for any currency, there is no FX leg.');
+    line();
+}
+
+/**
+ * Which `destination.type` values exist.
+ *
+ * The enum probe told us `not_a_real_type is not a valid option` WITHOUT
+ * listing the options, which is the one unhelpful 422 Kora produces. So the
+ * set has to be found by elimination: a type that is accepted produces
+ * complaints about OTHER fields, while a rejected one produces
+ * "is not a valid option" against `destination.type` itself.
+ *
+ * `bank_account` and `crypto` are already known good. Mobile money is the
+ * open question — the misc/mobile-money endpoint lists GH and KE operators,
+ * so a rail exists, but nothing says what the destination type is called.
+ */
+async function stageTypes(): Promise<void> {
+    rule();
+    line('DESTINATION TYPES — found by elimination, since Kora will not list them');
+    rule();
+
+    const unfundable = await unfundableAmount();
+    if (unfundable === null) return;
+
+    const candidates = [
+        'bank_account',
+        'crypto',
+        'mobile_money',
+        'momo',
+        'mobile-money',
+        'mobilemoney',
+        'wallet',
+    ];
+
+    for (const type of candidates) {
+        const p = await send('POST', DISBURSE_PATH, {
+            reference: `vyre-type-probe-${type}-${Date.now()}`,
+            destination: {
+                type,
+                currency: 'GHS',
+                amount: unfundable,
+                narration: 'type probe',
+                customer: { name: 'Probe Probe', email: 'probe@example.com' },
+            },
+        });
+
+        /**
+         * ── Only a 422 is evidence either way ────────────────────────
+         *
+         * The first version asked "is `destination.type` among the field
+         * errors?" and called everything else ACCEPTED. A 409 carries no
+         * per-field data at all, so `wallet` — which answered 409 — was
+         * reported as a valid type on no evidence whatsoever.
+         *
+         * Three outcomes now, and the third is honest about not knowing:
+         *   422 naming destination.type   -> rejected
+         *   422 not naming it             -> accepted, and the other
+         *                                    complaints describe its shape
+         *   anything else                 -> UNKNOWN. Says nothing.
+         */
+        const data = p.data as Record<string, unknown> | undefined;
+        const isValidation = p.status === 422 || p.status === 400;
+        const hasFields = !!data && typeof data === 'object';
+
+        if (!isValidation) {
+            line(`  ${type.padEnd(16)} UNKNOWN — HTTP ${p.status} carries no field detail`);
+            if (p.message) line(`      message: ${p.message}`);
+
+            if (p.status === 409) {
+                line('      409 is Kora\'s "already carried out" — the idempotency');
+                line('      collision signal. On a disburse that means a request with');
+                line('      this reference reached them. The reference was unique and');
+                line('      the destination was empty, so nothing should have been');
+                line('      created — but CHECK THE DASHBOARD for this reference');
+                line('      rather than take that on trust.');
+            }
+            line();
+            continue;
+        }
+
+        const typeRejected = hasFields && 'destination.type' in data;
+        line(`  ${type.padEnd(16)} ${typeRejected ? 'NOT a valid type' : 'ACCEPTED as a type'}  (HTTP ${p.status})`);
+
+        // When the type is accepted, what it complains about instead IS the
+        // shape of that destination.
+        if (!typeRejected) showFieldErrors(p);
+    }
+
+    line();
+    line('  A type reported ACCEPTED is one Kora recognises — the remaining');
+    line('  complaints describe what that destination needs.');
+    line();
+}
+
+/**
+ * What `mobile_money` and `crypto` destinations contain.
+ *
+ * `--types` established that both are valid and that each wants a block of
+ * its own — `destination.mobile_money is required`, `destination.crypto is
+ * required` — without saying what goes inside. Sending the block empty makes
+ * Kora enumerate it, the same trick that worked on bank_account.
+ *
+ * Currency matters per type and is not interchangeable: `crypto` refused GHS
+ * outright, so a crypto destination takes a crypto currency. Each case below
+ * pairs a type with a currency that type plausibly accepts, and a rejected
+ * currency is itself a result.
+ */
+async function stageDestinationShapes(): Promise<void> {
+    rule();
+    line('DESTINATION SHAPES — what goes inside mobile_money and crypto');
+    rule();
+
+    const unfundable = await unfundableAmount();
+    if (unfundable === null) return;
+
+    const cases: Array<{ label: string; type: string; currency: string; block: string }> = [
+        { label: 'mobile money, Ghana', type: 'mobile_money', currency: 'GHS', block: 'mobile_money' },
+        { label: 'mobile money, Kenya', type: 'mobile_money', currency: 'KES', block: 'mobile_money' },
+        { label: 'crypto, USDT', type: 'crypto', currency: 'USDT', block: 'crypto' },
+        { label: 'crypto, USDC', type: 'crypto', currency: 'USDC', block: 'crypto' },
+    ];
+
+    for (const c of cases) {
+        const p = await send('POST', DISBURSE_PATH, {
+            reference: `vyre-shape-probe-${c.type}-${c.currency}-${Date.now()}`,
+            destination: {
+                type: c.type,
+                currency: c.currency,
+                amount: unfundable,
+                narration: 'shape probe',
+                customer: { name: 'Probe Probe', email: 'probe@example.com' },
+                // Empty, so Kora has to list what belongs in it.
+                [c.block]: {},
+            },
+        });
+
+        show(`${c.label.padEnd(22)} type=${c.type} currency=${c.currency}`, p);
+        if (p.status === 422 || p.status === 400) showFieldErrors(p);
+        line();
+    }
+
+    line('  A currency rejected as "not a valid option" for a type tells you that');
+    line('  pairing does not exist, which is as useful as a field list.');
+    line();
+}
+
+/**
+ * The stage that pays for the whole script.
+ *
+ * Sends a payload designed to be rejected and reads the schema out of the
+ * refusal. On the card side one call like this produced the real name of a
+ * required field their table had wrong, four undocumented minimums and three
+ * enum rejections — none of which were in the documentation.
+ */
+async function stageSchema(): Promise<void> {
+    rule();
+    line('SCHEMA — harvesting the real disbursement contract from a 422');
+    rule();
+
+    /**
+     * ── Two independent guards, so a live key is fine ────────────────
+     *
+     * An earlier version refused outright on a live key, reasoning that
+     * "built to be rejected" is only a belief about an API whose docs have
+     * been wrong six times. That reasoning was right and the conclusion was
+     * wrong: the KEY TYPE was never the guard. The payload is.
+     *
+     *   1. The destination is deliberately malformed — empty bank, empty
+     *      account, a nonsense currency. This is what makes the 422 happen
+     *      and name the fields.
+     *
+     *   2. The amount is derived from the LIVE BALANCE and set far above
+     *      it. So in the one case guard 1 fails to hold — Kora accepting a
+     *      payload this script believed it would refuse — the transfer
+     *      cannot be funded and no money moves.
+     *
+     * Guard 2 exists precisely because guard 1 is an assumption. Deriving
+     * the amount rather than hardcoding one matters: a hardcoded 999999999
+     * is safe until somebody funds the float past it, and then it silently
+     * is not.
+     */
+    const unfundable = await unfundableAmount();
+    if (unfundable === null) return;
+
+    /**
+     * Deliberately invalid, in every way at once.
+     *
+     * One field of a type they cannot accept, one empty, one absent, and a
+     * nonsense enum — so a single response names as many constraints as it
+     * is willing to. The amount is 0 because a zero-amount transfer cannot
+     * succeed by accident even if everything else somehow validated.
+     */
+    /**
+     * Built from their documented shape, then broken on purpose.
+     *
+     * Using their structure rather than a guess matters: a nonsense top-level
+     * shape gets one "destination is required" and tells you nothing about
+     * what is INSIDE destination. Keeping the envelope right and poisoning
+     * the leaves is what makes the response enumerate the leaves.
+     *
+     * Both destination types, because `bank_account` and `crypto` are
+     * different branches and only the crypto one is documented in what we
+     * have. The bank branch is the one replacing Nuvion.
+     */
+    const cases: Array<{ label: string; body: unknown }> = [
+        {
+            label: 'destination.type = bank_account',
+            body: {
+                reference: '',
+                destination: {
+                    type: 'bank_account',
+                    amount: unfundable,
+                    currency: 'XXX',
+                    narration: '',
+                    bank_account: { bank: '', account: '' },
+                    customer: { name: '', email: 'not-an-email' },
+                },
+            },
+        },
+        {
+            label: 'destination.type = crypto',
+            body: {
+                reference: '',
+                destination: {
+                    type: 'crypto',
+                    amount: unfundable,
+                    currency: 'XXX',
+                    narration: '',
+                    crypto: { network: 'NOPE', destination_address: '' },
+                    customer: { name: '', email: 'not-an-email' },
+                },
+            },
+        },
+        {
+            label: 'destination.type = not_a_real_type (enum probe)',
+            body: {
+                reference: 'probe-enum',
+                destination: {
+                    type: 'not_a_real_type',
+                    amount: unfundable,
+                    currency: 'XXX',
+                    customer: { email: 'not-an-email' },
+                },
+            },
+        },
+    ];
+
+    for (const c of cases) {
+        line(`  ── ${c.label} ──`);
+        const p = await send('POST', DISBURSE_PATH, c.body);
+        show(`POST ${DISBURSE_PATH}`, p);
+
+        if (p.status === 422 || p.status === 400) {
+            showFieldErrors(p);
+            line();
+        }
+
+        if (p.status === 403) {
+            line('      403 is ENTITLEMENT, not credentials — the same answer card');
+            line('      issuing gives. Disbursement needs enabling separately.');
+            line();
+        }
+
+        if (p.status === 404) {
+            line('      404 means the PATH is wrong, not the payload.');
+            line();
+        }
+    }
+
+    line('  Two things to read out of the above:');
+    line();
+    line('    1. `destination.amount` is documented as a number and their own');
+    line('       example sends it as a STRING. Whichever the 422 complains about');
+    line('       is the answer; if it accepts both, the adapter sends a string,');
+    line('       because Money.amount is a decimal string everywhere else.');
+    line();
+    line('    2. The valid values for `destination.type`, from the enum probe.');
+    line();
+    line('    3. WHETHER FX EXISTS. This is the one that decides the architecture.');
+    line('       Nuvion had createFxQuote, so a USD float could pay out NGN. Kora');
+    line('       holds separate NGN and USD pots, and if disburse has no FX leg');
+    line('       then paying NGN requires HOLDING NGN — which is a treasury');
+    line('       change, not an adapter change. Look for any from_currency,');
+    line('       source_currency or quote field in the 422, and for whether');
+    line('       `currency` is accepted as the destination currency alone.');
+    line();
+    line('  Anything the adapter hardcodes should come from here, not their docs.');
+    line();
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Main
+   ═══════════════════════════════════════════════════════════════════════ */
+
+async function main(): Promise<void> {
+    line();
+    rule();
+    line('KORA PAYOUT PROBE');
+    rule();
+    line(`  base       ${BASE}`);
+    line(`  secret     ${KEY ? `${KEY.slice(0, 7)}… (${KEY.length} chars)` : 'NOT SET'}`);
+    line(`  public     ${PUBLIC_KEY ? `${PUBLIC_KEY.slice(0, 7)}… (${PUBLIC_KEY.length} chars)` : 'NOT SET — misc/* will 401'}`);
+    line(`  mode       ${IS_LIVE ? 'LIVE KEY — schema stage disabled' : 'test key'}`);
+    line();
+
+    if (!KEY) {
+        line('  KORA_SECRET_KEY is not set.');
+        line();
+        line('  If it is in .env, check this script kept `import \'dotenv/config\'` as');
+        line('  its FIRST import — a standalone script loads no .env on its own, and');
+        line('  that exact omission cost an hour on the card probe.');
+        line();
+        process.exit(1);
+    }
+
+    /**
+     * THUNKS, not promises.
+     *
+     * This was an array of `has('--x') && stageX()`, which CALLS stageX
+     * immediately — so every stage started at once and their output
+     * interleaved: headers from four stages appeared before any results, and
+     * one stage's findings printed in the middle of another's. The `for
+     * (… ) await` below only awaited them in order; it never serialised
+     * them, while a comment claimed it did.
+     *
+     * Wrapping each in a function defers the call to the loop, which is what
+     * makes the output readable.
+     */
+    const ran: Array<() => Promise<void>> = [];
+
+    if (has('--auth')) ran.push(() => stageAuth());
+    if (has('--balance')) ran.push(() => stageBalance());
+    if (has('--banks')) ran.push(() => stageBanks(valueAfter('--banks') ?? 'NG'));
+    if (has('--countries')) ran.push(() => stageCountries(allValuesAfter('--countries', 'USD')));
+    if (has('--codes')) ran.push(() => stageCodes(valueAfter('--codes') ?? 'NG'));
+    if (has('--currency-schema')) {
+        ran.push(() => stageCurrencySchema(allValuesAfter('--currency-schema', 'NGN')));
+    }
+    if (has('--mmo')) ran.push(() => stageMmo(allValuesAfter('--mmo', 'GH')));
+    if (has('--disburse-schema')) {
+        ran.push(() => stageDisburseSchema(allValuesAfter('--disburse-schema', 'NGN')));
+    }
+    if (has('--types')) ran.push(() => stageTypes());
+    if (has('--shapes')) ran.push(() => stageDestinationShapes());
+    if (has('--beneficiary')) ran.push(() => stageBeneficiarySchema());
+    if (has('--convert')) ran.push(() => stageConvert());
+    if (has('--schema')) ran.push(() => stageSchema());
+
+    if (has('--bank-column')) {
+        const [country, account] = positionalsAfter('--bank-column', 2);
+        if (!account) {
+            ran.push(async () => {
+                line('  --bank-column needs a country and AN ACCOUNT NUMBER YOU OWN:');
+                line();
+                line('      --bank-column NG 0123456789');
+                line();
+                line('  It will not invent one. An earlier version did, and the number');
+                line('  it guessed turned out to belong to a real person.');
+                line();
+            });
+        } else {
+            ran.push(() => stageBankColumn(country || 'NG', account));
+        }
+    }
+
+    if (has('--resolve')) {
+        const [account, bank] = positionalsAfter('--resolve', 2);
+        if (!account || !bank) {
+            ran.push(async () => {
+                line('  --resolve needs an account number and a bank code:');
+                line('      --resolve 0123456789 058');
+                line();
+            });
+        } else {
+            ran.push(() => stageResolve(account, bank));
+        }
+    }
+
+    if (!ran.length) {
+        line('  Pick a stage:');
+        line();
+        line('    --auth               both keys, against the endpoint each one owns');
+        line('    --balance            which currency pots exist, is a float funded');
+        line('    --banks [NG]         the bank list beneficiaries are built against');
+        line('    --countries [USD]    destination countries supported for a currency');
+        line('    --codes [NG]         how far Kora codes differ from NIP codes');
+        line('    --disburse-schema X  the disburse contract for THAT currency (repeatable)');
+        line('    --types              which destination.type values Kora accepts');
+        line('    --shapes             what goes inside mobile_money and crypto');
+        line('    --currency-schema X  what a BENEFICIARY needs for THAT currency');
+        line('                         (repeatable: --currency-schema NGN --currency-schema USD)');
+        line('    --bank-column NG ACCT  whether `bank` means the Kora or NIP code');
+        line('                           (needs an account number YOU own)');
+        line('    --mmo [GH]           mobile-money operators (GH=GHS, KE=KES)');
+        line('    --resolve ACCT BANK  name enquiry on one account');
+        line('    --schema             harvest the disbursement contract from a 422');
+        line('    --beneficiary        harvest the beneficiary contract from a 422');
+        line();
+        line('  Nothing here moves money.');
+        line();
+        line('  KORA_SECRET_KEY  money movement and balances');
+        line('  KORA_PUBLIC_KEY  everything under /api/v1/misc/* — a secret key gets');
+        line('                   401 "Invalid authentication token" from those');
+        line();
+        return;
+    }
+
+    // Genuinely sequential now: each thunk is called only when the previous
+    // one has finished.
+    for (const stage of ran) await stage();
+
+    rule();
+    line('Done. Everything above came from the API, not from a document.');
+    rule();
+    line();
+}
+
+main().catch((e: unknown) => {
+    // Message only. The error object carries request headers.
+    console.error(`probe failed: ${String((e as Error)?.message ?? e)}`);
+    process.exit(1);
+});

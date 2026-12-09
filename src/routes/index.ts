@@ -49,6 +49,8 @@ import {
     putActivityToken,
     putActivityState,
 } from '../controllers/liveActivity.controller';
+import { registerCardRoutes } from '../cards/api/cards.routes';
+import { handleCardWebhook } from '../cards/webhook/handler';
 
 
 const router = Router();
@@ -97,6 +99,11 @@ router.post(
 router.post(
   '/webhook/ramp', 
   eventController.ramp_WebHook
+);
+
+router.post(
+  '/webhook/cards/:provider', 
+  handleCardWebhook
 );
 
 router.post(
@@ -663,14 +670,14 @@ router.post(
 )
 
 //delete account
-router.delete(
-  '/user/account/delete',
-   requireAuthWithCORS(),
-  authMiddleware,
-  userValidator.deleteAccount(),
-  middleware.handleValidationError,
-  mobileUserController.deleteAccount,
-);
+// router.delete(
+//   '/user/account/delete',
+//    requireAuthWithCORS(),
+//   authMiddleware,
+//   userValidator.deleteAccount(),
+//   middleware.handleValidationError,
+//   mobileUserController.deleteAccount,
+// );
 
 //get user notifications
 router.get(
@@ -724,58 +731,6 @@ router.get(
 //   userController.fundWallet,
 // );
 
-//verify carsd
-router.post(
-  '/user/card/verify',
-   requireAuthWithCORS(),
-  authMiddleware,
-  userValidator.verifyCard(),
-  middleware.handleValidationError,
-  mobileUserController.verifyCard,
-);
-
-
-//add atm card
-router.post(
-  '/user/card/add',
-   requireAuthWithCORS(),
-  authMiddleware,
-  userValidator.addCard(),
-  middleware.handleValidationError,
-  mobileUserController.addCard,
-);
-
-//get cards
-router.get(
-  '/user/card/fetch',
-   requireAuthWithCORS(),
-  authMiddleware,
-  mobileUserController.getCards,
-);
-
-//set card as preferred
-router.post(
-  '/user/card/set-as-preferred/:card_id',
-   requireAuthWithCORS(),
-  authMiddleware,
-  mobileUserController.setCardAsPreferred,
-);
-
-//unset card as preferred
-router.post(
-  '/user/card/unset-as-preferred/:card_id',
-   requireAuthWithCORS(),
-  authMiddleware,
-  mobileUserController.unSetCardAsPreferred,
-);
-
-//delete card
-router.post(
-  '/user/card/delete/:card_id',
-   requireAuthWithCORS(),
-  authMiddleware,
-  mobileUserController.deleteCard,
-);
 
 
 // OTC 
@@ -866,6 +821,13 @@ router.post(
   authMiddleware, 
   controController.revealCard
 );
+
+registerCardRoutes(router, {
+    requireAuthWithCORS: requireAuthWithCORS(),   // factory — called
+    authMiddleware,
+    requireTransactionPin,
+    requireKycTier: requireKycTier(1),           // also a factory — called
+});
 
 router.post(
   '/payouts/nuvion',  

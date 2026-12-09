@@ -180,6 +180,270 @@ enum TransactionType {
   ADJUSTMENT
 }
 
+/// Lowercase members, deliberately against Prisma convention.
+///
+/// `ProviderName` in src/cards/core/types.ts is `'kora' | 'payshiga' |
+/// 'contro'`, and the registry looks adapters up by that exact string. An
+/// uppercase enum here would need a mapping function in both directions,
+/// called on every read and write, whose only job is to undo a style choice —
+/// and the day somebody forgets one, `getProvider('KORA')` throws at runtime
+/// with a card the user can no longer open.
+///
+/// Same strings on the wire, in the column and in the type. Nothing to keep
+/// in step.
+enum CardProviderName {
+  kora
+  payshiga
+  contro
+}
+
+/// Mirrors CardStatus in core/types.ts exactly.
+///
+/// PENDING is not a loading state — it is a card the provider has accepted
+/// and not yet provisioned, which can last minutes. FROZEN is reversible;
+/// TERMINATED and EXPIRED are not, and they are separate because they are
+/// different news to the customer (replaced as a matter of course, versus
+/// shut down).
+enum CardStatus {
+  PENDING
+  ACTIVE
+  FROZEN
+  TERMINATED
+  EXPIRED
+}
+
+enum CardBrand {
+  VISA
+  MASTERCARD
+  VERVE
+}
+
+enum CardType {
+  VIRTUAL
+  PHYSICAL
+}
+
+enum CardTransactionDirection {
+  CREDIT
+  DEBIT
+}
+
+enum CardTransactionStatus {
+  PENDING
+  SUCCESS
+  DECLINED
+  REVERSED
+  FAILED
+}
+
+enum CardCustomerStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CardWebhookStatus {
+  RECEIVED
+  PROCESSED
+  /// Parsed fine, nothing for us to do — an event type we do not act on.
+  IGNORED
+  /// Verified and parsed, but applying it threw. Retryable by hand.
+  FAILED
+  /// Signature did not verify. Kept on purpose: a run of these is either a
+  /// wrong secret or somebody probing the endpoint, and both are worth being
+  /// able to see.
+  REJECTED
+}
+
+/// One issued card.
+///
+/// No PAN and no CVV, in any column, however encrypted. `firstSix` and
+/// `last4` together are not a card number — six digits identify the issuer
+/// and scheme, four identify nothing — and between them they let the UI pick
+/// the right artwork and let a support agent work out which card somebody
+/// means, with nothing sensitive at rest. The full number is fetched from the
+/// provider on demand and never written down.
+model Card {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  provider CardProviderName
+
+  /// The provider's handle for this card.
+  ///
+  /// Nullable because a card row exists BEFORE the provider has answered —
+  /// written as PENDING with our own `reference`, so that a timeout cannot
+  /// leave a card that exists upstream and nowhere here.
+  ///
+  /// On Kora this ends up equal to `reference`: they identify cards by the
+  /// reference the caller supplies rather than minting an id. On a provider
+  /// that mints its own, the two differ, which is exactly why both columns
+  /// exist.
+  providerCardId String?
+
+  /// OURS. Generated before the provider is called, and reused verbatim on
+  /// every retry of that same issuance.
+  ///
+  /// Unique across the table, which is what makes a retry safe: a request
+  /// that times out and is repeated with the same reference produces one card
+  /// upstream, not two cards and two charges against the issuing float.
+  reference String @unique
+
+  status CardStatus @default(PENDING)
+  brand  CardBrand
+  type   CardType   @default(VIRTUAL)
+
+  /// Ours, not the provider's — Kora has no label concept at all, and the
+  /// previous provider required one at creation and then 404'd the endpoint
+  /// that changes it. Keeping it here means renaming a card always works.
+  label String?
+
+  /// The BIN. Safe to store, log and display.
+  firstSix String? @db.VarChar(6)
+  last4    String? @db.VarChar(4)
+
+  expiryMonth Int?
+  expiryYear  Int?
+
+  currency String  @db.VarChar(3)
+  balance  Decimal @default(0) @db.Decimal(20, 8)
+
+  /// When `balance` was last taken from the provider rather than inferred.
+  ///
+  /// Both evaluated providers send a post-event balance on their webhooks
+  /// (Kora's `card_balance`), so most updates are corrections rather than
+  /// arithmetic — but a missed delivery still leaves this stale, and a stale
+  /// balance that cannot announce itself is one a screen shows as fact.
+  balanceSyncedAt DateTime?
+
+  /// When `status` was last confirmed against the provider.
+  ///
+  /// Here because a provider can change a card without us: an operator acting
+  /// in their own console emits the same webhook as an API call, and if that
+  /// delivery is lost the card is frozen upstream and ACTIVE here.
+  statusSyncedAt DateTime?
+
+  /// Set when the provider confirmed the card is live — its `card.issued`
+  /// event, not our create call returning 201.
+  issuedAt DateTime?
+
+  frozenAt          DateTime?
+  terminatedAt      DateTime?
+  terminationReason String?
+
+  /// Why the last issuance attempt failed, when it did.
+  ///
+  /// Kept on the row rather than thrown away with the request because an
+  /// issuance can fail for a reason that is nothing to do with the user —
+  /// our own issuing float being short, for one — and somebody has to be
+  /// able to see which it was afterwards.
+  failureReason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transactions CardTransaction[]
+
+  /// Two rows must never claim the same upstream card.
+  ///
+  /// Safe alongside the nullable column: Postgres treats NULLs as distinct in
+  /// a unique index, so any number of PENDING rows awaiting an id coexist,
+  /// and the constraint starts biting the moment there is an id to collide.
+  @@unique([provider, providerCardId])
+  @@index([userId, status])
+  /// For the reconciler, which hunts rows stuck PENDING.
+  @@index([status, createdAt])
+}
+
+/// A card's money history, built from webhooks.
+///
+/// Built from webhooks rather than read from the provider on demand, because
+/// a provider may not be able to answer the question. The previous one had
+/// `GET /transactions` returning the entire business ledger with no card
+/// filter at all — serving one user's history from it meant paging every
+/// transaction the company had ever made. This table is the answer either
+/// way, and the provider's list (where it has one) is for reconciliation.
+model CardTransaction {
+  id     String @id @default(cuid())
+  cardId String
+  card   Card   @relation(fields: [cardId], references: [id], onDelete: Cascade)
+
+  /// The canonical event that produced this row — `card.charged`,
+  /// `card.funded`, `card.chargeback` and so on, from core/events.ts.
+  ///
+  /// A String rather than an enum: CardEventType is a TypeScript union that
+  /// gains members as providers are added, and a Prisma enum would turn each
+  /// addition into a migration for no gain. Nothing queries on it in a way
+  /// that needs the database's help.
+  eventType String
+
+  direction CardTransactionDirection
+  status    CardTransactionStatus
+
+  amount   Decimal @db.Decimal(20, 8)
+  fee      Decimal @default(0) @db.Decimal(20, 8)
+  currency String  @db.VarChar(3)
+
+  /// What the user actually paid, when it is not `amount`.
+  ///
+  /// A cross-border purchase carries both: `amount` is the merchant's price,
+  /// `chargedAmount` includes the conversion fee. Showing only the first
+  /// understates the cost, and the user reconciling against their balance
+  /// finds the gap.
+  chargedAmount Decimal? @db.Decimal(20, 8)
+
+  /// The card's balance immediately after this event, per the provider.
+  ///
+  /// This is what makes the balance self-healing. Running a balance forward
+  /// by summing rows means one missed or duplicated delivery leaves it wrong
+  /// forever; a provider-supplied figure lets each event CORRECT the balance
+  /// instead of adjusting it. Nullable because not every event carries one.
+  balanceAfter Decimal? @db.Decimal(20, 8)
+
+  /// The merchant, or whatever narrative the provider gave.
+  description String?
+  /// Decline or termination reason, where there was one.
+  reason String?
+
+  /// The provider's reference for the underlying transaction.
+  reference String
+
+  occurredAt DateTime
+  createdAt  DateTime @default(now())
+
+  /// Idempotency, and note that `eventType` is part of it.
+  ///
+  /// One transaction reference legitimately produces several rows: a charge
+  /// and then its refund arrive with the same `transaction_reference`, and
+  /// a chargeback months later can arrive with it again. Keying on
+  /// [cardId, reference] alone would silently drop the refund — the customer
+  /// would see the charge and never the money coming back.
+  @@unique([cardId, reference, eventType])
+  @@index([cardId, occurredAt])
+}
+
+model CardProviderCustomer {
+  id     String @id @default(cuid())
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  provider           CardProviderName
+  providerCustomerId String
+
+  status CardCustomerStatus @default(PENDING)
+  /// Populated on REJECTED, and shown to the user, so keep it readable.
+  reason String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, provider])
+  @@unique([provider, providerCustomerId])
+}
+
+
+
 enum AwaitingStatus {
     PENDING
     CONFIRMED
@@ -374,7 +638,6 @@ model VendorApplication {
 }
 
 
-
 model Rating {
   id        Int      @id @default(autoincrement())
   stars     Int
@@ -499,7 +762,6 @@ model User {
 
   Order           Order[]
   PendingActivity PendingActivity[]
-  Card            Card?
   fiatAccount     fiatAccount[]
   cryptoAccount   cryptoAccount[]
   Swap            Swap[]
@@ -513,6 +775,8 @@ model User {
   VirtualAccount VirtualAccount[]
   deviceTokens   DeviceToken[]
   liveActivities LiveActivity[]
+  cards                 Card[]
+  cardProviderCustomers CardProviderCustomer[]
 
   // 🚀 PERFORMANCE INDEXES - ADD THESE
   @@index([userStatus]) // Fast status lookups
@@ -1421,21 +1685,6 @@ model postDetails {
   @@index([createdAt]) // For time-based queries
 }
 
-model Card {
-  id                String   @id @default(cuid())
-  userId            String   @unique
-  cardHolderName    String
-  cardNumber        String
-  expiryDate        String
-  cvv               Int
-  brand             String
-  cardType          String
-  authorizationCode String
-  isPreferred       Boolean  @default(false)
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @default(now())
-  user              User     @relation(fields: [userId], references: [id])
-}
 
 model Advert {
   id        String   @id @default(cuid())
@@ -1925,6 +2174,51 @@ model RampWebhookEvent {
   createdAt  DateTime @default(now())
  
   @@index([createdAt])
+}
+
+model CardWebhookEvent {
+  id       String           @id @default(cuid())
+  provider CardProviderName
+
+  /// The provider's own unique-per-delivery id.
+  ///
+  /// Never derived from a clock. An eventId built from Date.now() makes every
+  /// retry look new and defeats the whole table — a bug this codebase has
+  /// already found and fixed once, in the Didit handler.
+  eventId String
+
+  /// The canonical type, once parsed. Null when parsing found nothing we act
+  /// on, or when the signature failed before parsing was attempted.
+  eventType      String?
+  providerCardId String?
+
+  status CardWebhookStatus @default(RECEIVED)
+  /// Why it was rejected or why applying it failed.
+  error String?
+
+  /// How many times applying this delivery has been attempted.
+  ///
+  /// The handler answers 200 even when applying fails, because the event id
+  /// is already claimed and a provider retry would be deduplicated — so
+  /// replay is ours to do, and something has to stop it going round forever.
+  /// A row past the attempt ceiling stays FAILED and is left for a human
+  /// rather than retried into the next decade.
+  attempts Int @default(0)
+
+  lastAttemptAt DateTime?
+
+  /// The untouched body. Stored, never branched on.
+  payload Json
+
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  /// Scoped by provider, not global. Two providers can mint the same id
+  /// string with no relation between them, and a global constraint would have
+  /// one silently swallow the other's event.
+  @@unique([provider, eventId])
+  @@index([providerCardId])
+  @@index([status, receivedAt])
 }
 
 model DeviceToken {
