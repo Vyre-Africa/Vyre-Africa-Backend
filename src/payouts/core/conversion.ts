@@ -51,17 +51,24 @@ export interface ConversionQuote {
      * OPAQUE — it came from the provider and nothing above the adapter
      * should parse, build or reuse it.
      *
-     * ── Unverified, and it matters ────────────────────────────────────
+     * ── MEASURED 9 Dec: Kora ECHOES the reference we send ────────────
      *
-     * Kora's rate request takes a `reference` of our own AND its response
-     * returns a `reference`. Their documentation does not say whether the
-     * second echoes the first or is a new value Kora mints. If we control
-     * it, it is a handle we can reconcile and retry against; if Kora mints
-     * it, it must be read from the response and stored before executing.
+     * The rate request takes a `reference` of ours and the response returns
+     * the same value. Confirmed by sending a known string and comparing.
      *
-     * The probe's `--convert` stage answers this by sending a reference we
-     * chose and comparing. Until then the adapter reads it from the
-     * response, which is correct either way.
+     * That is the single most useful fact about this integration, because
+     * the execute call carries NO idempotency key of its own. Since the
+     * handle is ours, the service layer can write it to the ledger BEFORE
+     * calling execute — and a request that times out is then recoverable
+     * with one lookup instead of a scan of history by amount and timestamp.
+     *
+     * The order matters and is the whole point: record, then call. Reading
+     * it back off the response afterwards works when the response arrives,
+     * which is exactly the case that does not need recovering.
+     *
+     * The adapter still reads it from the response rather than assuming the
+     * echo, so a change in Kora's behaviour surfaces as a mismatch rather
+     * than as a silently wrong handle.
      */
     rateReference: string;
 
