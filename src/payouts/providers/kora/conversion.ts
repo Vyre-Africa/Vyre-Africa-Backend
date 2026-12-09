@@ -159,37 +159,31 @@ export interface QuoteOptions {
     reference?: string;
 
     /**
-     * Which key. UNPINNED — default 'secret', and that is a guess.
+     * Which key. MEASURED 9 Dec: the SECRET key, which is the default.
      *
-     * Kora uses two keys and they fail identically from outside. Measured:
-     * every `/api/v1/misc/*` endpoint wants the PUBLIC key and rejects the
-     * secret with "Invalid authentication token". `/conversions/rates` is
-     * not under /misc/, so secret is the reasonable default — but Kora's own
-     * code sample for this endpoint is a browser `fetch` with no
-     * Authorization header at all, which is the shape of a call meant for
-     * the publishable key.
+     * Their code sample for this endpoint is a browser `fetch` with no
+     * Authorization header at all, which looked like the shape of a call
+     * meant for the publishable key — every `/api/v1/misc/*` endpoint wants
+     * the public one and rejects the secret. It was a false signal: the
+     * sample is simply incomplete, and `/conversions/` behaves like the
+     * rest of the non-misc API.
      *
-     * The sample cannot be complete, since no key would authenticate
-     * nothing. Rather than read tea leaves, the first-conversion script
-     * tries both on the dry run and reports which works. Pin it here
-     * afterwards and delete this note.
+     * The public key is refused here with 403 "invalid authorization key".
+     * The override stays only so a future endpoint in this family can use
+     * it without another argument.
      */
     auth?: 'secret' | 'public';
 
     /**
      * Send `amount` as a JSON number instead of a decimal string.
-     * UNPINNED — default false, i.e. a string.
+     * MEASURED 9 Dec: a decimal STRING is accepted, which is the default.
      *
-     * Their docs type it `number` and their sample sends `10`. But disburse
-     * is also documented `number` and accepts a numeric string — proved by
-     * sending "abc" and getting "must be a number" back while "9516251"
-     * passed — so the documented type is not decisive for this provider.
+     * Their docs type it `number` and their sample sends `10`. Disburse is
+     * documented the same way and also accepts a numeric string, so that
+     * made two endpoints where the documented type was not the constraint.
      *
-     * A string is the safer default: it cannot lose precision in transit.
-     * In practice the risk on the AMOUNT is small, since amounts are short
-     * clean decimals; the precision that matters is the RATE, which comes
-     * back from Kora and is read as a string regardless. So if the string
-     * is refused, switching this costs nothing real.
+     * A string cannot lose precision in transit, so it stays. The override
+     * is kept for the day Kora tightens this, not because it is expected.
      */
     amountAsNumber?: boolean;
 }
@@ -217,10 +211,9 @@ export async function quoteConversion(
     }
 
     /**
-     * Two things on this request are UNPINNED and both are settled by the
-     * first-conversion script's dry run: which key it wants, and whether
-     * `amount` may be a string. See QuoteOptions above for the evidence on
-     * each. The defaults are the safer guess, not a measurement.
+     * Both defaults below are measured rather than assumed — secret key,
+     * string amount, confirmed against the live API on 9 Dec from a
+     * whitelisted address. See QuoteOptions for what each one ruled out.
      */
     const data = await koraRequest<KoraRateData>({
         method: 'POST',
@@ -267,6 +260,23 @@ export async function quoteConversion(
             detail: `data keys: ${Object.keys(data).join(', ') || 'none'}`,
         });
     }
+    /**
+     * MEASURED 9 Dec: Kora returns expiry_in_seconds = 30 on USD->NGN.
+     *
+     * Thirty seconds is short enough to shape the product. It is about as
+     * long as reading a confirmation screen takes, so a rate shown while
+     * the user is still typing an amount will usually be dead by the time
+     * they tap. Two consequences:
+     *
+     *   · fetch the Kora rate AT confirmation, not on the amount screen
+     *   · Vyre's own quote TTL has to be longer than Kora's, which means
+     *     Vyre carries the gap and the margin pays for it. The margin is a
+     *     risk budget, not a pricing preference.
+     *
+     * Not hardcoded anywhere — read from the response every time, because a
+     * guessed 30 that is really 10 produces intermittent failures that look
+     * like a Kora fault.
+     */
     if (expiry === null) {
         throw new PayoutError('PROVIDER_PATH', 'Kora returned a conversion rate with no expiry_in_seconds.', {
             detail: `data keys: ${Object.keys(data).join(', ') || 'none'}`,
