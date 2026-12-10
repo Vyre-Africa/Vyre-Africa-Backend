@@ -1039,6 +1039,21 @@ interface RateFinding {
     status: number;
     ms: number;
     rate: string | null;
+    /**
+     * What Kora says arrives. THE field that reveals the rate's basis.
+     *
+     * USD:NGN returned rate 1482.3981 and a real conversion of 1.00 USD
+     * credited 1482.39 NGN, so there destination = source x rate.
+     *
+     * KES:USD returned rate 131.639185. If that were also
+     * destination-per-source, 1000 KES would be $131,639. So the rate is
+     * very likely quoted as LOCAL CURRENCY PER USD in both directions — the
+     * ordinary FX convention — and anything that multiplies blindly is
+     * wrong by four orders of magnitude on a reverse pair.
+     *
+     * converted_amount settles it, which is why it is printed.
+     */
+    converted: string | null;
     expiry: string | null;
     sentReference: string;
     returnedReference: string | null;
@@ -1086,6 +1101,7 @@ async function probeRate(
             status: p.status,
             ms,
             rate: pick(p.data, 'rate'),
+            converted: pick(p.data, 'converted_amount') ?? pick(p.data, 'amount_received'),
             expiry: pick(p.data, 'expiry_in_seconds'),
             sentReference,
             returnedReference,
@@ -1095,6 +1111,14 @@ async function probeRate(
 }
 
 async function stageConvert(pairs: string[]): Promise<void> {
+    /**
+     * Kora enforces a MINIMUM per source currency, and says so plainly:
+     * "You can only convert an amount above USD 2", "...above NGN 2000".
+     *
+     * So the amount is a flag. Probing at $1 made four live corridors look
+     * unsupported, which is a worse answer than no answer.
+     */
+    const amount = valueAfter('--convert-amount') ?? '3';
     rule();
     line('CONVERSION — rates for real, execute kept inert');
     rule();
@@ -1117,11 +1141,12 @@ async function stageConvert(pairs: string[]): Promise<void> {
          * Disburse documented `number` and accepts a numeric string, so the
          * documentation is not decisive here.
          */
-        const asString = await probeRate(pair, '1');
+        const asString = await probeRate(pair, amount);
         const f = asString.finding;
         line(
-            `    ${pair.padEnd(9)} amount:"1"   ${String(f.status).padEnd(4)} ` +
-                `${String(f.ms).padStart(5)}ms  rate=${f.rate ?? '-'}  expiry=${f.expiry ?? '-'}s`,
+            `    ${pair.padEnd(9)} amount:${amount.padEnd(5)} ${String(f.status).padEnd(4)} ` +
+                `${String(f.ms).padStart(5)}ms  rate=${f.rate ?? '-'}  ` +
+                `arrives=${f.converted ?? '-'}  expiry=${f.expiry ?? '-'}s`,
         );
         findings.push(f);
 
@@ -1134,11 +1159,12 @@ async function stageConvert(pairs: string[]): Promise<void> {
              * this is the fallback shape — and the adapter then has to
              * accept the float precision risk and say so where it happens.
              */
-            const asNumber = await probeRate(pair, 1);
+            const asNumber = await probeRate(pair, Number(amount));
             const n = asNumber.finding;
             line(
-                `    ${pair.padEnd(9)} amount:1     ${String(n.status).padEnd(4)} ` +
-                    `${String(n.ms).padStart(5)}ms  rate=${n.rate ?? '-'}`,
+                `    ${pair.padEnd(9)} numeric      ${String(n.status).padEnd(4)} ` +
+                    `${String(n.ms).padStart(5)}ms  rate=${n.rate ?? '-'}  ` +
+                    `arrives=${n.converted ?? '-'}`,
             );
             findings.push(n);
             if (n.status === 422 || n.status === 400) showFieldErrors(asNumber.probe);
@@ -1160,7 +1186,7 @@ async function stageConvert(pairs: string[]): Promise<void> {
         const f = r.finding;
         line(
             `    ${pair.padEnd(9)} ${String(f.status).padEnd(4)} ${String(f.ms).padStart(5)}ms  ` +
-                `rate=${f.rate ?? '-'}  expiry=${f.expiry ?? '-'}s`,
+                `rate=${f.rate ?? '-'}  arrives=${f.converted ?? '-'}  expiry=${f.expiry ?? '-'}s`,
         );
         findings.push(f);
         if (f.status === 422 || f.status === 400) showFieldErrors(r.probe);
@@ -1312,9 +1338,25 @@ async function stageConvert(pairs: string[]): Promise<void> {
         line('  Pairs that did NOT quote:');
         for (const f of failed) line(`    ${f.pair.padEnd(9)} ${f.status}`);
         line();
-        line('    A missing USD->local pair means that corridor cannot be funded');
-        line('    from the USD balance, and enabling it needs a different plan —');
-        line('    not a bigger buffer.');
+        /**
+         * ── Do not read a 400 as an unsupported corridor ──────────────
+         *
+         * This block used to say a failed pair "cannot be funded from the
+         * USD balance". Four pairs then failed at $1 and the real reason
+         * was a $2 minimum — so the summary declared three live corridors
+         * dead while the message on screen said otherwise.
+         */
+        line('    READ THE MESSAGE on each, printed above. They mean different');
+        line('    things and only one of them is bad news:');
+        line();
+        line('      "only convert an amount above X"  → a MINIMUM. The pair works.');
+        line(`                                          Re-run with --convert-amount`);
+        line('                                          above it.');
+        line('      "not a valid option" / unsupported → the pair really is absent,');
+        line('                                          and that corridor needs a');
+        line('                                          different funding route.');
+        line();
+        line(`    This run used --convert-amount ${amount}.`);
     }
 
     const expiries = [...new Set(ok.map((f) => f.expiry).filter(Boolean))];
