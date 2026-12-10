@@ -176,9 +176,39 @@ function env(): Overrides {
     return overrides;
 }
 
-/** After changing env in a test. Not for production use. */
-export function resetRoutes(): void {
-    overrides = null;
+/**
+ * Drops the cached overrides so the next call re-reads config.
+ *
+ * With `raw`, uses those strings INSTEAD of config — the seam a test needs.
+ *
+ * ── Why the argument exists ──────────────────────────────────────────
+ *
+ * routing.test.ts used to set up each case by assigning to the exported
+ * `config` object. That works only if config happens to be a mutable plain
+ * object, and in the real app it is not: eleven tests failed there while
+ * passing in a harness, and under a frozen config the assignment throws
+ * outright. Every failure was a test that needed an override SET; every one
+ * that needed it unset passed, which is the signature of a setup that never
+ * took effect rather than of broken routing.
+ *
+ * A test reaching into a module it does not own to arrange its state is the
+ * fragile part. This takes the strings directly, so the test exercises the
+ * parsing and resolution it is actually about and depends on nothing about
+ * how config is built.
+ */
+export function resetRoutes(raw?: { disabled?: string; routes?: string }): void {
+    if (!raw) {
+        overrides = null;
+        return;
+    }
+
+    const d = parseDisabled((raw.disabled ?? '').trim());
+    const r = parseRouteOverrides((raw.routes ?? '').trim());
+    overrides = {
+        disabled: d.disabled,
+        routes: r.routes,
+        problems: [...d.problems, ...r.problems],
+    };
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
