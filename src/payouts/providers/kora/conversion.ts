@@ -33,6 +33,8 @@ import {
 } from '../../core/conversion';
 import { PayoutError } from '../../core/errors';
 import clog from '../../core/log';
+import { dDiv, dMul } from '../../core/decimal';
+import { CURRENCIES, isCurrencyCode } from '../../core/currencies';
 import { koraRequest } from './client';
 
 const RATES_PATH = '/api/v1/conversions/rates';
@@ -284,40 +286,45 @@ export async function quoteConversion(
     }
 
     /**
-     * What arrives. Kora's own figure, and NO arithmetic fallback.
+     * What arrives. Computed, direction-aware, and an ESTIMATE.
      *
-     * ── Why multiplying is not safe here ─────────────────────────────
+     * ── The rate response carries no converted_amount ────────────────
      *
-     * This used to fall back to `amount × rate`. That is right for USD→NGN,
-     * where a real conversion of 1.00 USD at 1482.3981 credited 1482.39
-     * NGN. It is catastrophically wrong in the other direction.
+     * Measured 10 Dec across all five live pairs: the rate call returns
+     * `rate` and `expiry_in_seconds` and no amount at all. So this has to
+     * be computed, and computing it wrong is expensive.
      *
-     * KES→USD quotes rate 131.639185 — Kenyan shillings per dollar, the
-     * ordinary FX convention, NOT destination units per source unit. So
-     * 1000 KES × 131.639185 would read as $131,639 rather than $7.60: four
-     * orders of magnitude, on a figure shown to a customer and then used to
-     * decide a payout.
+     * ── The basis, and it is NOT destination-per-source ──────────────
      *
-     * The rate's basis therefore depends on the pair, and nothing in the
-     * response states which one applies. A fallback that assumes one basis
-     * is wrong by 17,000x whenever it assumes the other, so there is no
-     * fallback: if Kora does not say what arrives, this throws.
+     *     USD:KES   129.16035     KES per USD
+     *     KES:USD   131.639185    KES per USD   <- the SAME basis
+     *
+     * Those are two sides of one spread, ~1.9% apart. The rate is always
+     * LOCAL CURRENCY PER USD, whichever way the conversion runs. So:
+     *
+     *     USD -> local    destination = amount x rate
+     *     local -> USD    destination = amount / rate
+     *
+     * A single `amount x rate` would have read 1000 KES as $131,639.
+     *
+     * ── Checked against both real conversions, exact on both ────────
+     *
+     *     1.00 USD  @ 1482.3981  ->  1482.39 NGN   (API, 9 Dec)
+     *     20000 NGN @ 1448.1690  ->    13.81 USD   (dashboard, 28 Nov)
+     *
+     * Truncating to the minor unit reproduces Kora to the cent in both
+     * directions. An earlier version of this note claimed the two rounded
+     * differently and called the result an estimate — that was arithmetic
+     * error on my part: 20000/1448.1690 is 13.8109, not 13.8091, so it
+     * truncates to 13.81 like the other one.
+     *
+     * Still not a guarantee. Two samples, and the published rate may be a
+     * rounded view of a more precise internal one, so a minor-unit
+     * difference remains possible. The margin absorbs that, and the
+     * authoritative credited figure is `converted_amount` on the EXECUTE
+     * response, which is present there even though the rate call omits it.
      */
-    const converted = decimal(data.converted_amount);
-
-    if (!converted) {
-        throw new PayoutError(
-            'PROVIDER_PATH',
-            'Kora returned a conversion rate without converted_amount, so what the recipient receives is unknown.',
-            {
-                detail:
-                    `${fromCurrency}->${to} rate ${rate}. Deliberately NOT computed from the rate: ` +
-                    `its basis differs by direction (USD->NGN is destination-per-source, KES->USD is ` +
-                    `local-per-USD), so multiplying could be wrong by orders of magnitude. ` +
-                    `data keys: ${Object.keys(data).join(', ') || 'none'}`,
-            },
-        );
-    }
+    const converted = estimateConverted({ amount: from.amount, currency: fromCurrency }, to, rate);
 
     return {
         rateReference,
@@ -329,6 +336,39 @@ export async function quoteConversion(
         // reconciling a provider timestamp's timezone.
         expiresAt: new Date(Date.now() + expiry * 1000),
     };
+}
+
+/**
+ * What the destination side receives, given a local-per-USD rate.
+ *
+ * Rounds DOWN to the destination currency's minor unit, matching both
+ * pricing.quoteFromSource and Kora's observed USD->NGN behaviour. Rounding
+ * up would promise a fraction that may not arrive.
+ */
+function estimateConverted(from: Money, toCurrency: string, rate: string): string {
+    const decimals = isCurrencyCode(toCurrency) ? CURRENCIES[toCurrency].decimals : 2;
+
+    if (from.currency === 'USD') return dDiv(dMul(from.amount, rate), '1', decimals, 'down');
+    if (toCurrency === 'USD') return dDiv(from.amount, rate, decimals, 'down');
+
+    /**
+     * Neither side is USD, so the rate's basis is unknown.
+     *
+     * Every pair measured has USD on one side, and Kora's conversion looks
+     * USD-centric. A GHS->KES rate could be quoted either way round and
+     * guessing would be a four-order-of-magnitude error, so this refuses
+     * rather than picks.
+     */
+    throw new PayoutError(
+        'INVALID_REQUEST',
+        `Cannot determine the rate basis for ${from.currency} to ${toCurrency}: neither side is USD.`,
+        {
+            detail:
+                'Kora quotes local currency per USD. A pair with USD on neither side has an ' +
+                'undetermined basis and has never been measured. Convert via USD in two steps, ' +
+                'or probe the pair before trusting a rate.',
+        },
+    );
 }
 
 /**
