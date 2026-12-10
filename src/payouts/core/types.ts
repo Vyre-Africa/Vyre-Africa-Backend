@@ -118,10 +118,29 @@ export interface MobileMoneyDestination {
      * between its `airtel` and `tigo` values, so the parser refused to
      * resolve it and asked the user. Here there is nothing to resolve.
      *
-     * The operator list from /misc/mobile-money is still worth holding —
-     * each entry carries `min` and `max`, and a payout above an operator's
-     * ceiling should be refused before it is attempted — but it is a limit
-     * check and a display name, not part of the payload.
+     * ── But the operator limits create a problem of their own ────────
+     *
+     * Measured 10 Dec, /misc/mobile-money?countryCode=KE:
+     *
+     *     SAFARICOM  0001   min 10   max 150,000
+     *     AIRTEL     0002   min 10   max 150,000
+     *     EQUITEL    0003   min 10   max 100,000
+     *     T-Kash     63907  min 50   max 200,000
+     *     Telcom     97     min 50   max 200,000
+     *
+     * The ceilings differ by a factor of two and the floors by five. And
+     * because Kora picks the operator from the number, WE CANNOT KNOW WHICH
+     * ONE WILL APPLY before sending.
+     *
+     * So the only safe envelope is the intersection: the HIGHEST of the
+     * minimums and the LOWEST of the maximums. For Kenya that is 50 to
+     * 100,000 KES. Using Safaricom's 150,000 because most numbers are
+     * Safaricom would fail on Equitel, and it would fail after the user was
+     * told the amount was fine.
+     *
+     * A per-prefix operator lookup would widen that, and it is the kind of
+     * table that rots the moment a range is reallocated. Narrower limits
+     * that are always right beat wider ones that are usually right.
      */
     mobileNumber: string;
 }

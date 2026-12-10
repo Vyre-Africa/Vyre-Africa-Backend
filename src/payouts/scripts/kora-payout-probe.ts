@@ -96,13 +96,35 @@ function valueAfter(flag: string): string | undefined {
  * dropped. A flag that is quietly ignored is worse than one that errors —
  * the output looked complete.
  */
+/**
+ * Every value belonging to a flag, however it was written.
+ *
+ * Handles both `--mmo KE GH` and `--mmo KE --mmo GH`, because people write
+ * both and a flag that accepts a list should accept a list.
+ *
+ * ── Fixed twice, and the second time cost a real run ─────────────────
+ *
+ * The first version read only `argv[i + 1]`, so `--mmo GH --mmo KE` ran GH
+ * and dropped KE without a word. That was fixed by scanning every
+ * occurrence — but it still read only ONE token per occurrence, so
+ * `--countries UGX TZS RWF XOF ZMW EGP` probed UGX and silently discarded
+ * five currencies. A probe whose job is to find out what is true must not
+ * quietly do less than it was asked.
+ */
 function allValuesAfter(flag: string, fallback: string): string[] {
     const found: string[] = [];
-    argv.forEach((a, i) => {
-        if (a !== flag) return;
-        const next = argv[i + 1];
-        if (next && !next.startsWith('--')) found.push(next);
-    });
+
+    for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] !== flag) continue;
+
+        // Take every following token up to the next flag, not just the first.
+        for (let j = i + 1; j < argv.length; j += 1) {
+            const value = argv[j];
+            if (!value || value.startsWith('--')) break;
+            found.push(value);
+        }
+    }
+
     return found.length ? found : [fallback];
 }
 
@@ -919,289 +941,382 @@ async function stageMmo(countries: string[]): Promise<void> {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
-   CONVERSION — finding the endpoint, then its schema
+   CONVERSION — the four endpoints, and the four things docs leave open
    ═══════════════════════════════════════════════════════════════════════
 
-   Kora DOES convert between currencies. What was measured earlier is
-   narrower than what got written down: `disburse` carries no from_currency,
-   source_currency, fx or quote field, so the PAYOUT CALL does not convert
-   and debits the pot matching the destination currency. Conversion is a
-   separate operation that moves money between our own pots beforehand.
+   Paths are known now, from Kora's documentation:
 
-   Reading "no FX on disburse" as "no FX at Kora" was a wrong
-   generalisation, and it reached six files before being caught. This stage
-   exists to replace that guess with a measurement.
+     POST /api/v1/conversions/rates    quote.  NON-MUTATING.
+     POST /api/v1/conversions/         execute. MOVES MONEY.
+     GET  /api/v1/conversions/:ref     one conversion
+     GET  /api/v1/conversions/         history, paged
 
-   ── This stage CANNOT move money, by construction ───────────────────
+   So this is no longer path discovery. It answers what the documentation
+   does not say, and it matters because the treasury plan rests on it:
+   Vyre holds USD, converts into the local currency, pays out.
 
-   Conversion debits one real pot and credits another. Unlike name enquiry
-   or a bank list, a successful call here has a financial effect — so the
-   usual "send it and read the error" approach is not safe unmodified.
+     1. WHICH PAIRS. Does Kora convert USD into each of the four payout
+        currencies? Conversion existing says nothing about direction, and a
+        collections-first provider would plausibly only convert INTO USD.
+        If any pair is missing, that corridor cannot be funded this way.
 
-   Every payload below is deliberately malformed in at least one way that
-   no reasonable API could interpret as a valid conversion:
+     2. THE REFERENCE. The rate request takes a `reference` of ours and the
+        rate response returns a `reference`. Nobody has said whether the
+        second echoes the first. This is now the most consequential unknown
+        in the integration: the execute call carries NO idempotency key of
+        ours, so if a convert request is lost in flight, an echoed
+        reference makes it recoverable with one GET, and a Kora-minted one
+        means reconciling by amount and timestamp.
 
-     · the currency is XTS, the ISO 4217 code reserved for testing, which
-       Kora cannot hold a pot in
-     · or the amount is absent, or a non-numeric string
-     · or the two currencies are identical, which is not a conversion
+     3. THE AMOUNT'S TYPE. Documented `number`. Disburse was documented
+        `number` too and accepts a numeric string — proved by sending "abc"
+        and getting "must be a number" while "9516251" passed. A string
+        matters because a rate like 1538.4615384615386 should not round
+        trip through a float.
 
-   The 422 that comes back still names the fields, which is the whole point.
-   Schema discovery costs nothing; execution is left to a separate
-   first-conversion script with its own ceiling, the way the first payout
-   was done at ₦100 rather than discovered at scale.
+     4. EXPIRY. How many seconds, really. It sizes the window between
+        showing a user a rate and committing it.
+
+   ── Safety ─────────────────────────────────────────────────────────────
+
+   The rate endpoint moves no money, so it is called FOR REAL — that is
+   what makes answering 1 to 4 free.
+
+   The execute endpoint is kept inert: every attempt uses a rate_reference
+   that cannot exist, so there is no rate to apply and nothing to convert.
+   It still returns per-field validation, which is all that is wanted here.
+   A real conversion belongs in its own script with a hard ceiling, the way
+   the first payout was done at ₦100.
    ═══════════════════════════════════════════════════════════════════════ */
 
+const RATES_PATH = '/api/v1/conversions/rates';
+const CONVERSIONS_PATH = '/api/v1/conversions';
+
 /**
- * Paths worth trying. None of these is claimed to exist — that is what the
- * stage is for. Ordered roughly by how Kora names things elsewhere
- * (`/transactions/disburse`, `/misc/*`, `/balances`).
+ * USD into each payout currency. Kora's Payout API serves NGN bank, KES
+ * mobile money, ZAR bank and GHS mobile money, so these four are exactly
+ * the pairs the treasury plan needs.
  */
-const CONVERT_CANDIDATES: Array<{ path: string; method: 'GET' | 'POST' }> = [
-    { path: '/api/v1/transactions/convert', method: 'POST' },
-    { path: '/api/v1/transactions/exchange', method: 'POST' },
-    { path: '/api/v1/conversions', method: 'POST' },
-    { path: '/api/v1/conversion', method: 'POST' },
-    { path: '/api/v1/convert', method: 'POST' },
-    { path: '/api/v1/exchange', method: 'POST' },
-    { path: '/api/v1/fx/convert', method: 'POST' },
-    { path: '/api/v1/fx/quote', method: 'POST' },
-    { path: '/api/v1/swap', method: 'POST' },
-    { path: '/api/v1/balances/convert', method: 'POST' },
-    { path: '/api/v1/currency-conversion', method: 'POST' },
-];
-
-/** Rate lookups, which are usually GET and often on the public key. */
-const RATE_CANDIDATES: string[] = [
-    '/api/v1/fx/rates',
-    '/api/v1/rates',
-    '/api/v1/misc/fx-rates',
-    '/api/v1/misc/rates',
-    '/api/v1/misc/exchange-rates',
-    '/api/v1/conversions/rates',
-    '/api/v1/transactions/rates',
-];
+const DEFAULT_PAIRS = ['USD:NGN', 'USD:KES', 'USD:ZAR', 'USD:GHS'];
 
 /**
- * A payload that is structurally plausible and financially inert.
+ * The reverse direction, asked separately and for a different reason.
  *
- * XTS is reserved by ISO 4217 for testing and no provider holds a pot in
- * it, so even a wholly permissive endpoint cannot execute this. The field
- * names are guesses on purpose: the 422 tells us the real ones, and a
- * guessed name that comes back "is not allowed" is as informative as one
- * that comes back required.
+ * Not needed to fund a payout, but it decides two things: whether a
+ * stranded local balance can be unwound after a failed payout, and whether
+ * inbound naira — which a virtual account business has plenty of — can be
+ * swept into USD rather than sitting as idle local float.
  */
-function inertConvertPayload(): Record<string, unknown> {
+const REVERSE_PAIRS = ['NGN:USD', 'KES:USD'];
+
+interface RateFinding {
+    pair: string;
+    status: number;
+    ms: number;
+    rate: string | null;
+    expiry: string | null;
+    sentReference: string;
+    returnedReference: string | null;
+    echoed: boolean | null;
+}
+
+function pick(data: unknown, key: string): string | null {
+    if (!data || typeof data !== 'object') return null;
+    const v = (data as Record<string, unknown>)[key];
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') return String(v);
+    return JSON.stringify(v);
+}
+
+/**
+ * One real rate call, timed. Non-mutating.
+ *
+ * Returns the Probe alongside the finding so per-field detail comes from
+ * THIS call rather than a second one. An earlier version re-sent the
+ * request to print the errors, which doubled the calls and — worse — read
+ * the detail from a different response than the one it reported.
+ */
+async function probeRate(
+    pair: string,
+    amount: string | number,
+): Promise<{ finding: RateFinding; probe: Probe }> {
+    const [from, to] = pair.split(':');
+    const sentReference = `vyre-probe-rate-${from}-${to}-${Date.now()}`;
+
+    const started = Date.now();
+    const p = await send(
+        'POST',
+        RATES_PATH,
+        { from_currency: from, to_currency: to, amount, reference: sentReference },
+        'secret',
+    );
+    const ms = Date.now() - started;
+
+    const returnedReference = pick(p.data, 'reference');
+
     return {
-        from_currency: 'XTS',
-        to_currency: 'XTS',
-        amount: 'not-a-number',
-        reference: `vyre-probe-convert-${Date.now()}`,
+        probe: p,
+        finding: {
+            pair,
+            status: p.status,
+            ms,
+            rate: pick(p.data, 'rate'),
+            expiry: pick(p.data, 'expiry_in_seconds'),
+            sentReference,
+            returnedReference,
+            echoed: returnedReference === null ? null : returnedReference === sentReference,
+        },
     };
 }
 
-/**
- * Was this path real?
- *
- * 404 means no. Anything that answers in Kora's envelope — 401, 403, 422,
- * 200 — means the route exists and something else stopped us. That
- * distinction is the entire first phase: with eleven candidates, telling
- * "wrong path" from "right path, wrong payload" is what narrows it to one.
- */
-function pathVerdict(p: Probe): 'MISSING' | 'EXISTS' | 'UNCLEAR' {
-    if (p.skipped || p.status === 0) return 'UNCLEAR';
-    if (p.status === 404) return 'MISSING';
-    if (p.status === 422 || p.status === 400) return 'EXISTS';
-    if (p.status === 401 || p.status === 403) return 'EXISTS';
-    if (p.status >= 200 && p.status < 300) return 'EXISTS';
-    return 'UNCLEAR';
-}
-
-async function stageConvert(): Promise<void> {
+async function stageConvert(pairs: string[]): Promise<void> {
     rule();
-    line('CONVERSION — path discovery, then schema');
+    line('CONVERSION — rates for real, execute kept inert');
     rule();
-    line('  Kora has conversion; this establishes WHERE and WHAT IT TAKES.');
-    line('  No payload here can execute: every one names XTS (ISO 4217 test');
-    line('  currency) with a non-numeric amount. Schema only.');
+    line('  The rate endpoint moves no money, so it is called for real.');
+    line('  The execute endpoint is only ever sent a rate_reference that');
+    line('  cannot exist, so nothing can be converted by this stage.');
     line();
 
-    const found: Array<{ path: string; method: string; auth: string; status: number }> = [];
+    const findings: RateFinding[] = [];
 
-    /* ── Phase 1: which path answers at all ──────────────────────────── */
+    /* ── 1. Which pairs, and the amount's type ───────────────────────── */
 
-    line('  PHASE 1 — does the route exist');
+    line('  ── WHICH PAIRS CONVERT, USD -> payout currency ──');
     line();
 
-    for (const c of CONVERT_CANDIDATES) {
+    for (const pair of pairs) {
         /**
-         * Secret key first. Conversion moves money, so it belongs on the
-         * secret key the way balances and disburse do — but 401 is
-         * ambiguous at Kora (wrong key, or an un-whitelisted IP, or
-         * "not authorized to access this resource" which turned out to
-         * ALSO be the IP), so a 401 is retried on the public key to tell
-         * those apart.
+         * A STRING amount first, against the documented `number`, because
+         * that is the shape the adapter sends and the one worth confirming.
+         * Disburse documented `number` and accepts a numeric string, so the
+         * documentation is not decisive here.
          */
-        const p = await send(c.method, c.path, inertConvertPayload(), 'secret');
-        const verdict = pathVerdict(p);
+        const asString = await probeRate(pair, '1');
+        const f = asString.finding;
+        line(
+            `    ${pair.padEnd(9)} amount:"1"   ${String(f.status).padEnd(4)} ` +
+                `${String(f.ms).padStart(5)}ms  rate=${f.rate ?? '-'}  expiry=${f.expiry ?? '-'}s`,
+        );
+        findings.push(f);
 
-        if (verdict === 'MISSING') {
-            line(`    404  ${c.method.padEnd(4)} ${c.path}`);
-            continue;
+        if (f.status === 422 || f.status === 400) {
+            // Detail from the call just made, not from a fresh one.
+            showFieldErrors(asString.probe);
+
+            /**
+             * Only now try a numeric amount. If the string was refused,
+             * this is the fallback shape — and the adapter then has to
+             * accept the float precision risk and say so where it happens.
+             */
+            const asNumber = await probeRate(pair, 1);
+            const n = asNumber.finding;
+            line(
+                `    ${pair.padEnd(9)} amount:1     ${String(n.status).padEnd(4)} ` +
+                    `${String(n.ms).padStart(5)}ms  rate=${n.rate ?? '-'}`,
+            );
+            findings.push(n);
+            if (n.status === 422 || n.status === 400) showFieldErrors(asNumber.probe);
         }
-
-        show(`${c.method} ${c.path}  [secret]  → ${verdict}`, p);
-
-        if (p.status === 401) {
-            const pub = await send(c.method, c.path, inertConvertPayload(), 'public');
-            if (pub.status !== 401) {
-                line('      ↑ answered on the PUBLIC key, so the 401 above was the key,');
-                line('        not the IP. Conversion on a public key would be surprising');
-                line('        for an endpoint that moves money — worth querying with Kora.');
-                show(`${c.method} ${c.path}  [public]`, pub);
-                found.push({ path: c.path, method: c.method, auth: 'public', status: pub.status });
-                if (pub.status === 422) showFieldErrors(pub);
-                line();
-                continue;
-            }
-            line('      ↑ 401 on BOTH keys. At Kora that is usually the IP whitelist,');
-            line('        not the credentials. Confirm this machine\'s egress IP is');
-            line('        whitelisted before concluding the route is unavailable.');
-        }
-
-        if (p.status === 422) showFieldErrors(p);
-        found.push({ path: c.path, method: c.method, auth: 'secret', status: p.status });
-        line();
     }
 
-    /* ── Phase 2: rate lookups ───────────────────────────────────────── */
+    /* ── 2. The reverse direction ────────────────────────────────────── */
 
     line();
-    line('  PHASE 2 — is there a rate or quote lookup');
+    line('  ── THE REVERSE DIRECTION, local -> USD ──');
     line();
-    line('    A read-only rate endpoint matters more than it looks: it is what');
-    line('    lets the app show a user what they will receive BEFORE committing,');
-    line('    and what lets a conversion be reconciled against the rate quoted.');
+    line('    Not needed to fund a payout. It decides whether a stranded local');
+    line('    balance can be unwound, and whether inbound naira can be swept');
+    line('    into USD instead of sitting as idle float.');
     line();
 
-    for (const path of RATE_CANDIDATES) {
-        // Public key first: every /misc/* endpoint wants the public one, and
-        // a rate table is public information at most providers.
-        const pub = await send('GET', path, undefined, 'public');
-
-        if (pathVerdict(pub) === 'MISSING') {
-            const sec = await send('GET', path, undefined, 'secret');
-            if (pathVerdict(sec) === 'MISSING') {
-                line(`    404  GET  ${path}`);
-                continue;
-            }
-            show(`GET ${path}  [secret]`, sec);
-            if (sec.ok && sec.data) line(`      ${JSON.stringify(sec.data).slice(0, 700)}`);
-            found.push({ path, method: 'GET', auth: 'secret', status: sec.status });
-            line();
-            continue;
-        }
-
-        show(`GET ${path}  [public]`, pub);
-        if (pub.ok && pub.data) line(`      ${JSON.stringify(pub.data).slice(0, 700)}`);
-        found.push({ path, method: 'GET', auth: 'public', status: pub.status });
-        line();
+    for (const pair of REVERSE_PAIRS) {
+        const r = await probeRate(pair, '1000');
+        const f = r.finding;
+        line(
+            `    ${pair.padEnd(9)} ${String(f.status).padEnd(4)} ${String(f.ms).padStart(5)}ms  ` +
+                `rate=${f.rate ?? '-'}  expiry=${f.expiry ?? '-'}s`,
+        );
+        findings.push(f);
+        if (f.status === 422 || f.status === 400) showFieldErrors(r.probe);
     }
 
-    /* ── Phase 3: squeeze the schema out of whatever answered ─────────── */
+    /* ── 3. Is the reference ours ────────────────────────────────────── */
 
-    const schemaTargets = found.filter((f) => f.status === 422 || f.status === 400);
+    line();
+    line('  ── THE REFERENCE: ours, or Kora\'s ──');
+    line();
 
-    if (schemaTargets.length) {
+    const withRef = findings.filter((f) => f.returnedReference !== null);
+
+    if (!withRef.length) {
+        line('    No rate response carried a reference at all.');
         line();
-        line('  PHASE 3 — field names, from the validation errors');
-        line();
-
-        /**
-         * Several deliberately-wrong shapes, so a field's real name shows up
-         * whether it comes back "required" or "not allowed".
-         *
-         * This is the technique that produced the whole disburse contract at
-         * zero cost, and it beat their documentation three times — on where
-         * address_information nests, on intermediary_routing_number, and on
-         * amount's type.
-         */
-        const shapes: Array<[string, Record<string, unknown>]> = [
-            ['empty body', {}],
-            ['snake_case', { from_currency: 'XTS', to_currency: 'XTS', amount: 'x' }],
-            ['camelCase', { fromCurrency: 'XTS', toCurrency: 'XTS', amount: 'x' }],
-            ['source/destination', { source_currency: 'XTS', destination_currency: 'XTS', amount: 'x' }],
-            ['from/to', { from: 'XTS', to: 'XTS', amount: 'x' }],
-            ['currency + target', { currency: 'XTS', target_currency: 'XTS', amount: 'x' }],
-            ['nested source', { source: { currency: 'XTS', amount: 'x' }, destination: { currency: 'XTS' } }],
-        ];
-
-        for (const t of schemaTargets) {
-            line(`    ── ${t.method} ${t.path} [${t.auth}] ──`);
-            for (const [label, body] of shapes) {
-                const p = await send(
-                    t.method as 'GET' | 'POST',
-                    t.path,
-                    body,
-                    t.auth as 'secret' | 'public',
-                );
-                line(`      ${label.padEnd(22)} ${p.status}  ${p.message.slice(0, 90)}`);
-                if (p.status === 422 || p.status === 400) showFieldErrors(p);
-            }
+        line('    If that holds, the execute call has NOTHING to key on that we');
+        line('    chose, and a lost convert response cannot be matched to the');
+        line('    request that caused it. That makes per-payout conversion');
+        line('    materially riskier and argues for keeping a funded local');
+        line('    buffer so conversion is never on a customer\'s path.');
+    } else {
+        for (const f of withRef) {
+            line(`    ${f.pair.padEnd(9)} sent     ${f.sentReference}`);
+            line(`    ${''.padEnd(9)} returned ${f.returnedReference}`);
+            line(`    ${''.padEnd(9)} ${f.echoed ? 'ECHOED — the handle is OURS' : 'DIFFERENT — Kora minted it'}`);
             line();
         }
+
+        const anyEchoed = withRef.some((f) => f.echoed);
+        if (anyEchoed) {
+            line('    Echoed, so the reference can be RECORDED BEFORE calling and a');
+            line('    timed-out conversion resolved with one lookup. Write it to the');
+            line('    ledger first, then call — in that order, or the property is');
+            line('    worthless.');
+        } else {
+            line('    Minted by Kora, so it only exists once the response arrives —');
+            line('    and a lost response means we never learned it. Reconciliation');
+            line('    then means scanning history by amount and timestamp, which is');
+            line('    not something to do on a customer\'s payout.');
+        }
     }
 
-    /* ── What to do with the output ───────────────────────────────────── */
+    /* ── 4. Execute schema, inert ────────────────────────────────────── */
+
+    line();
+    line('  ── EXECUTE SCHEMA (inert: the rate_reference cannot exist) ──');
+    line();
+
+    /**
+     * A rate_reference that was never issued. There is no rate to apply, so
+     * no amount of permissiveness at the other end can turn this into a
+     * conversion — which is what makes reading the validation safe.
+     */
+    const DEAD_REF = `vyre-probe-nonexistent-${Date.now()}`;
+
+    const executeShapes: Array<[string, Record<string, unknown>]> = [
+        ['empty body', {}],
+        ['documented', {
+            rate_reference: DEAD_REF,
+            amount: '1',
+            from_currency: 'USD',
+            to_currency: 'NGN',
+            customer_name: 'Vyre Probe',
+        }],
+        ['without customer_name', {
+            rate_reference: DEAD_REF,
+            amount: '1',
+            from_currency: 'USD',
+            to_currency: 'NGN',
+        }],
+        ['with our own reference', {
+            rate_reference: DEAD_REF,
+            amount: '1',
+            from_currency: 'USD',
+            to_currency: 'NGN',
+            customer_name: 'Vyre Probe',
+            // Not documented on this call. If it is ACCEPTED rather than
+            // rejected as "not allowed", the idempotency problem has a
+            // straightforward answer and should be used.
+            reference: `vyre-convert-${Date.now()}`,
+        }],
+    ];
+
+    for (const [label, body] of executeShapes) {
+        const p = await send('POST', `${CONVERSIONS_PATH}/`, body, 'secret');
+        line(`    ${label.padEnd(24)} ${String(p.status).padEnd(4)} ${p.message.slice(0, 80)}`);
+        if (p.status === 422 || p.status === 400) showFieldErrors(p);
+        if (p.status >= 200 && p.status < 300) {
+            line('      ⚠ A NON-EXISTENT rate_reference was ACCEPTED. Stop and read');
+            line('        the body before converting anything for real.');
+            line(`      ${JSON.stringify(p.data).slice(0, 500)}`);
+        }
+        line();
+    }
+
+    line('    Read the "with our own reference" line specifically. If `reference`');
+    line('    is accepted there, we get an idempotency key we control on the only');
+    line('    call in this integration that moves money without one.');
+
+    /* ── 5. Lookup and history ───────────────────────────────────────── */
+
+    line();
+    line('  ── LOOKUP AND HISTORY ──');
+    line();
+
+    const lookupRef = findings.find((f) => f.returnedReference)?.returnedReference;
+
+    if (lookupRef) {
+        const p = await send('GET', `${CONVERSIONS_PATH}/${encodeURIComponent(lookupRef)}`, undefined, 'secret');
+        show(`GET ${CONVERSIONS_PATH}/{rate reference}`, p);
+        if (p.data) line(`      ${JSON.stringify(p.data).slice(0, 600)}`);
+        line();
+        line('      A 404 here is the useful answer, not a failure: it means this');
+        line('      path takes a CONVERSION reference and not a RATE one, so a');
+        line('      quote that was never executed is correctly unknown. The payout');
+        line('      side got this backwards once — a status path was declared to');
+        line('      take Kora\'s id on the strength of a single 404 seen before any');
+        line('      transfer existed, when the 404 was simply correct.');
+    } else {
+        line('      Skipped: no reference came back from any rate call.');
+    }
+
+    line();
+    const hist = await send('GET', `${CONVERSIONS_PATH}/?page=1&limit=5`, undefined, 'secret');
+    show(`GET ${CONVERSIONS_PATH}/?page=1&limit=5`, hist);
+    if (hist.data) line(`      ${JSON.stringify(hist.data).slice(0, 900)}`);
+    line();
+    line('      This is the reconciliation surface for a lost convert response, so');
+    line('      what each record carries decides whether that is a lookup or a');
+    line('      guess. Check for OUR reference on the records — if it is there,');
+    line('      matching is exact; if only amount and timestamp are, it is not.');
+
+    /* ── What to do with it ──────────────────────────────────────────── */
 
     line();
     rule();
-    line('WHAT THIS TELLS YOU');
+    line('WHAT THIS SETTLES');
     rule();
 
-    if (!found.length) {
-        line('  Nothing answered. Two readings, and they are NOT the same:');
+    const ok = findings.filter((f) => f.status >= 200 && f.status < 300);
+    const failed = findings.filter((f) => f.status < 200 || f.status >= 300);
+
+    if (ok.length) {
+        line('  Pairs that quoted:');
+        for (const f of ok) line(`    ${f.pair.padEnd(9)} rate ${f.rate ?? '?'}  expiry ${f.expiry ?? '?'}s  ${f.ms}ms`);
+    }
+    if (failed.length) {
+        line('  Pairs that did NOT quote:');
+        for (const f of failed) line(`    ${f.pair.padEnd(9)} ${f.status}`);
         line();
-        line('   1. every candidate 404\'d — the path is none of the eleven guessed');
-        line('      here, and the answer is Kora\'s own documentation or support.');
-        line('   2. everything 401\'d — almost certainly this machine\'s IP. That');
-        line('      rotates on consumer broadband; it caused a wrong diagnosis');
-        line('      once already and an email to Kora that should not have been');
-        line('      sent. Check the egress IP before concluding anything.');
-        line();
-        line('  Scroll up: a wall of 404s is reading 1, a wall of 401s is reading 2.');
-        line();
-        return;
+        line('    A missing USD->local pair means that corridor cannot be funded');
+        line('    from the USD balance, and enabling it needs a different plan —');
+        line('    not a bigger buffer.');
     }
 
-    line('  Routes that answered:');
-    for (const f of found) line(`    ${String(f.status).padEnd(4)} ${f.method.padEnd(4)} ${f.path}  [${f.auth}]`);
+    const expiries = [...new Set(ok.map((f) => f.expiry).filter(Boolean))];
+    if (expiries.length) {
+        line();
+        line(`  Expiry window: ${expiries.join(', ')} seconds.`);
+        line('    This is the budget between showing a user a rate and committing');
+        line('    it. If it is short, the app has to quote at confirmation rather');
+        line('    than on the amount screen.');
+    }
+
+    if (ok.length) {
+        const slowest = Math.max(...ok.map((f) => f.ms));
+        line();
+        line(`  Slowest rate call: ${slowest}ms.`);
+        line('    Conversion settles instantly, but a quote plus a convert is still');
+        line('    two round trips on a customer\'s path. That is the number the');
+        line('    local buffer exists to avoid paying on every payout.');
+    }
+
     line();
-    line('  Then, from the field lines above, settle these four and nothing else:');
-    line();
-    line('   1. FIELD NAMES — the exact spelling of the source currency, the');
-    line('      destination currency and the amount. Guessed names that came back');
-    line('      "not allowed" are as informative as ones that came back required.');
-    line();
-    line('   2. WHICH AMOUNT. A conversion can be quoted on the amount you SEND');
-    line('      or the amount you want to RECEIVE, and the difference is the whole');
-    line('      user experience: "convert ₦50,000" versus "I need $30". If both');
-    line('      are accepted, the app should send the one the user typed.');
-    line();
-    line('   3. QUOTE, OR STRAIGHT THROUGH. If a rate endpoint exists, or if the');
-    line('      convert response carries a quote id to confirm, then conversion is');
-    line('      TWO calls and a rate can expire between them. If it is one call,');
-    line('      the rate is whatever Kora applies and we learn it afterwards.');
-    line('      This decides whether the app can show "you will receive X".');
-    line();
-    line('   4. IDEMPOTENCY. Does it take a reference, and does a repeat return');
-    line('      409 the way disburse does? A conversion retried without one is a');
-    line('      double conversion, and unlike a double payout there is no');
-    line('      recipient to notice.');
-    line();
-    line('  Do NOT run a real conversion from this script. It has no ceiling and');
-    line('  no confirmation. The first live one belongs in its own script with a');
-    line('  hard cap and a dry run, the way the first payout was done at ₦100.');
+    line('  NOT answered here, and it needs a real conversion with a ceiling:');
+    line('    · what Kora returns when a pot has insufficient funds — the');
+    line('      INSUFFICIENT_FLOAT code exists in errors.ts and nothing has ever');
+    line('      produced it, so it looks handled and cannot fire');
+    line('    · whether re-posting a USED rate_reference is refused, which is');
+    line('      what would make the quote itself an idempotency key');
     line();
 }
 
@@ -1757,7 +1872,10 @@ async function main(): Promise<void> {
     if (has('--types')) ran.push(() => stageTypes());
     if (has('--shapes')) ran.push(() => stageDestinationShapes());
     if (has('--beneficiary')) ran.push(() => stageBeneficiarySchema());
-    if (has('--convert')) ran.push(() => stageConvert());
+    if (has('--convert')) {
+        const given = allValuesAfter('--convert', '').flatMap((v) => v.split(',')).filter(Boolean);
+        ran.push(() => stageConvert(given.length ? given : DEFAULT_PAIRS));
+    }
     if (has('--schema')) ran.push(() => stageSchema());
 
     if (has('--bank-column')) {
