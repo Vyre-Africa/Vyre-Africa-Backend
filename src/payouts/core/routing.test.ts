@@ -13,7 +13,6 @@
 // engineer told "not available" about a missing table entry reads adapter
 // code for an afternoon.
 
-import config from '../../config/env.config';
 import { PAYOUT_CONFIG, type CurrencyPayoutConfig } from '../config/payouts.config';
 import type { CurrencyCode } from './currencies';
 import { PayoutError } from './errors';
@@ -161,22 +160,24 @@ function withConfig(table: Partial<Record<CurrencyCode, CurrencyPayoutConfig>>, 
 }
 
 /**
- * The env overrides are parsed once and cached, so a test that changes them
- * must reset. The cache is deliberate — reparsing on every payout would be
- * silly — which makes `resetRoutes()` part of the contract.
+ * Sets the env overrides for one case.
+ *
+ * ── Does NOT touch the config module, deliberately ───────────────────
+ *
+ * This used to assign to `config.PAYOUT_DISABLED` and rely on that sticking.
+ * It does not in the real app — eleven tests failed there while passing
+ * here, and against a frozen config the assignment throws. A test that
+ * arranges its state by writing into a module it does not own is testing
+ * that module's mutability as much as its own subject.
+ *
+ * resetRoutes() takes the raw strings instead, which is what these cases
+ * are actually about: how they parse and how they resolve.
  */
 function withEnv(vars: { disabled?: string; overrides?: string }, fn: () => void): void {
-    const c = config as { PAYOUT_DISABLED?: string; PAYOUT_ROUTE_OVERRIDES?: string };
-    const savedD = c.PAYOUT_DISABLED;
-    const savedO = c.PAYOUT_ROUTE_OVERRIDES;
-    c.PAYOUT_DISABLED = vars.disabled ?? '';
-    c.PAYOUT_ROUTE_OVERRIDES = vars.overrides ?? '';
-    resetRoutes();
+    resetRoutes({ disabled: vars.disabled ?? '', routes: vars.overrides ?? '' });
     try {
         fn();
     } finally {
-        c.PAYOUT_DISABLED = savedD;
-        c.PAYOUT_ROUTE_OVERRIDES = savedO;
         resetRoutes();
     }
 }
