@@ -19,6 +19,21 @@ import { isQuoteExpired, quoteHasHeadroom, type ConversionQuote } from '../../co
 import { PayoutError } from '../../core/errors';
 import { decimalMultiply, executeConversion } from './conversion';
 
+/**
+ * Declared locally so this file needs no ambient node types.
+ *
+ * `process.exit` is the only node global these tests touch, and whether it
+ * resolves depends on a tsconfig `types` field this file cannot see: the
+ * same command type-checked routing.test.ts and rejected pricing.test.ts
+ * with TS2591 in the same repo, because each gets whatever @types happen to
+ * reach it through its imports. A test file that fails to compile for a
+ * reason unrelated to what it tests is worse than useless.
+ *
+ * Module-scoped, so it shadows rather than clashes where the global does
+ * exist.
+ */
+declare const process: { exit(code: number): never };
+
 let pass = 0;
 const failures: string[] = [];
 
