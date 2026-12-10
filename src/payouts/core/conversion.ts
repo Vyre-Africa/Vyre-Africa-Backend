@@ -72,7 +72,18 @@ export interface ConversionQuote {
      */
     rateReference: string;
 
-    /** Units of `to.currency` per one unit of `from.currency`, as a string. */
+    /**
+     * The provider's rate, as a string. ITS BASIS IS NOT GUARANTEED.
+     *
+     * For USD→NGN it is destination units per source unit: 1 USD =
+     * 1482.3981 NGN, confirmed against a real conversion. For KES→USD the
+     * same field returned 131.639185 — shillings per dollar, the market
+     * convention, which is the inverse.
+     *
+     * So this is a number to DISPLAY beside its pair, never one to compute
+     * with. `to.amount` carries what actually arrives, taken from the
+     * provider rather than derived, and that is the figure to use.
+     */
     rate: string;
 
     /** What leaves the source pot. */

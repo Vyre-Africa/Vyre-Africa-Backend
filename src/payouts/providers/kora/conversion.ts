@@ -284,15 +284,40 @@ export async function quoteConversion(
     }
 
     /**
-     * What arrives, preferring Kora's own figure over our arithmetic.
+     * What arrives. Kora's own figure, and NO arithmetic fallback.
      *
-     * amount × rate is only correct if there is no fee and no rounding rule
-     * inside the rate, and the payout side already showed Kora applying a
-     * charge that initiation did not mention — ₦50.00 quoted, ₦53.75
-     * settled, the difference being 7.5% VAT. So a computed figure is a
-     * fallback for display, flagged as such, never a reconciliation input.
+     * ── Why multiplying is not safe here ─────────────────────────────
+     *
+     * This used to fall back to `amount × rate`. That is right for USD→NGN,
+     * where a real conversion of 1.00 USD at 1482.3981 credited 1482.39
+     * NGN. It is catastrophically wrong in the other direction.
+     *
+     * KES→USD quotes rate 131.639185 — Kenyan shillings per dollar, the
+     * ordinary FX convention, NOT destination units per source unit. So
+     * 1000 KES × 131.639185 would read as $131,639 rather than $7.60: four
+     * orders of magnitude, on a figure shown to a customer and then used to
+     * decide a payout.
+     *
+     * The rate's basis therefore depends on the pair, and nothing in the
+     * response states which one applies. A fallback that assumes one basis
+     * is wrong by 17,000x whenever it assumes the other, so there is no
+     * fallback: if Kora does not say what arrives, this throws.
      */
-    const converted = decimal(data.converted_amount) ?? decimalMultiply(from.amount, rate);
+    const converted = decimal(data.converted_amount);
+
+    if (!converted) {
+        throw new PayoutError(
+            'PROVIDER_PATH',
+            'Kora returned a conversion rate without converted_amount, so what the recipient receives is unknown.',
+            {
+                detail:
+                    `${fromCurrency}->${to} rate ${rate}. Deliberately NOT computed from the rate: ` +
+                    `its basis differs by direction (USD->NGN is destination-per-source, KES->USD is ` +
+                    `local-per-USD), so multiplying could be wrong by orders of magnitude. ` +
+                    `data keys: ${Object.keys(data).join(', ') || 'none'}`,
+            },
+        );
+    }
 
     return {
         rateReference,
@@ -307,7 +332,12 @@ export async function quoteConversion(
 }
 
 /**
- * Decimal multiply via integers, for the display fallback only.
+ * Decimal multiply via integers.
+ *
+ * No longer used by quoteConversion — see the note there on why the rate
+ * must not be multiplied. Kept because it is correct, tested, and the next
+ * caller that genuinely knows its rate's basis will want it.
+ *
  *
  * Not Number(a) * Number(b): 0.1 × 3 is 0.30000000000000004 in binary
  * floating point, and a figure shown to a user converting their money
