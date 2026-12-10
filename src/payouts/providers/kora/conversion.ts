@@ -350,8 +350,33 @@ export function decimalMultiply(a: string, b: string): string {
  * as UNKNOWN and reconcile with `fetchConversion()` rather than resend.
  *
  * Whether re-posting the same rate_reference is refused — which would make
- * the quote itself the idempotency key, and would be the sane design — is
- * UNVERIFIED and is the most important question the probe answers.
+ * ── MEASURED 10 Dec: the schema, and what it refuses ─────────────────
+ *
+ * An empty body returns exactly four required fields:
+ *
+ *     amount, to_currency, rate_reference, customer_name
+ *
+ * And `reference` comes back "is not allowed". So an idempotency key of our
+ * own CANNOT be added to this call — it was worth asking, and the answer is
+ * no.
+ *
+ * That makes `rate_reference` the only handle, and it is survivable only
+ * because Kora echoes the reference we chose on the rate call. Record it
+ * before calling; that is the whole recovery story.
+ *
+ * Whether re-posting a USED rate_reference is refused is still open. A
+ * single-use quote would make this idempotent by construction, and the only
+ * way to find out is a second execute on a spent reference — worth doing
+ * deliberately once rather than discovering during an incident.
+ *
+ * ── One probe result to IGNORE ───────────────────────────────────────
+ *
+ * The same 422 also said `from_currency is not allowed`. Do not act on it.
+ * A live conversion sent from_currency "USD" and succeeded, so the field is
+ * accepted. The probe had set to_currency to XTS, and this API drops
+ * conditional fields out of the schema when the currency is invalid — the
+ * behaviour already documented for disburse's destination sub-schemas. A
+ * call that moved money outranks a 422 from a deliberately broken one.
  */
 export async function executeConversion(
     quote: ConversionQuote,

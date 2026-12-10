@@ -131,7 +131,17 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
         maxPerPayout: '500',
     },
 
-    /** Mobile money only. M-Pesa is the rail that matters here regardless. */
+    /**
+     * Mobile money only. M-Pesa is the rail that matters here regardless.
+     *
+     * The ceiling is NOT arbitrary. Kora's five Kenyan operators cap
+     * between 100,000 and 200,000 KES, and Kora picks the operator from the
+     * phone number — so the safe limit is the lowest of them, Equitel's
+     * 100,000. See the note in core/types.ts.
+     *
+     * 5,000 while unproven, well inside that, so the first live payout is
+     * cheap. Raise toward 100,000 once one has landed, never past it.
+     */
     KES: {
         enabled: false,
         route: { mobileMoney: 'kora' },
@@ -139,13 +149,33 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
     },
 
     /**
-     * Documented by Kora and NOT measured at all — no probe has touched
-     * this corridor, so its field set is unknown. NGN needs
-     * { bank, account }; USD needed ten fields plus a full address. ZAR
-     * could be either.
+     * MEASURED 10 Dec, and it came out the easy way.
      *
-     * So before enabling: probe a ZAR bank destination and find out what it
-     * asks for, because the payout form depends on the answer.
+     * ZAR bank takes exactly { bank, account } — the NGN shape, not the
+     * ten-field USD one. A malformed payload returned only:
+     *
+     *     destination.bank_account.bank      is required
+     *     destination.bank_account.account   is required
+     *
+     * No address, no account name, no routing number. So one payout form
+     * serves NGN and ZAR, and mapper.ts already builds it: its non-USD bank
+     * branch returns those two fields and nothing else.
+     *
+     * The bank directory is there too — 21 banks for ZA on the public key,
+     * and the codes are real South African universal branch codes (ABSA is
+     * 632005), not Kora-internal ids. So a picker works and saved rows stay
+     * portable.
+     *
+     * ── What still keeps it disabled ─────────────────────────────────
+     *
+     * Only a test account. Nothing has gone through this corridor, and
+     * whether name enquiry works for ZA is unknown — /misc/banks/resolve is
+     * proven for Nigeria and untested here. South African account
+     * verification is a different system from Nigeria's NIP name enquiry,
+     * so do not assume it carries over.
+     *
+     * Do NOT probe resolve with an invented ZA account number. That is how
+     * this project once resolved a stranger's real Nigerian account.
      */
     ZAR: {
         enabled: false,
