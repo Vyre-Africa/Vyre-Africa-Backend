@@ -374,7 +374,32 @@ function renderDetail(detail: unknown): string {
 function showFieldErrors(p: Probe): void {
     const d = p.data;
     if (!d || typeof d !== 'object') {
-        line('      (no per-field detail)');
+        /**
+         * No field data — so print the provider's SENTENCE, which is the
+         * only thing left that explains anything.
+         *
+         * ── Why this line exists ────────────────────────────────────
+         *
+         * The rate stage returned 400 on six currency pairs, every one with
+         * a message and no field data. This function printed
+         * "(no per-field detail)" six times and discarded the message, so
+         * the output was a confident table of failures with the reason
+         * deleted — and the next step was guesswork about which pairs Kora
+         * converts, which is precisely what this script exists to replace.
+         *
+         * A probe that reaches the API and then hides what it said is worse
+         * than one that never ran, because it looks like evidence.
+         */
+        if (p.message) line(`      message: ${p.message}`);
+        else line('      (no field detail and no message)');
+
+        if (d !== undefined && d !== null) {
+            try {
+                line(`      body: ${JSON.stringify(d).slice(0, 600)}`);
+            } catch {
+                line('      body: [unserialisable]');
+            }
+        }
         return;
     }
 
