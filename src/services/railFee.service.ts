@@ -1,19 +1,25 @@
 // services/railFee.service.ts
 //
-// A fee estimate per rail that corrects itself from what Nuvion actually
-// charged, instead of from a table somebody remembers to edit.
+// A fee estimate per rail that corrects itself from what the provider
+// actually charged, instead of from a table somebody remembers to edit.
 //
 // ── THE LOOP ────────────────────────────────────────────────────────────
 //
-//   1. A payout settles. Nuvion returns `applicable_fee` on the transfer
-//      response, and nuvionpayout.service.ts already stores it as
-//      TransferRequest.actualFeeUsd.
-//   2. recordRailFee() is called with that number.
+//   1. A payout settles, and the provider reports what it charged.
+//   2. recordRailFee() is called with that number, in USD.
 //   3. The rail's estimate is recomputed from its recent observations.
 //   4. The next preview and the next freeze use the new estimate.
 //
-// Step 2 is the only new wiring. The data has been arriving all along — 11
-// payouts had already priced three rails before anyone looked.
+// Both providers feed step 2, and they differ in a way that matters:
+//
+//   Nuvion   `applicable_fee` on the transfer response, in MINOR units and
+//            already in USD. Stored by nuvionpayout.service.ts.
+//   Kora     the fee is in the DESTINATION currency and arrives twice —
+//            quoted on the disburse response, then settled. payout.service
+//            records the SETTLED one, divided by the quote's rate to get
+//            USD. The first live payout quoted 50.00 NGN and settled 53.75,
+//            which is 50 x 1.075, their 7.5% VAT: recording the quoted
+//            figure would understate every Kora fee by exactly that.
 //
 // ── WHY THE ESTIMATE TRACKS THE HIGH END ────────────────────────────────
 //
@@ -21,9 +27,9 @@
 //
 //   too HIGH   the user is frozen more than needed, and the difference is
 //              refunded at settlement. Recoverable, and visible.
-//   too LOW    Nuvion charges more than was frozen and VYRE ABSORBS THE
-//              DIFFERENCE. Unrecoverable, and silent — it only shows up as
-//              a [NUVION FEE UNDERESTIMATE] line in the logs.
+//   too LOW    the provider charges more than was frozen and VYRE ABSORBS
+//              THE DIFFERENCE. Unrecoverable, and silent — it only shows up
+//              as a fee-underestimate line in the logs.
 //
 // So the estimate is the MAXIMUM of recent observations, not the mean. A
 // mean would undercharge on roughly half of all payouts by construction.
@@ -46,6 +52,8 @@
 
 import prisma from '../config/prisma.client';
 import logger from '../config/logger';
+import { railForCorridor } from '../payouts/config/pricing.config';
+import type { DestinationKind } from '../payouts/core/port';
 
 // ── Families ────────────────────────────────────────────────────────────
 //
@@ -61,8 +69,30 @@ const FAMILY_OF: Record<string, Family> = {
 
     // Mobile money — nothing measured. Grouped apart from bank rails because
     // there is no reason to assume a momo network prices like a bank ACH.
+    //
+    // PER-OPERATOR, and these are Nuvion's. Nuvion took a `scheme` on the
+    // payment detail, so the operator was known at send time and a fee could
+    // be attributed to it.
     mpesa: 'MOMO', airtel: 'MOMO', telkom: 'MOMO', mtn: 'MOMO',
     vodafone: 'MOMO', tigo: 'MOMO', vodacom: 'MOMO', halotel: 'MOMO',
+
+    // PER-COUNTRY, and these are Kora's. Not a shortcut — the finest
+    // granularity Kora's API actually permits.
+    //
+    // Kora's mobile_money destination takes `mobile_number` and nothing else
+    // (measured). It reads the operator off the number itself and never
+    // reports which one it chose. So there is no operator to key on, and an
+    // observation written to `mpesa` above would be filed under a guess.
+    //
+    // Consequence worth knowing before KES or GHS goes live: Kora momo fees
+    // are NOT operator-attributable, so ke_momo learns the maximum across
+    // Kenya's operators rather than each one separately. Given the high-end
+    // rule at the top of this file, that is the right way to be wrong.
+    //
+    // Without these two entries both corridors fall to UNKNOWN_RAIL_USD and
+    // every Kenyan and Ghanaian payout freezes $7 — the same bug this file's
+    // header describes having already been fixed once for Naira.
+    ke_momo: 'MOMO', gh_momo: 'MOMO',
 
     // Domestic rails in developed markets — measured: fps 6.89, wire 5.00
     fps: 'DEVELOPED_LOCAL', wire: 'DEVELOPED_LOCAL', ach: 'DEVELOPED_LOCAL',
@@ -86,7 +116,10 @@ const FAMILY_OF: Record<string, Family> = {
  */
 const FAMILY_SEED_USD: Record<Family, number> = {
     AFRICAN_BANK: 3.54,     // highest measured African rail (ke_eft)
-    MOMO: 3.54,             // ⚠️ no momo rail measured — borrowed from above
+    MOMO: 3.54,             // ⚠️ no momo rail measured — borrowed from above.
+                            //    Expect well under this: Kora's Kenyan
+                            //    operator limits start at 10 KES, which is
+                            //    not a corridor priced at $3.54.
     DEVELOPED_LOCAL: 6.89,  // highest measured (fps)
     SWIFT: 15,              // ⚠️ never measured, and intermediary banks add more
     INTERNAL: 0,            // book-transfer, measured at zero
@@ -221,11 +254,24 @@ export function dumpRailFees(): RailFeeEstimate[] {
 // ── Writing ─────────────────────────────────────────────────────────────
 
 /**
- * Record what Nuvion actually charged, and recompute the rail's estimate.
+ * Record what the provider actually charged, and recompute the estimate.
+ *
+ * `feeUsd` is IN USD. On Kora the settled fee is denominated in the
+ * destination currency, so payout.service divides it by the quote's rate
+ * before calling this — the rate basis is local-per-USD in both directions,
+ * so native to USD DIVIDES. Passing a raw Naira figure here would teach this
+ * rail a number three orders of magnitude too large.
  *
  * Call this wherever actualFeeUsd is written. It must never throw into the
  * payout path: a bookkeeping failure cannot be allowed to fail a transfer
  * that has already moved money.
+ *
+ * ⚠️ READ-MODIFY-WRITE ON `observations`, AND IT IS NOT ATOMIC. The row is
+ * read, an entry is appended, and the whole array is written back. Two
+ * settlements on the same rail landing together — two PM2 workers, or two
+ * webhooks — will lose one of the two observations. Tolerable on a rolling
+ * window of 20 where the estimate is a maximum, and worth fixing with a
+ * transaction if a rail ever settles in bulk.
  */
 export async function recordRailFee(
     rail: string | null | undefined,
@@ -323,18 +369,59 @@ export async function backfillFromTransferRequests(): Promise<number> {
     });
     const byId = new Map(details.map((d: any) => [d.id, d]));
 
+    // Nuvion's scheme table. Imported lazily so that deleting Nuvion breaks
+    // this one line loudly rather than breaking module load for everything
+    // that imports railFeeFor.
     const { feeSchemeFor } = await import('./railRequirements');
     let recorded = 0;
+    let skipped = 0;
 
     for (const r of rows) {
         const d: any = r.beneficiaryPaymentDetailId ? byId.get(r.beneficiaryPaymentDetailId) : null;
         if (!d) continue;
-        const rail = feeSchemeFor(d.currency, d.scheme, d.paymentMethod) ?? d.scheme;
-        if (!rail) continue;
+
+        /**
+         * Which provider's rail taxonomy applies.
+         *
+         * This branch is NOT cosmetic. Sent through feeSchemeFor, a Kora
+         * Kenyan payout resolves to null — KES has three momo rails in
+         * Nuvion's table, so railFor() returns null without a chosen scheme
+         * — and the row is silently skipped. Nigerian rows happen to work by
+         * coincidence, because NGN has exactly one rail and it is also
+         * Kora's. Relying on that coincidence is how the momo corridors
+         * would have come out unpriced.
+         */
+        const rail =
+            r.payoutProvider === 'KORA'
+                ? railForCorridor(d.currency, kindOfPaymentMethod(d.paymentMethod))
+                : feeSchemeFor(d.currency, d.scheme, d.paymentMethod) ?? d.scheme;
+
+        if (!rail) {
+            skipped++;
+            continue;
+        }
         await recordRailFee(rail, Number(r.actualFeeUsd), Number(r.amount), d.currency);
         recorded++;
     }
 
+    if (skipped) {
+        logger.warn('[RailFee] backfill could not name a rail for some rows', {
+            skipped,
+            hint: 'A payment detail with no scheme on a multi-rail currency, or a corridor missing from RAIL_FOR_CORRIDOR.',
+        });
+    }
+
     await loadRailFees(true);
     return recorded;
+}
+/**
+ * A Nuvion payment_method to a Kora destination kind.
+ *
+ * Only the backfill needs this: the live path already carries the kind from
+ * the quote. Defaults to bank, because bank is the only kind a payment
+ * detail with no recognised method can plausibly be — and a wrong rail name
+ * here costs one skipped observation, not a misrouted payout.
+ */
+function kindOfPaymentMethod(paymentMethod?: string | null): DestinationKind {
+    return paymentMethod === 'momo-transfer' ? 'mobileMoney' : 'bank';
 }

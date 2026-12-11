@@ -274,29 +274,42 @@ check('every offered corridor is a fiat currency', () => {
     ok(found.length === 0, `stablecoins should not be offered, found: ${found.join(', ')}`);
 });
 
-check('canConvert is false, and says why', () => {
-    // The flag promises `convert()` exists — same contract as
-    // canResolveAccount. Kora DOES offer conversion; this adapter does not
-    // expose it yet, so the flag is false and `providerOffersConversion`
-    // carries the fact separately.
+check('canConvert is true, and conversion is exposed', () => {
+    // Kora DOES offer conversion, and this adapter now exposes it — a live
+    // USD->NGN conversion settled on 9 Dec.
     //
-    // An earlier version of this test justified `false` with "Kora has no
-    // FX", which was a wrong generalisation from disburse's schema to the
-    // whole provider. The two flags exist so that mistake cannot be made
-    // again silently: one is about the adapter, one about Kora.
+    // Two earlier versions of this test were wrong in opposite directions.
+    // The first justified `false` with "Kora has no FX", a generalisation
+    // from disburse's schema to the whole provider. The second pinned
+    // `false` as a fact when it had become a stale value. The two flags
+    // exist so neither mistake is silent: one is about the adapter, one
+    // about Kora.
     const c = koraPayoutProvider.capabilities;
-    ok(c.canConvert === false, 'canConvert should be false until convert() exists');
+    ok(c.canConvert === true, 'canConvert should be true now the methods exist');
     ok(c.providerOffersConversion === true, 'Kora does offer conversion');
 });
 
-check('canConvert true would require a convert() method', () => {
-    // The invariant that keeps the flag honest. Asserted generically so it
-    // holds the day someone flips it.
+check('canConvert implies all three conversion methods exist', () => {
+    // ── The test that should have caught the real bug, and did not ────
+    //
+    // Its previous form checked for a method called `convert()`. The port
+    // has never had one: its methods are quoteConversion, executeConversion
+    // and conversionStatus. So it guarded a name that was not the contract,
+    // passed happily, and payoutQuote.service shipped calling
+    // `provider.quoteConversion!(...)` against an adapter that implemented
+    // no such method — a TypeError on the first quote, type-checked clean
+    // because of the `!`.
+    //
+    // Named explicitly rather than derived, so that adding a method to the
+    // port does not silently widen what this test accepts.
     const c = koraPayoutProvider.capabilities;
-    ok(
-        !c.canConvert || typeof (koraPayoutProvider as { convert?: unknown }).convert === 'function',
-        'canConvert is claimed but convert() is not implemented',
-    );
+    const p = koraPayoutProvider as unknown as Record<string, unknown>;
+    for (const m of ['quoteConversion', 'executeConversion', 'conversionStatus']) {
+        ok(
+            !c.canConvert || typeof p[m] === 'function',
+            `canConvert is claimed but ${m}() is not implemented`,
+        );
+    }
 });
 
 check('verifiesWebhooks is false until the scheme is known', () => {

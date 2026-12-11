@@ -203,7 +203,23 @@ export interface PayoutProvider {
      * itself, so this is safe to call speculatively — to populate a form,
      * to check a corridor, or to re-quote after an expiry.
      */
-    quoteConversion?(from: Money, toCurrency: string): Promise<ConversionQuote>;
+    quoteConversion?(
+        from: Money,
+        toCurrency: string,
+        /**
+         * Provider-neutral options. `reference` is the load-bearing one.
+         *
+         * A provider that echoes the reference we send makes a timed-out
+         * execute recoverable, because the caller can write it down BEFORE
+         * calling. Kora does echo it, and its execute call accepts no
+         * idempotency key of its own, so this is the only handle there is.
+         *
+         * An adapter may accept more than this — Kora's QuoteOptions also
+         * carries which key and whether the amount goes as a number — but
+         * those are its own business and do not belong on the port.
+         */
+        opts?: { reference?: string },
+    ): Promise<ConversionQuote>;
 
     /**
      * Move the money between our own pots at the quoted rate.
@@ -223,7 +239,23 @@ export interface PayoutProvider {
      * idempotency key, and would be the sane design — is UNVERIFIED and is
      * the single most important thing the `--convert` probe answers.
      */
-    executeConversion?(quote: ConversionQuote): Promise<ConversionResult>;
+    executeConversion?(
+        quote: ConversionQuote,
+        /**
+         * Required, because Kora's execute call requires `customer_name`.
+         *
+         * For a treasury conversion this is VYRE, not the recipient — the
+         * money is moving between our own pots and naming the recipient
+         * would be a false statement about whose conversion it is.
+         *
+         * On the port because it is not optional anywhere: a provider that
+         * needs no customer can ignore it, but a port that omitted it let
+         * the adapter and its caller disagree about the arity of a
+         * money-moving call, which is how this was found.
+         */
+        customer: { name: string; email?: string },
+        narration?: string,
+    ): Promise<ConversionResult>;
 
     /**
      * Where a conversion stands, or null if the provider has no record.
@@ -234,4 +266,19 @@ export interface PayoutProvider {
      * evidence that a conversion did not happen.
      */
     conversionStatus?(reference: string): Promise<ConversionResult | null>;
+
+    /**
+     * True when a webhook delivery genuinely came from this provider.
+     *
+     * Takes the PARSED body, not the raw bytes, because that is what Kora's
+     * scheme needs: the signature is an HMAC over `JSON.stringify(body.data)`
+     * rather than over what arrived on the wire. A port that insisted on raw
+     * bytes would force every adapter to re-parse them anyway.
+     *
+     * Present only when `verifiesWebhooks` is true — same contract as the
+     * other capability flags, and for the reason that contract exists at
+     * all: `quoteConversion` was once called through a `!` against an
+     * adapter that did not implement it.
+     */
+    verifyWebhook?(body: unknown, signature: string | undefined): boolean;
 }

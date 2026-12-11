@@ -10,6 +10,9 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
+  // No `url` here, and that is correct for Prisma 7 — it REJECTS the property
+  // outright (P1012). The connection string lives in prisma.config.ts, and the
+  // client takes an `adapter`. Do not add it back.
 }
 
 enum OtcUserType {
@@ -511,10 +514,22 @@ enum ProofOfAddressType {
   LEASE_AGREEMENT
 }
 
+/// Where money is going.
+///
+/// MOBILE_MONEY is NEW, and it is not cosmetic: `TransferRequest.type` is this
+/// enum, so without it a Kenyan or Ghanaian payout has no value to be filed
+/// under — and mobile money is HALF of what Kora's payout API actually serves
+/// (NGN bank, ZAR bank, KES mobile money, GHS mobile money, measured, and that
+/// list is complete).
+///
+/// Kept SCREAMING_CASE to match the three members already in use rather than
+/// the lowercase style of CardProviderName, because existing rows hold these
+/// exact strings.
 enum beneficiaryType {
   USER
   CRYPTO
   BANK
+  MOBILE_MONEY
 }
 
 enum bankDetailStatus {
@@ -776,6 +791,9 @@ model User {
   deviceTokens   DeviceToken[]
   liveActivities LiveActivity[]
   cards                 Card[]
+
+  payoutQuotes PayoutQuote[]
+  
   cardProviderCustomers CardProviderCustomer[]
 
   // 🚀 PERFORMANCE INDEXES - ADD THESE
@@ -931,6 +949,18 @@ model beneficiary {
   bank   Json?
   crypto Json?
   user   Json?
+  /// NEW. `{ mobileNumber: string }` and nothing else.
+  ///
+  /// Kora's mobile_money destination takes a single field and routes from the
+  /// number itself — there is no operator to supply, and asking the customer
+  /// to pick Safaricom vs Airtel would be asking for a detail that can only be
+  /// got wrong.
+  ///
+  /// Not folded into `bank`: BeneficiaryPaymentDetail.accountNumber is
+  /// non-null and bank-shaped, and a phone number living in a column called
+  /// accountNumber is the kind of thing that reads fine until someone writes a
+  /// validator.
+  mobileMoney Json?
 
   userData  User     @relation(fields: [userId], references: [id])
   createdAt DateTime @default(now())
@@ -1005,6 +1035,12 @@ model TransferRequest {
   bank   Json?
   crypto Json?
   vyre   Json?
+  /// NEW. The mobile money destination, `{ mobileNumber: string }`.
+  ///
+  /// Added because there was nowhere to put one: bank, crypto and vyre cover
+  /// three of the four shapes Kora pays out to, and the two momo corridors
+  /// (KES, GHS) had no column at all.
+  mobileMoney Json?
 
   currencyId String
   currency   Currency @relation(fields: [currencyId], references: [id])
@@ -1022,7 +1058,7 @@ model TransferRequest {
   failedAt     DateTime?
   errorMessage String?
 
-  payoutProvider String?  // 'QOREPAY' | 'NUVION' — data-value only, same
+  payoutProvider String?  // 'QOREPAY' | 'NUVION' | 'KORA' — data-value only, same
                           // pattern as Order.liquiditySource elsewhere in
                           // this schema, kept a plain string rather than
                           // a strict enum for provider flexibility.
@@ -1032,15 +1068,70 @@ model TransferRequest {
   // itself expires (valid_for seconds, per Nuvion's docs) and won't be
   // separately retrievable forever.
 
-  nuvionFxQuoteId String?
-  nuvionFxRate    Decimal? @db.Decimal(20, 8)
+  /// RENAMED from nuvionFxQuoteId / nuvionFxRate. Nuvion is going; the
+  /// concept is not.
+  ///
+  /// On Kora this holds the `rate_reference` from the conversion that actually
+  /// executed — NOT the one from the quote the customer accepted. Those are
+  /// different references and only the second one exists at Kora: their rate
+  /// quote expires in 30 seconds (measured, every pair), so execution fetches
+  /// a fresh rate at send time and this records that one.
+  ///
+  /// Worth having for a reason beyond audit: Kora's execute call accepts no
+  /// idempotency key of ours — `reference` comes back "not allowed" — but it
+  /// DOES echo the reference on the rate call. So this column is the only
+  /// handle on a conversion whose response was lost, and it must be written
+  /// before the execute, not after.
+  fxQuoteReference String?
+  /// Widened from Decimal(20, 8) to match PayoutQuote.customerRate.
+  ///
+  /// Not because Kora needs it — their widest observed rate is 6dp — but so
+  /// that the rate recorded here and the rate the customer was shown are
+  /// stored at the same precision. A rate that disagrees with its own quote in
+  /// the ninth decimal place is a question nobody can answer during a dispute.
+  fxRate           Decimal? @db.Decimal(30, 12)
 
   beneficiaryId              String?
   beneficiaryPaymentDetailId String?
 
-  vyreFeeUsd   Decimal? @db.Decimal(12, 2)
-  estimatedFeeUsd Decimal? @db.Decimal(12, 2)
-  actualFeeUsd    Decimal? @db.Decimal(12, 2)
+  /// WIDENED from Decimal(12, 2) to Decimal(18, 6). This was a live bug, not
+  /// a tidy-up.
+  ///
+  /// Two decimal places cannot hold a network fee denominated in a currency
+  /// where the unit is small. NIP is measured at $0.04 and stored at 2dp that
+  /// survives, but ₦53.75 — the fee Kora actually SETTLED our first live
+  /// payout at — is $0.036163, which rounds to 0.04: a 10% error on the very
+  /// number railFee.service learns from. On a cheaper rail it rounds to 0.00
+  /// and the rail is recorded as free forever.
+  ///
+  /// 6dp matches RailFee.estimateUsd, which already got this right.
+  vyreFeeUsd      Decimal? @db.Decimal(18, 6)
+  estimatedFeeUsd Decimal? @db.Decimal(18, 6)
+  actualFeeUsd    Decimal? @db.Decimal(18, 6)
+
+  /// NEW. The provider's fee in the currency the provider charged it in.
+  ///
+  /// Kept alongside actualFeeUsd rather than instead of it, because the two
+  /// answer different questions and the conversion between them is lossy and
+  /// dated. Kora quoted 50.00 on disburse and settled at 53.75 — exactly
+  /// 50 × 1.075, their 7.5% VAT — and the only way to notice a discrepancy
+  /// like that later is to have kept the native figure.
+  ///
+  /// Write the SETTLED fee here, from the transaction status, not the figure
+  /// the disburse response quoted.
+  actualFeeAmount   Decimal? @db.Decimal(24, 8)
+  actualFeeCurrency String?  @db.VarChar(3)
+
+  /// NOTE — no `payoutQuoteId` here, on purpose.
+  ///
+  /// PayoutQuote.transferRequestId is already `@unique`, so the link exists
+  /// and is indexed in both directions. A mirror column would be a second
+  /// source of truth for something that already works — the same reasoning
+  /// TreasuryReplenishment states at the top of this file for deliberately
+  /// not copying its hold ids.
+  ///
+  /// Ordering: create the TransferRequest first, then consumeQuote() writes
+  /// its id onto the quote. That write IS the single-use gate.
 
   @@index([userId, createdAt])
   @@index([status])
@@ -1794,6 +1885,12 @@ enum NotificationStatus {
   FAILED
 }
 
+enum PayoutQuoteStatus {
+  ACTIVE
+  CONSUMED
+  EXPIRED
+}
+
 // Virtual Account System
 // Double-entry bookkeeping ledger
 
@@ -2369,4 +2466,81 @@ model LiveActivity {
   @@index([status, endRequestedAt])
 }
 
+/// A price Vyre offered and is bound to, for one payout, once.
+///
+/// ── Why this is a table and not a signed token ────────────────────────
+///
+/// Because it has to be single-use, and nothing a client holds can be. A
+/// signed token proves "Vyre said this" but not "Vyre has not already
+/// honoured it", so a customer could replay a good rate as the market moved,
+/// or pair one amount's rate with a different amount.
+///
+/// The confirm call therefore sends `id` and the destination, and no numbers
+/// at all. Everything priced is read back from here.
+model PayoutQuote {
+  id     String            @id @default(cuid())
+  userId String
+  status PayoutQuoteStatus @default(ACTIVE)
 
+  /// What the customer sends. ALWAYS USD — this is a USD-denominated
+  /// product and the destination amount is derived from it.
+  sendAmountUsd Decimal @db.Decimal(18, 6)
+
+  destinationCurrency String
+  /// bank | mobileMoney. A String rather than an enum: routing validates it
+  /// against the TypeScript union before anything is written, and an enum
+  /// here would mean a migration to add a rail while buying integrity the
+  /// application already enforces.
+  destinationKind     String
+  /// What the recipient receives, in the destination currency.
+  recipientAmount     Decimal @db.Decimal(24, 8)
+
+  /// ── Pricing. Neither rate is ever sent to the app. ─────────────────
+  ///
+  /// 12 decimal places because applyMargin emits 10 and Kora's widest
+  /// observed rate is 6. A rate truncated by the database would mean the
+  /// stored customerRate differs from what the customer was shown, which is
+  /// the kind of integrity bug that only surfaces in a dispute.
+  ///
+  /// customerRate equals providerRate while RATE_MARGIN_BPS is 0. Both are
+  /// stored anyway: the record of what was shown should not depend on a
+  /// config value that may change.
+  providerRate Decimal @db.Decimal(30, 12)
+  customerRate Decimal @db.Decimal(30, 12)
+  marginBps    Int     @default(0)
+
+  /// ── Fees, all USD, all additive ────────────────────────────────────
+  ///
+  /// The recipient receives the full send amount's worth; fees are debited
+  /// on top. totalDebitUsd is the figure frozen on the balance, so it is
+  /// stored rather than recomputed — recomputing it later from a fee table
+  /// that has since learned something gives a different number.
+  vyreFeeUsd      Decimal @db.Decimal(18, 6)
+  networkFeeUsd   Decimal @db.Decimal(18, 6)
+  /// The railFee.service rail this was priced off: nip, rtc, ke_momo, gh_momo.
+  networkRail     String
+  /// False when the network fee was a family prior rather than a
+  /// measurement. Drives `exact` and the refund promise.
+  networkMeasured Boolean
+  totalDebitUsd   Decimal @db.Decimal(18, 6)
+
+  provider String
+
+  expiresAt  DateTime
+  consumedAt DateTime?
+
+  /// The transfer this quote was spent on. @unique is the database-level
+  /// half of single-use; the other half is the conditional update in
+  /// payoutQuote.service.
+  transferRequestId String? @unique
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, status])
+  /// For the sweeper that marks lapsed quotes EXPIRED. Worth doing rather
+  /// than computing expiry on read: the count of quotes that expire unused
+  /// is the only signal that says whether the TTL is too short.
+  @@index([expiresAt])
+}
