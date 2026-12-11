@@ -1,0 +1,401 @@
+// src/payouts/service/payoutWebhook.service.ts
+//
+// Kora's payout webhooks, turned into settled payouts.
+//
+// ── The order of operations, which is the whole file ─────────────────
+//
+//   1. VERIFY        before anything is read, written or logged as fact
+//   2. PARSE         outcome from `data.status`, never from `event`
+//   3. CLAIM         insert the event id; a unique violation means "seen"
+//   4. ACT           commit or release the hold
+//   5. ANSWER 200    always, once the delivery is recorded
+//
+// Step 5 is not politeness. Kora retries any non-200 periodically for 72
+// hours, so a handler that throws on a payout it cannot apply turns one
+// problem into 72 hours of problems. Their own guidance is to acknowledge
+// first and do the work after; this does the work inline because it is
+// short, and catches everything so the answer is still 200.
+//
+// ── Why the event id is derived ──────────────────────────────────────
+//
+// Kora's payout payload carries no per-delivery id — just `event` and
+// `data`. So the id is built from the outcome and the reference
+// (koraEventId), and the unique index on it is what makes a retry or a
+// dashboard "Resend Webhook" click harmless. Without it, a resend after a
+// success would commit an already-committed hold.
+
+import prisma from '../../config/prisma.client';
+import clog from '../core/log';
+import { PayoutError } from '../core/errors';
+import type { DestinationKind } from '../core/port';
+import { providerFor } from '../core/routing';
+import type { PayoutResult } from '../core/types';
+import {
+    koraEventId,
+    parseKoraPayoutEvent,
+    type KoraPayoutEvent,
+} from '../providers/kora/webhook';
+import { ledgerIdsFor, settleFailed, settleSuccess } from './payout.service';
+
+export type WebhookOutcome =
+    /** Verified, applied. */
+    | 'PROCESSED'
+    /** Verified, but a delivery with this id was already handled. */
+    | 'DUPLICATE'
+    /** Verified and understood, and nothing here acts on it. */
+    | 'IGNORED'
+    /** Signature did not verify. */
+    | 'REJECTED'
+    /** Verified, and applying it threw. Recorded for a person. */
+    | 'FAILED';
+
+/**
+ * Handle one delivery. NEVER throws — the caller answers 200 regardless.
+ *
+ * Returns what happened so the route can log it. The return value must not
+ * change the HTTP status: a 4xx or 5xx here buys 72 hours of retries of a
+ * delivery that will fail again identically.
+ */
+export async function handleKoraPayoutWebhook(
+    body: unknown,
+    signature: string | undefined,
+): Promise<WebhookOutcome> {
+    /* ── 1. Verify, before anything else ─────────────────────────────── */
+
+    const provider = koraProvider();
+
+    let verified: boolean;
+    try {
+        verified = provider?.verifyWebhook?.(body, signature) ?? false;
+    } catch (error) {
+        /**
+         * verifyKoraWebhook throws only for a missing KORA_SECRET_KEY, which
+         * is our misconfiguration rather than a bad request — and it would
+         * otherwise reject every delivery with nothing to show why.
+         */
+        clog.error('Cannot verify Kora webhooks', { error: (error as Error).message });
+        return 'FAILED';
+    }
+
+    if (!verified) {
+        /**
+         * Recorded, not just dropped. A run of these is either a wrong
+         * secret or somebody probing the endpoint, and both are worth being
+         * able to see — the same reasoning as CardWebhookStatus.REJECTED.
+         *
+         * Nothing from the body is trusted here: the id is NOT derived from
+         * it, because an attacker could then pick an id that collides with a
+         * real delivery and block it.
+         */
+        await record({
+            eventId: `rejected:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
+            eventType: null,
+            reference: null,
+            status: 'REJECTED',
+            payload: body,
+            error: signature ? 'Signature did not verify' : 'No x-korapay-signature header',
+        });
+        clog.warn('Rejected an unverified Kora webhook', { hasSignature: !!signature });
+        return 'REJECTED';
+    }
+
+    /* ── 2. Parse ────────────────────────────────────────────────────── */
+
+    let event: KoraPayoutEvent | null;
+    try {
+        event = parseKoraPayoutEvent(body);
+    } catch (error) {
+        /**
+         * Verified but incoherent — an unknown `data.status`, or an `event`
+         * that disagrees with it. The second is the interesting one: the
+         * signature covers `data` only, so a mismatch means the unsigned
+         * `event` field was altered in flight.
+         */
+        await record({
+            eventId: `unparseable:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`,
+            eventType: typeof (body as { event?: unknown })?.event === 'string'
+                ? String((body as { event: string }).event)
+                : null,
+            reference: null,
+            status: 'FAILED',
+            payload: body,
+            error: (error as Error).message,
+        });
+        clog.error('A verified Kora webhook could not be read', { error: (error as Error).message });
+        return 'FAILED';
+    }
+
+    if (!event) {
+        /**
+         * A `charge.*` or `refund.*` delivery. Deliberately not handled
+         * here: a pay-in credits treasury rather than resolving a customer
+         * payout, and routing it through this path would hunt for a
+         * TransferRequest that does not exist. Recorded so the body is
+         * available when the funding flow is built.
+         */
+        const type = typeof (body as { event?: unknown })?.event === 'string'
+            ? String((body as { event: string }).event)
+            : 'unknown';
+        await record({
+            eventId: `ignored:${type}:${referenceFrom(body) ?? Date.now()}`,
+            eventType: type,
+            reference: referenceFrom(body),
+            status: 'IGNORED',
+            payload: body,
+            error: null,
+        });
+        clog.info('Kora webhook ignored — not a payout event', { event: type });
+        return 'IGNORED';
+    }
+
+    /* ── 3. Claim ────────────────────────────────────────────────────── */
+
+    const eventId = koraEventId(event.outcome, event.reference);
+
+    const claimed = await record({
+        eventId,
+        eventType: event.event,
+        reference: event.reference,
+        status: 'RECEIVED',
+        payload: body,
+        error: null,
+    });
+
+    if (!claimed) {
+        clog.info('Kora webhook already handled', { eventId });
+        return 'DUPLICATE';
+    }
+
+    /* ── 4. Act ──────────────────────────────────────────────────────── */
+
+    try {
+        const applied = await apply(event);
+        await mark(eventId, applied ? 'PROCESSED' : 'IGNORED', null);
+        return applied ? 'PROCESSED' : 'IGNORED';
+    } catch (error) {
+        /**
+         * The event id is already claimed, so a Kora retry would be
+         * deduplicated and will not fix this. Replay is ours to do, from the
+         * stored payload.
+         */
+        await mark(eventId, 'FAILED', (error as Error).message);
+        clog.error('[KORA WEBHOOK — MANUAL REPLAY NEEDED] Verified but could not be applied', {
+            eventId,
+            reference: event.reference,
+            error: (error as Error).message,
+        });
+        return 'FAILED';
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Applying one
+   ═══════════════════════════════════════════════════════════════════════ */
+
+async function apply(event: KoraPayoutEvent): Promise<boolean> {
+    /**
+     * BOTH references, in that order.
+     *
+     * ⚠️ Whose reference `data.reference` is has not been confirmed. We send
+     * our own on a disburse and Kora's status endpoint was measured
+     * resolving on it — but their webhook sample shows `"Z78EYMAUBQ5"`,
+     * which looks like one of theirs. So try ours first, then the column
+     * holding the id their disburse response returned.
+     *
+     * Exactly what the Nuvion handler did, for exactly this reason. Once the
+     * first real webhook lands, the log line below says which one matched
+     * and this stops being a guess.
+     */
+    const tr =
+        (await prisma.transferRequest.findUnique({ where: { idempotencyKey: event.reference } }))
+        ?? (await prisma.transferRequest.findFirst({ where: { reference: event.reference } }));
+
+    if (!tr) {
+        clog.warn('No payout matches this webhook reference', {
+            reference: event.reference,
+            outcome: event.outcome,
+            tried: 'idempotencyKey then reference',
+        });
+        return false;
+    }
+
+    clog.info('Kora webhook matched a payout', {
+        transferRequestId: tr.id,
+        matchedOn: tr.idempotencyKey === event.reference ? 'our idempotencyKey' : 'their reference',
+        outcome: event.outcome,
+    });
+
+    if (tr.status !== 'PROCESSING') {
+        /**
+         * Not an error. A payout already COMPLETED or FAILED has had its
+         * hold resolved, and acting again would commit or release it twice.
+         * The settle functions guard this as well with a conditional update;
+         * this is the cheap check before the work.
+         */
+        clog.info('Payout is not PROCESSING — webhook has nothing to do', {
+            transferRequestId: tr.id,
+            status: tr.status,
+        });
+        return false;
+    }
+
+    const ids = await ledgerIdsFor(tr.id, tr.idempotencyKey);
+    if (!ids) {
+        throw new PayoutError('INVALID_REQUEST', 'This payout has no ledger entries to settle.', {
+            detail: `No VirtualTransaction with reference ${tr.idempotencyKey}`,
+        });
+    }
+
+    if (event.outcome === 'FAILED') {
+        await settleFailed(
+            { transferRequestId: tr.id, ...ids },
+            `Kora reported the transfer failed${event.event ? ` (${event.event})` : ''}`,
+        );
+        return true;
+    }
+
+    const quote = await prisma.payoutQuote.findUnique({ where: { transferRequestId: tr.id } });
+    if (!quote) {
+        throw new PayoutError('INVALID_REQUEST', 'This payout has no quote to settle against.', {
+            detail: `No PayoutQuote with transferRequestId ${tr.id} — the rail and rate are unknown.`,
+        });
+    }
+
+    /**
+     * The webhook's own fee, which is the best figure available.
+     *
+     * Kora quoted 50.00 on the disburse response and settled at 53.75 — 50 ×
+     * 1.075, their 7.5% VAT. The webhook fires at settlement, so `data.fee`
+     * should be the settled number, and it saves a status read to get it.
+     *
+     * ⚠️ UNVERIFIED that it is the settled figure and not the quoted one.
+     * The check is one subtraction on the first live payout: if `data.fee`
+     * comes back 50.00 against a 53.75 settlement, this is the quoted figure
+     * and the status endpoint is still needed for the real one.
+     *
+     * Amount and currency are deliberately NOT taken from here. The quote is
+     * the authority on what the recipient was promised, and a provider
+     * echoing a different number must not silently redefine it.
+     */
+    const state: PayoutResult = {
+        reference: event.reference,
+        status: 'SUCCESS',
+        fee: event.fee,
+        providerId: tr.reference,
+        message: null,
+    };
+
+    if (event.currency && quote.destinationCurrency !== event.currency) {
+        /**
+         * The fee is denominated in the transaction currency, and
+         * recordSettledFee divides it by the quote's rate to get USD. If
+         * those two currencies disagree, that division is meaningless —
+         * better to settle the payout with no fee recorded than to teach
+         * railFee.service a number that is out by three orders of magnitude.
+         */
+        clog.error('Webhook currency does not match the quote — settling without a fee', {
+            transferRequestId: tr.id,
+            webhook: event.currency,
+            quote: quote.destinationCurrency,
+        });
+        state.fee = null;
+    }
+
+    await settleSuccess({ transferRequestId: tr.id, ...ids }, state, {
+        destinationCurrency: quote.destinationCurrency,
+        networkRail: quote.networkRail,
+        customerRate: quote.customerRate,
+        sendAmountUsd: quote.sendAmountUsd,
+    });
+    return true;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The event log
+   ═══════════════════════════════════════════════════════════════════════ */
+
+interface RecordInput {
+    eventId: string;
+    eventType: string | null;
+    reference: string | null;
+    status: 'RECEIVED' | 'PROCESSED' | 'IGNORED' | 'FAILED' | 'REJECTED';
+    payload: unknown;
+    error: string | null;
+}
+
+/**
+ * Insert the delivery. False means this id was already there.
+ *
+ * The unique violation IS the duplicate check — not a findUnique followed by
+ * a create, which two concurrent deliveries of the same retry both pass.
+ * P2002 is Prisma's code for a unique constraint failure.
+ */
+async function record(input: RecordInput): Promise<boolean> {
+    try {
+        await prisma.koraWebhookEvent.create({
+            data: {
+                eventId: input.eventId,
+                eventType: input.eventType,
+                reference: input.reference,
+                status: input.status,
+                payload: (input.payload ?? {}) as never,
+                error: input.error,
+            },
+        });
+        return true;
+    } catch (error) {
+        if ((error as { code?: string })?.code === 'P2002') return false;
+        // Anything else is a real database problem. Logged, and treated as
+        // "not claimed" so the delivery is not silently swallowed.
+        clog.error('Could not record a Kora webhook delivery', {
+            eventId: input.eventId,
+            error: (error as Error).message,
+        });
+        return false;
+    }
+}
+
+async function mark(eventId: string, status: RecordInput['status'], error: string | null): Promise<void> {
+    try {
+        await prisma.koraWebhookEvent.update({
+            where: { eventId },
+            data: { status, error, processedAt: new Date(), attempts: { increment: 1 } },
+        });
+    } catch (e) {
+        clog.warn('Could not update a Kora webhook delivery', { eventId, error: (e as Error).message });
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Helpers
+   ═══════════════════════════════════════════════════════════════════════ */
+
+function referenceFrom(body: unknown): string | null {
+    const r = (body as { data?: { reference?: unknown } } | null)?.data?.reference;
+    return typeof r === 'string' && r.trim() ? r.trim() : null;
+}
+
+/**
+ * The Kora adapter, reached through the registry rather than imported.
+ *
+ * Imported directly it would be the one `provider === 'kora'` in the service
+ * layer that the port exists to prevent. Any live Kora corridor returns the
+ * same adapter instance, so NGN:bank is a lookup key and not an assumption
+ * about which corridor is enabled.
+ */
+function koraProvider() {
+    try {
+        return providerFor('NGN', 'bank' as DestinationKind);
+    } catch {
+        /**
+         * Every Kora corridor is disabled or unrouted. A webhook can still
+         * arrive — Kora retries for 72 hours, so one may outlive the
+         * corridor being switched off — and with no adapter there is nothing
+         * to verify the signature with.
+         */
+        clog.error('A Kora webhook arrived with no routable Kora corridor', {
+            hint: 'Check PAYOUT_DISABLED and the routes table. The delivery cannot be verified.',
+        });
+        return null;
+    }
+}

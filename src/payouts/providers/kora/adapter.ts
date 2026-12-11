@@ -11,6 +11,7 @@
 
 import { corridor, type PayoutBank, type PayoutCapabilities, type PayoutProvider, type ResolvedAccount } from '../../core/port';
 import type { PayoutRequest, PayoutResult } from '../../core/types';
+import type { ConversionQuote, ConversionResult } from '../../core/conversion';
 import {
     disburse,
     findTransferByReference,
@@ -18,6 +19,8 @@ import {
     payoutFloat,
     resolveAccount,
 } from './client';
+import { executeConversion, fetchConversion, quoteConversion } from './conversion';
+import { verifyKoraWebhook } from './webhook';
 import { toFeeString, toPayoutStatus } from './mapper';
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -102,9 +105,9 @@ const capabilities: PayoutCapabilities = {
     hasBankDirectory: true,
 
     /**
-     * FALSE because it is not implemented here — NOT because Kora lacks it.
+     * TRUE as of the live USD->NGN conversion on 9 Dec.
      *
-     * ── What was measured, and what was wrongly concluded ─────────────
+     * ── What was measured, and what was wrongly concluded first ───────
      *
      * Measured: `disburse` carries no from_currency, source_currency, fx or
      * quote field, across every destination type and several currencies.
@@ -116,28 +119,32 @@ const capabilities: PayoutCapabilities = {
      * before the payout. One endpoint's schema is not a provider's feature
      * list, and that mistake propagated into six files.
      *
-     * This flag promises `convert()` exists (same contract as
-     * canResolveAccount). The real endpoint has not been probed, so there
-     * is nothing to point at yet and it stays false. Run
-     * `kora-payout-probe --convert` from a whitelisted machine to establish
-     * the contract, then implement `convert()` and flip this.
+     * What this flag promises, and why that matters here: the three
+     * conversion methods below EXIST, so a caller may invoke them after
+     * checking this and nothing else. That contract was broken once in the
+     * other direction — payoutQuote.service called `provider.quoteConversion!`
+     * while this adapter declared the flag false and implemented no such
+     * method, so the `!` type-checked over a method that was not there and
+     * every quote would have thrown `not a function` at runtime. Check the
+     * flag; never assert past it.
      */
-    canConvert: false,
+    canConvert: true,
 
-    /** Kora offers conversion; this adapter does not expose it yet. */
+    /** Kora offers conversion, and this adapter now exposes it. */
     providerOffersConversion: true,
 
     /**
-     * UNCONFIRMED and therefore false.
+     * TRUE as of Kora's webhook documentation, 25 Sep 2026.
      *
-     * The signing scheme — header name, algorithm, and whether it covers
-     * the raw body or a field within it — is not documented and has been
-     * asked for. False keeps a handler failing closed rather than acting on
-     * an unverified body, which is the position the Nuvion client took
-     * deliberately: verifyNuvionWebhookSignature threw rather than pretend
-     * to verify something nobody knew how to verify.
+     * The scheme: header `x-korapay-signature`, HMAC SHA256 over
+     * `JSON.stringify(body.data)` with the secret key. Which answers the two
+     * questions that kept this false — the algorithm, and what it covers.
+     *
+     * What it covers is also its weakness, and webhook.ts is built around
+     * it: the signature spans `data` ONLY, so `event` is unsigned and
+     * nothing may branch on it.
      */
-    verifiesWebhooks: false,
+    verifiesWebhooks: true,
 };
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -230,6 +237,53 @@ export const koraPayoutProvider: PayoutProvider = {
             code: b.code,
             altCode: b.nibss_bank_code,
         }));
+    },
+
+    /* ── Conversion ──────────────────────────────────────────────────── */
+
+    /**
+     * A rate, binding for 30 seconds. NON-MUTATING, so it is safe to call
+     * speculatively and a quote nobody accepts costs nothing.
+     *
+     * The reference is ECHOED by Kora, which is what makes the whole flow
+     * recoverable — see executeConversion below.
+     */
+    quoteConversion(
+        from: { amount: string; currency: string },
+        toCurrency: string,
+        opts?: { reference?: string },
+    ): Promise<ConversionQuote> {
+        return quoteConversion(from, toCurrency, opts);
+    },
+
+    /**
+     * Spend a quote. NEVER retried inside — same rule as `send`.
+     *
+     * Kora's execute call accepts no idempotency key of ours (`reference`
+     * comes back "not allowed"), so a retry cannot be made safe and a
+     * timed-out execute is recovered by LOOKING UP the echoed reference,
+     * not by trying again. Record the reference before calling.
+     */
+    executeConversion(
+        quote: ConversionQuote,
+        customer: { name: string; email?: string },
+        narration?: string,
+    ): Promise<ConversionResult> {
+        return executeConversion(quote, customer, narration);
+    },
+
+    /**
+     * Where a conversion stands, by OUR reference. Measured: it resolves on
+     * the reference we sent to the rate call, once the conversion executed.
+     */
+    conversionStatus(reference: string): Promise<ConversionResult | null> {
+        return fetchConversion(reference);
+    },
+
+    /* ── Webhooks ────────────────────────────────────────────────────── */
+
+    verifyWebhook(body: unknown, signature: string | undefined): boolean {
+        return verifyKoraWebhook(body, signature);
     },
 };
 
