@@ -7,7 +7,35 @@ export class Middleware {
     handleValidationError(req: Request, res: Response, next: NextFunction) {
         const errors = validationResult(req);
         if (!errors.isEmpty()) {
-            return res.status(400).json(errors.array());
+            /**
+             * The HOUSE SHAPE, which this used to skip.
+             *
+             * It answered `res.json(errors.array())` — a bare array. Every
+             * controller in this codebase answers `{ success, msg }`, and the
+             * mobile app's error reader is:
+             *
+             *     const data = e?.response?.data;
+             *     if (data?.msg) return String(data.msg);
+             *
+             * So a validation failure had no `msg`, fell through that check,
+             * and the user was shown the app's generic fallback — while the
+             * server knew exactly which field was wrong and had said so in a
+             * shape nothing reads. Every one of the twelve validators in
+             * src/validators was losing its message on the way out.
+             *
+             * `errors` is kept alongside `msg` so anything already reading
+             * the array keeps working.
+             */
+            const list = errors.array();
+            const first = list[0] as { msg?: string; path?: string; param?: string } | undefined;
+            const field = first?.path ?? first?.param;
+            const detail = first?.msg ?? 'That request could not be read';
+
+            return res.status(400).json({
+                success: false,
+                msg: field ? `${field}: ${detail}` : detail,
+                errors: list,
+            });
         }
         next();
     }

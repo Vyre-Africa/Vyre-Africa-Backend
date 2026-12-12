@@ -1,0 +1,316 @@
+{
+  "_": [
+    "DUPLICATED BYTE FOR BYTE in the mobile repo at lib/vyre/contract/cards.vectors.json.",
+    "Each repo runs these against ITS OWN copy of cards.contract.ts. Drift fails on",
+    "whichever side did not change. Edit the contract and these together, in both repos.",
+    "These encode parseAmount's and parseLabel's EXISTING rules, including the ones I",
+    "would not have chosen \u2014 a JSON number is accepted because the controller accepts it."
+  ],
+  "IssueCardRequest": {
+    "accept": [
+      {
+        "why": "what the app sends",
+        "value": {
+          "label": "Groceries",
+          "amount": "10.00"
+        }
+      },
+      {
+        "why": "with the optional provider fields",
+        "value": {
+          "label": "Travel",
+          "amount": "50",
+          "brand": "visa",
+          "type": "virtual",
+          "currency": "USD"
+        }
+      },
+      {
+        "why": "a number amount \u2014 parseAmount accepts one, so this does too",
+        "value": {
+          "label": "Groceries",
+          "amount": 10.5
+        }
+      },
+      {
+        "why": "eight decimals, the existing cap",
+        "value": {
+          "label": "Groceries",
+          "amount": "10.12345678"
+        }
+      },
+      {
+        "why": "a 40-character label, exactly at the limit",
+        "value": {
+          "label": "0123456789012345678901234567890123456789",
+          "amount": "10"
+        }
+      },
+      {
+        "why": "lowercase currency is upcased",
+        "value": {
+          "label": "Groceries",
+          "amount": "10",
+          "currency": "usd"
+        }
+      }
+    ],
+    "reject": [
+      {
+        "why": "no label",
+        "value": {
+          "amount": "10.00"
+        }
+      },
+      {
+        "why": "a blank label",
+        "value": {
+          "label": "   ",
+          "amount": "10.00"
+        }
+      },
+      {
+        "why": "41 characters \u2014 one past parseLabel's limit",
+        "value": {
+          "label": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "amount": "10"
+        }
+      },
+      {
+        "why": "41 characters",
+        "value": {
+          "label": "01234567890123456789012345678901234567890",
+          "amount": "10"
+        }
+      },
+      {
+        "why": "zero",
+        "value": {
+          "label": "Groceries",
+          "amount": "0"
+        }
+      },
+      {
+        "why": "negative",
+        "value": {
+          "label": "Groceries",
+          "amount": "-10"
+        }
+      },
+      {
+        "why": "nine decimals",
+        "value": {
+          "label": "Groceries",
+          "amount": "10.123456789"
+        }
+      },
+      {
+        "why": "A FLOAT THAT LOST PRECISION \u2014 String(0.1+0.2) has 17 decimals, so the cap catches it",
+        "value": {
+          "label": "Groceries",
+          "amount": 0.30000000000000004
+        }
+      },
+      {
+        "why": "exponent notation",
+        "value": {
+          "label": "Groceries",
+          "amount": "1e2"
+        }
+      },
+      {
+        "why": "a thousands separator",
+        "value": {
+          "label": "Groceries",
+          "amount": "1,000"
+        }
+      },
+      {
+        "why": "not a number",
+        "value": {
+          "label": "Groceries",
+          "amount": "ten"
+        }
+      },
+      {
+        "why": "a two-letter currency",
+        "value": {
+          "label": "Groceries",
+          "amount": "10",
+          "currency": "US"
+        }
+      },
+      {
+        "why": "an unknown extra key",
+        "value": {
+          "label": "Groceries",
+          "amount": "10",
+          "pan": "4111111111111111"
+        }
+      }
+    ]
+  },
+  "FundCardRequest": {
+    "accept": [
+      {
+        "why": "what the app sends",
+        "value": {
+          "amount": "25.00",
+          "idempotencyKey": "1796894067-a1b2c3d"
+        }
+      },
+      {
+        "why": "no key \u2014 the controller treats it as optional",
+        "value": {
+          "amount": "25.00"
+        }
+      },
+      {
+        "why": "a number amount, matching parseAmount",
+        "value": {
+          "amount": 25
+        }
+      }
+    ],
+    "reject": [
+      {
+        "why": "no amount",
+        "value": {
+          "idempotencyKey": "1796894067-a1b2c3d"
+        }
+      },
+      {
+        "why": "zero",
+        "value": {
+          "amount": "0.00"
+        }
+      },
+      {
+        "why": "a key short enough to collide",
+        "value": {
+          "amount": "25.00",
+          "idempotencyKey": "abc"
+        }
+      },
+      {
+        "why": "a key with a space in it",
+        "value": {
+          "amount": "25.00",
+          "idempotencyKey": "key with space"
+        }
+      },
+      {
+        "why": "a key carrying a path separator",
+        "value": {
+          "amount": "25.00",
+          "idempotencyKey": "../../admin"
+        }
+      },
+      {
+        "why": "an unknown extra key",
+        "value": {
+          "amount": "25.00",
+          "currencyId": "clz8x000001"
+        }
+      }
+    ]
+  },
+  "WithdrawCardRequest": {
+    "accept": [
+      {
+        "why": "what the app sends",
+        "value": {
+          "amount": "5.00",
+          "idempotencyKey": "1796894067-f9e8d7c"
+        }
+      },
+      {
+        "why": "no key",
+        "value": {
+          "amount": "5.00"
+        }
+      }
+    ],
+    "reject": [
+      {
+        "why": "no amount",
+        "value": {}
+      },
+      {
+        "why": "negative",
+        "value": {
+          "amount": "-5.00"
+        }
+      }
+    ]
+  },
+  "TerminateCardRequest": {
+    "accept": [
+      {
+        "why": "a reason",
+        "value": {
+          "reason": "Lost the card"
+        }
+      },
+      {
+        "why": "no reason",
+        "value": {}
+      },
+      {
+        "why": "a newline is stripped, not refused \u2014 a pasted reason should not fail the request",
+        "value": {
+          "reason": "Lost\nthe card"
+        }
+      },
+      {
+        "why": "exactly 300 characters, the controller's own slice(0, 300) boundary",
+        "value": {
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      }
+    ],
+    "reject": [
+      {
+        "why": "301 characters \u2014 one past the boundary",
+        "value": {
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      {
+        "why": "an unknown extra key",
+        "value": {
+          "reason": "Lost",
+          "cardId": "clz8x000001"
+        }
+      }
+    ]
+  },
+  "RevealCardRequest": {
+    "accept": [
+      {
+        "why": "nothing to send \u2014 the card is in the path, the user is on the session",
+        "value": {}
+      }
+    ],
+    "reject": [
+      {
+        "why": "ANY key at all. This endpoint returns a PAN; it takes no input",
+        "value": {
+          "cardId": "clz8x000001"
+        }
+      },
+      {
+        "why": "an attempt to steer it at another card",
+        "value": {
+          "id": "clz8xsomeoneelse"
+        }
+      },
+      {
+        "why": "a reveal flag of any kind",
+        "value": {
+          "includeCvv": true
+        }
+      }
+    ]
+  }
+}
