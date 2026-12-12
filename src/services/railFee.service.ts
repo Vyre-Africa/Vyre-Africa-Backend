@@ -125,6 +125,57 @@ const FAMILY_SEED_USD: Record<Family, number> = {
     INTERNAL: 0,            // book-transfer, measured at zero
 };
 
+/**
+ * Per-rail starting values, for the rails somebody has actually watched.
+ *
+ * ── Why this exists, and what it is not ──────────────────────────────
+ *
+ * The family seeds are coarse by design — one number for every African
+ * bank rail. But the real figures for several rails were measured and
+ * written into this file's own comments months ago, and then never used,
+ * because nothing ever called loadRailFees() and the RailFee table stayed
+ * empty. So a Naira payout froze the $3.54 AFRICAN_BANK prior against a
+ * fee of about four cents.
+ *
+ * These are the numbers from this file's header, promoted from comments to
+ * code so they take effect without a database round trip.
+ *
+ * THEY ARE STILL PRIORS, and the mode says so. Two reasons that matters:
+ *
+ *   · they came from NUVION's pricing, and a Kora payout on the same rail
+ *     is a different provider's fee. NGN is corroborated — Kora settled
+ *     our first live payout at ₦53.75, which is $0.036 at the rate of the
+ *     day — but ZAR and the rest are cross-provider inferences.
+ *   · one number cannot say whether a rail charges a flat fee or a
+ *     percentage. Only real observations with amounts attached can, which
+ *     is what computeEstimate's ratio test does.
+ *
+ * So this is a floor on how wrong the first payout can be, not a
+ * replacement for the loop. recordRailFee() overwrites each of these with
+ * MEASURED_* on first settlement, and backfillFromTransferRequests() will
+ * replace them wholesale with the real history — which is worth running
+ * once, because the observations in TransferRequest.actualFeeUsd carry
+ * dates and amounts that these bare numbers do not.
+ *
+ * One consequence of keying RailFee by rail alone: Nuvion and Kora
+ * observations for `nip` land in the same bucket. The estimate tracks the
+ * high end, so that errs toward over-freezing, and once Nuvion is gone the
+ * 20-observation window ages its numbers out on its own.
+ */
+const RAIL_SEED_USD: Record<string, number> = {
+    nip: 0.04,          // NG. Kora settled ₦53.75 on the first live payout ≈ $0.036
+    rtc: 0.63,          // ZA
+    ke_eft: 3.54,       // KE
+    fps: 6.89,          // GB
+    wire: 5.00,         // US wire
+    'book-transfer': 0, // internal, measured at zero
+
+    // ke_momo and gh_momo are deliberately absent. No momo rail has ever
+    // been measured on either provider, so they fall to the MOMO family
+    // seed — which is itself borrowed from a BANK rail and flagged as a
+    // guess. Inventing a number here would hide that.
+};
+
 /** Absolute ceiling for a rail in no family at all. */
 const UNKNOWN_RAIL_USD = 7;
 
@@ -138,7 +189,20 @@ const WINDOW = 20;
  */
 const MAX_AGE_DAYS = 120;
 
-export type FeeMode = 'MEASURED_FLAT' | 'MEASURED_PERCENT' | 'MEASURED_CEILING' | 'FAMILY_PRIOR' | 'UNKNOWN';
+export type FeeMode =
+    | 'MEASURED_FLAT'
+    | 'MEASURED_PERCENT'
+    | 'MEASURED_CEILING'
+    /**
+     * A per-rail starting value written down by hand from a real
+     * observation — see RAIL_SEED_USD. Better than the family prior and
+     * NOT a measurement, which is why it does not start with MEASURED:
+     * both consumers test `mode.startsWith('MEASURED')` to decide whether
+     * to show a fee as confirmed, so this correctly reads as estimated.
+     */
+    | 'RAIL_PRIOR'
+    | 'FAMILY_PRIOR'
+    | 'UNKNOWN';
 
 export interface RailFeeEstimate {
     rail: string;
@@ -217,6 +281,11 @@ function computeEstimate(rail: string, obs: Observation[]): RailFeeEstimate {
 }
 
 function seedFor(rail: string): RailFeeEstimate {
+    // Per-rail first: a number somebody watched beats a number inferred
+    // from the company a rail keeps.
+    const seeded = RAIL_SEED_USD[rail];
+    if (seeded !== undefined) return { rail, usd: seeded, mode: 'RAIL_PRIOR', observations: 0 };
+
     const family = FAMILY_OF[rail];
     if (!family) return { rail, usd: UNKNOWN_RAIL_USD, mode: 'UNKNOWN', observations: 0 };
     return { rail, usd: FAMILY_SEED_USD[family], mode: 'FAMILY_PRIOR', observations: 0 };
