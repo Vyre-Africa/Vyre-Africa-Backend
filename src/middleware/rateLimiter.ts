@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import RedisStore from 'rate-limit-redis';
 import redis from '../config/redis.config';
 import { Request } from 'express';
@@ -70,8 +70,21 @@ export const transferLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 10,
     keyGenerator: (req: Request & { user?: any }) => {
-        // ✅ Fixed: Type req properly
-        return req.user?.id || req.ip;
+        /**
+         * The user id when there is one, otherwise the IP — NORMALISED.
+         *
+         * `req.ip` on its own is what express-rate-limit v8 refuses with
+         * ERR_ERL_KEY_GEN_IPV6, and it is right to. An IPv6 client is handed
+         * a /64 at minimum — eighteen quintillion addresses — so keying on
+         * the raw address lets one person present a fresh key per request
+         * and the limit stops existing. `ipKeyGenerator` collapses it to the
+         * /56 subnet, which is the unit actually allocated to a subscriber.
+         *
+         * It matters most on the OTP limiter below: three an hour is there
+         * because every message costs money, and an unbounded IPv6 caller
+         * would be sending them at line rate.
+         */
+        return req.user?.id || ipKeyGenerator(req.ip ?? '');
     },
     standardHeaders: true,
     legacyHeaders: false,
@@ -99,8 +112,21 @@ export const otpLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     max: 3,
     keyGenerator: (req: Request & { user?: any }) => {
-        // ✅ Fixed: Type req properly
-        return req.user?.id || req.ip;
+        /**
+         * The user id when there is one, otherwise the IP — NORMALISED.
+         *
+         * `req.ip` on its own is what express-rate-limit v8 refuses with
+         * ERR_ERL_KEY_GEN_IPV6, and it is right to. An IPv6 client is handed
+         * a /64 at minimum — eighteen quintillion addresses — so keying on
+         * the raw address lets one person present a fresh key per request
+         * and the limit stops existing. `ipKeyGenerator` collapses it to the
+         * /56 subnet, which is the unit actually allocated to a subscriber.
+         *
+         * It matters most on the OTP limiter below: three an hour is there
+         * because every message costs money, and an unbounded IPv6 caller
+         * would be sending them at line rate.
+         */
+        return req.user?.id || ipKeyGenerator(req.ip ?? '');
     },
     standardHeaders: true,
     legacyHeaders: false,
