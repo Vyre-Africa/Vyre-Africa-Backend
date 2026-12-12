@@ -3,13 +3,44 @@ import RedisStore from 'rate-limit-redis';
 import redis from '../config/redis.config';
 import { Request } from 'express';
 
+/**
+ * One Redis store per limiter, built the way rate-limit-redis@4 requires.
+ *
+ * ── What was wrong, and why nothing caught it ────────────────────────
+ *
+ * Every limiter below used to pass `client: redis` with a `// @ts-ignore`
+ * over it. rate-limit-redis dropped `client` at v4 — this project is on
+ * 4.3.1 — and the constructor THROWS:
+ *
+ *     options must include either sendCommand or sendCommandCluster
+ *
+ * That throw is at module scope, so importing this file at all crashes the
+ * process. It never did, because nothing in src imported it: the five
+ * limiters were defined and never wired to a route, so the module was never
+ * loaded and the bug sat there invisible. Wiring them is what made it fire.
+ *
+ * The `@ts-ignore` is the part worth remembering. The type error it
+ * suppressed was exactly this error, a year earlier and for free.
+ *
+ * ── Why `call` and not `sendCommand` ─────────────────────────────────
+ *
+ * The client here is ioredis (redis.config exports an IORedis instance),
+ * whose generic-command method is `call(command, ...args)`. node-redis would
+ * want `client.sendCommand(args)` as a single array instead — the two are
+ * not interchangeable, and passing the wrong one fails at the first request
+ * rather than at startup.
+ */
+function store(prefix: string): RedisStore {
+    return new RedisStore({
+        sendCommand: (...args: string[]) =>
+            redis.call(args[0], ...args.slice(1)) as Promise<never>,
+        prefix,
+    });
+}
+
 // General API rate limiter
 export const apiLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:api:',
-    }),
+    store: store('rl:api:'),
     windowMs: 15 * 60 * 1000,
     max: 100,
     standardHeaders: true,
@@ -22,11 +53,7 @@ export const apiLimiter = rateLimit({
 
 // Auth routes (strict)
 export const authLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:auth:',
-    }),
+    store: store('rl:auth:'),
     windowMs: 15 * 60 * 1000,
     max: 5,
     standardHeaders: true,
@@ -39,11 +66,7 @@ export const authLimiter = rateLimit({
 
 // Transfer routes (moderate)
 export const transferLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:transfer:',
-    }),
+    store: store('rl:transfer:'),
     windowMs: 60 * 1000,
     max: 10,
     keyGenerator: (req: Request & { user?: any }) => {
@@ -63,11 +86,7 @@ export const transferLimiter = rateLimit({
 
 // Read operations (generous)
 export const readLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:read:',
-    }),
+    store: store('rl:read:'),
     windowMs: 60 * 1000,
     max: 100,
     standardHeaders: true,
@@ -76,11 +95,7 @@ export const readLimiter = rateLimit({
 
 // OTP/SMS routes (very strict)
 export const otpLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:otp:',
-    }),
+    store: store('rl:otp:'),
     windowMs: 60 * 60 * 1000,
     max: 3,
     keyGenerator: (req: Request & { user?: any }) => {
@@ -108,11 +123,7 @@ export const otpLimiter = rateLimit({
 // Five in fifteen minutes is far more than a person ever needs to look at
 // their own card, and far less than a script wants.
 export const revealLimiter = rateLimit({
-    store: new RedisStore({
-        // @ts-ignore
-        client: redis,
-        prefix: 'rl:reveal:',
-    }),
+    store: store('rl:reveal:'),
     windowMs: 15 * 60 * 1000,
     max: 5,
     standardHeaders: true,
