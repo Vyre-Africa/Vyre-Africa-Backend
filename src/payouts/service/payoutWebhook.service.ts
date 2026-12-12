@@ -7,14 +7,20 @@
 //   1. VERIFY        before anything is read, written or logged as fact
 //   2. PARSE         outcome from `data.status`, never from `event`
 //   3. CLAIM         insert the event id; a unique violation means "seen"
-//   4. ACT           commit or release the hold
-//   5. ANSWER 200    always, once the delivery is recorded
+//   4. QUEUE         hand the ledger work to a worker
+//   5. ANSWER 200    always
 //
-// Step 5 is not politeness. Kora retries any non-200 periodically for 72
-// hours, so a handler that throws on a payout it cannot apply turns one
-// problem into 72 hours of problems. Their own guidance is to acknowledge
-// first and do the work after; this does the work inline because it is
-// short, and catches everything so the answer is still 200.
+// Steps 3 and 4 are the shape nuvionWebhook already uses: the idempotency
+// check and record stay synchronous because they are what stop a retried
+// delivery doing the work twice, and everything expensive goes to
+// generalQueue. Kora's own guidance says the same — acknowledge first,
+// then process.
+//
+// Step 5 differs from nuvionWebhook, which answers 400 on a missing event
+// type and 500 on a throw. That is wrong for Kora specifically: they retry
+// any non-200 periodically for 72 hours, so a 500 on a delivery that will
+// fail identically every time buys three days of the same failure. Every
+// path here answers 200 and records why.
 //
 // ── Why the event id is derived ──────────────────────────────────────
 //
@@ -35,10 +41,16 @@ import {
     parseKoraPayoutEvent,
     type KoraPayoutEvent,
 } from '../providers/kora/webhook';
+import { generalQueue } from '../../workers/general.worker';
 import { ledgerIdsFor, settleFailed, settleSuccess } from './payout.service';
 
+/** The job name to add a case for in general.worker. */
+export const SETTLE_JOB = 'Kora_Payout_Settle';
+
 export type WebhookOutcome =
-    /** Verified, applied. */
+    /** Verified, claimed, and handed to the worker. */
+    | 'QUEUED'
+    /** Verified and applied inline — only the worker path reports this. */
     | 'PROCESSED'
     /** Verified, but a delivery with this id was already handled. */
     | 'DUPLICATE'
@@ -161,23 +173,95 @@ export async function handleKoraPayoutWebhook(
         error: null,
     });
 
-    if (!claimed) {
+    if (claimed === 'duplicate') {
         clog.info('Kora webhook already handled', { eventId });
         return 'DUPLICATE';
     }
 
-    /* ── 4. Act ──────────────────────────────────────────────────────── */
+    if (claimed === 'error') {
+        /**
+         * NOT a duplicate, and the distinction is the whole reason record()
+         * returns three states instead of a boolean.
+         *
+         * It used to return false for both a unique violation and any other
+         * database failure, and this branch mapped false to DUPLICATE with
+         * the log line "already handled". So a MISSING KoraWebhookEvent
+         * TABLE — the state of this repo until the migration runs — made
+         * every delivery look like a retry of something already dealt with.
+         * The payout stayed PROCESSING with the customer's funds held, and
+         * the log pointed whoever investigated in exactly the wrong
+         * direction.
+         *
+         * Nothing was claimed here, so a Kora retry can still land. That is
+         * why this is the one failure path worth being noisy about: the
+         * delivery is recoverable, but only if somebody notices.
+         */
+        clog.error('[KORA WEBHOOK — NOT RECORDED] Could not claim this delivery', {
+            eventId,
+            reference: event.reference,
+            outcome: event.outcome,
+            hint: 'Has the KoraWebhookEvent migration run? Nothing was claimed, so Kora\'s retry can still land.',
+        });
+        return 'FAILED';
+    }
 
+    /* ── 4. Queue ────────────────────────────────────────────────────── */
+
+    /**
+     * Handed off rather than done here.
+     *
+     * Applying one of these is several reads plus a ledger commit, and doing
+     * that before answering Kora risks a timeout on a delivery that in fact
+     * succeeded — which they then retry, which the claim above deduplicates,
+     * which means the work never happens.
+     *
+     * The claim is already written, so this delivery is accounted for even
+     * if the queue add fails: the row sits at RECEIVED and the sweeper finds
+     * the payout still PROCESSING.
+     */
+    try {
+        await generalQueue.add(SETTLE_JOB, { eventId, event });
+        clog.info('Kora payout webhook queued', { eventId, outcome: event.outcome });
+        return 'QUEUED';
+    } catch (error) {
+        await mark(eventId, 'FAILED', `Could not queue: ${(error as Error).message}`);
+        clog.error('[KORA WEBHOOK — MANUAL REPLAY NEEDED] Verified but could not be queued', {
+            eventId,
+            reference: event.reference,
+            error: (error as Error).message,
+        });
+        return 'FAILED';
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The worker side
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Apply a claimed delivery. Called from general.worker, not from the route.
+ *
+ * Add to the worker's switch:
+ *
+ *     case SETTLE_JOB:
+ *         await settleKoraPayoutEvent(job.data);
+ *         break;
+ *
+ * Throws nothing the worker needs to retry: the event id is already claimed,
+ * so a BullMQ retry would do the work twice if it ever got past the guards,
+ * and the guards would stop it. A failure here is recorded and left for a
+ * person, the same way the Nuvion event handler leaves its own manual-action
+ * cases.
+ */
+export async function settleKoraPayoutEvent(
+    data: { eventId: string; event: KoraPayoutEvent },
+): Promise<WebhookOutcome> {
+    const { eventId, event } = data;
     try {
         const applied = await apply(event);
         await mark(eventId, applied ? 'PROCESSED' : 'IGNORED', null);
         return applied ? 'PROCESSED' : 'IGNORED';
     } catch (error) {
-        /**
-         * The event id is already claimed, so a Kora retry would be
-         * deduplicated and will not fix this. Replay is ours to do, from the
-         * stored payload.
-         */
         await mark(eventId, 'FAILED', (error as Error).message);
         clog.error('[KORA WEBHOOK — MANUAL REPLAY NEEDED] Verified but could not be applied', {
             eventId,
@@ -330,7 +414,7 @@ interface RecordInput {
  * a create, which two concurrent deliveries of the same retry both pass.
  * P2002 is Prisma's code for a unique constraint failure.
  */
-async function record(input: RecordInput): Promise<boolean> {
+async function record(input: RecordInput): Promise<'claimed' | 'duplicate' | 'error'> {
     try {
         await prisma.koraWebhookEvent.create({
             data: {
@@ -342,16 +426,18 @@ async function record(input: RecordInput): Promise<boolean> {
                 error: input.error,
             },
         });
-        return true;
+        return 'claimed';
     } catch (error) {
-        if ((error as { code?: string })?.code === 'P2002') return false;
-        // Anything else is a real database problem. Logged, and treated as
-        // "not claimed" so the delivery is not silently swallowed.
+        // P2002 is Prisma's unique-constraint code, and the ONLY thing that
+        // means "seen before". Everything else is a database problem and
+        // must not be reported as a duplicate.
+        if ((error as { code?: string })?.code === 'P2002') return 'duplicate';
         clog.error('Could not record a Kora webhook delivery', {
             eventId: input.eventId,
+            code: (error as { code?: string })?.code,
             error: (error as Error).message,
         });
-        return false;
+        return 'error';
     }
 }
 

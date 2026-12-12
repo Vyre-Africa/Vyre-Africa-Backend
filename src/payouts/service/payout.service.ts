@@ -208,7 +208,16 @@ export async function confirmPayout(
             totalDebitUsd: quote.totalDebitUsd,
             error: (error as Error).message,
         });
-        throw new PayoutError('INSUFFICIENT_FLOAT', 'There are not enough funds in that balance.', {
+        /**
+         * INSUFFICIENT_BALANCE, not INSUFFICIENT_FLOAT.
+         *
+         * This is the CUSTOMER's wallet, not Vyre's Kora pot. The two were
+         * sharing a code until the controller made the consequence visible:
+         * the float code maps to 503, so a customer holding $10 who tried to
+         * send $30 was told the service was unavailable instead of being
+         * told to top up.
+         */
+        throw new PayoutError('INSUFFICIENT_BALANCE', 'There are not enough funds in that balance.', {
             detail: `initiateGlobalPayoutBlock refused ${quote.totalDebitUsd} USD: ${(error as Error).message}`,
         });
     }

@@ -10,6 +10,7 @@ import swaggerDocument from '../swagger-output.json';
 const app = express();
 
 import { initializeAdmin } from './config/firebaseConfig.js';
+import { registerPayoutProviders } from './payouts/register';
 import { router } from './routes';
 
 dotenv.config();
@@ -71,6 +72,17 @@ app.use(cookieParser());
 // });
 
 
+
+// ── Payout providers ──────────────────────────────────────────────────
+//
+// Module scope, not inside server.listen: app.ts is imported by server.ts
+// in both the API and the worker role, so one call covers both. Idempotent,
+// so a repeated import is harmless.
+//
+// Without it the registry is empty and EVERY corridor resolves UNKNOWN —
+// providerFor() throws PROVIDER_PATH on the first quote with the message
+// "Check that registerPayoutProviders() runs at startup."
+registerPayoutProviders();
 
 app.use('/api/v1', router);
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(swaggerDocument));

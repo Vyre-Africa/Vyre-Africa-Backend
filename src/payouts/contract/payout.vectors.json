@@ -1,0 +1,78 @@
+{
+  "_": [
+    "DUPLICATED BYTE FOR BYTE in the mobile repo at lib/vyre/contract/payout.vectors.json.",
+    "Each repo runs these against ITS OWN copy of payout.contract.ts. If the two copies",
+    "drift, one repo's run fails — which is the only drift detection there is without a",
+    "shared package. Change the contract and these together, in both repos.",
+    "Figures marked 'measured' came off the live Kora API, not from imagination."
+  ],
+  "QuoteRequest": {
+    "accept": [
+      { "why": "the shape the app sends", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "no decimal part", "value": { "sendAmountUsd": "30", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "six decimals, the USDC/USDT precision", "value": { "sendAmountUsd": "30.123456", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "mobile money", "value": { "sendAmountUsd": "25.00", "destinationCurrency": "KES", "destinationKind": "mobileMoney" } },
+      { "why": "lowercase currency is upcased", "value": { "sendAmountUsd": "20.00", "destinationCurrency": "ngn", "destinationKind": "bank" } },
+      { "why": "a currency with no corridor passes SHAPE — routing refuses it, with a better message", "value": { "sendAmountUsd": "20.00", "destinationCurrency": "XAF", "destinationKind": "bank" } },
+      { "why": "below the $20 policy floor still passes shape — pricing.config owns that", "value": { "sendAmountUsd": "0.01", "destinationCurrency": "NGN", "destinationKind": "bank" } }
+    ],
+    "reject": [
+      { "why": "a JSON NUMBER, which is the whole reason this is a string", "value": { "sendAmountUsd": 30, "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "zero", "value": { "sendAmountUsd": "0", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "zero with decimals", "value": { "sendAmountUsd": "0.00", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "negative", "value": { "sendAmountUsd": "-30.00", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "exponent notation", "value": { "sendAmountUsd": "3e1", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "a thousands separator", "value": { "sendAmountUsd": "1,000", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "trailing dot", "value": { "sendAmountUsd": "30.", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "leading dot", "value": { "sendAmountUsd": ".5", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "leading zeros", "value": { "sendAmountUsd": "00030", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "seven decimals — more precision than the wallet holds", "value": { "sendAmountUsd": "30.1234567", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "empty", "value": { "sendAmountUsd": "", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "not a number at all", "value": { "sendAmountUsd": "abc", "destinationCurrency": "NGN", "destinationKind": "bank" } },
+      { "why": "two-letter currency", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NG", "destinationKind": "bank" } },
+      { "why": "a kind that is not a Kora destination", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NGN", "destinationKind": "crypto" } },
+      { "why": "snake_case — Kora's spelling, not ours", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NGN", "destinationKind": "mobile_money" } },
+      { "why": "missing the kind", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NGN" } },
+      { "why": "THE OLD QUOTE PAYLOAD — a stale app must fail loudly, not be quoted on a corridor it did not ask about", "value": { "beneficiaryId": "clz8xaaaaaaa", "paymentDetailId": "clz8xbbbbbbb", "amount": "30.00", "cryptoCurrencyId": "clz8xccccccc" } },
+      { "why": "an unknown extra key", "value": { "sendAmountUsd": "30.00", "destinationCurrency": "NGN", "destinationKind": "bank", "rate": "1482.3981" } }
+    ]
+  },
+  "ConfirmRequest": {
+    "accept": [
+      { "why": "the shape the app sends", "value": { "quoteId": "clz8xquote01", "beneficiaryId": "6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "with a narration", "value": { "quoteId": "clz8xquote01", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001", "narration": "Rent for December" } },
+      { "why": "a uuid id, since this codebase mixes cuid and uuid", "value": { "quoteId": "6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } }
+    ],
+    "reject": [
+      { "why": "AN AMOUNT — the quote is the only source of truth for what was agreed", "value": { "quoteId": "clz8xquote01", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001", "amount": "30.00" } },
+      { "why": "a rate, which would be a second opinion on the price", "value": { "quoteId": "clz8xquote01", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001", "rate": "9999" } },
+      { "why": "fxQuoteId — the Nuvion field name", "value": { "fxQuoteId": "clz8xquote01", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "no quote at all", "value": { "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "an empty id", "value": { "quoteId": "", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "an id with a path separator in it", "value": { "quoteId": "../../etc/passwd", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "an id short enough to be a guess", "value": { "quoteId": "abc", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001" } },
+      { "why": "a narration past 120 characters", "value": { "quoteId": "clz8xquote01", "beneficiaryId": "clz8xbenef01", "paymentDetailId": "clz8xdetail1", "cryptoCurrencyId": "clz8xusdc001", "narration": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" } }
+    ]
+  },
+  "QuoteResponse": {
+    "accept": [
+      { "why": "the real quote, measured figures at rate 1482.3981", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": "30.00" }, "destination": { "currency": "NGN", "kind": "bank", "amount": "44471.94" }, "rate": { "value": "1482.3981", "basis": "NGN per USD" }, "lines": [ { "key": "amount", "amountUsd": "30.00", "confidence": "measured" }, { "key": "network", "amountUsd": "0.04", "confidence": "estimated" }, { "key": "vyre", "amountUsd": "2.00", "confidence": "measured" } ], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "2026-12-12T11:02:00.000Z", "proven": true } }
+    ],
+    "reject": [
+      { "why": "NO rate.basis — the field that stops 1,000 KES reading as $131,639", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": "30.00" }, "destination": { "currency": "NGN", "kind": "bank", "amount": "44471.94" }, "rate": { "value": "1482.3981" }, "lines": [], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "2026-12-12T11:02:00.000Z" } },
+      { "why": "amounts as NUMBERS — what a backend refactor would silently do", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": 30 }, "destination": { "currency": "NGN", "kind": "bank", "amount": 44471.94 }, "rate": { "value": "1482.3981", "basis": "NGN per USD" }, "lines": [], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "2026-12-12T11:02:00.000Z" } },
+      { "why": "a renamed destination field, which would render as 'undefined NGN'", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": "30.00" }, "destination": { "currency": "NGN", "kind": "bank", "recipientAmount": "44471.94" }, "rate": { "value": "1482.3981", "basis": "NGN per USD" }, "lines": [], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "2026-12-12T11:02:00.000Z" } },
+      { "why": "an unparseable expiry, which is how a countdown ends up running on NaN", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": "30.00" }, "destination": { "currency": "NGN", "kind": "bank", "amount": "44471.94" }, "rate": { "value": "1482.3981", "basis": "NGN per USD" }, "lines": [], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "soon" } },
+      { "why": "a fee line key nothing renders", "value": { "quoteId": "clz8xquote01", "source": { "currency": "USD", "amount": "30.00" }, "destination": { "currency": "NGN", "kind": "bank", "amount": "44471.94" }, "rate": { "value": "1482.3981", "basis": "NGN per USD" }, "lines": [ { "key": "fx", "amountUsd": "1.00" } ], "totalFeeUsd": "2.04", "totalDebitUsd": "32.04", "exact": false, "expiresAt": "2026-12-12T11:02:00.000Z" } }
+    ]
+  },
+  "ConfirmResponse": {
+    "accept": [
+      { "why": "the 202 body", "value": { "transferRequestId": "6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f", "status": "PROCESSING", "recipientAmount": "44471.94", "totalDebit": "32.04" } },
+      { "why": "id alone is enough", "value": { "transferRequestId": "clz8xtransfer1" } }
+    ],
+    "reject": [
+      { "why": "no transferRequestId — a success the customer cannot follow", "value": { "status": "PROCESSING" } }
+    ]
+  }
+}

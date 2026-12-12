@@ -2544,3 +2544,74 @@ model PayoutQuote {
   /// is the only signal that says whether the TTL is too short.
   @@index([expiresAt])
 }
+
+enum KoraWebhookStatus {
+  RECEIVED
+  PROCESSED
+  /// Verified and understood, and nothing acts on it — a `charge.*` pay-in
+  /// or a `refund.*`, or a payout already settled.
+  IGNORED
+  /// Verified, but applying it threw. Replay by hand from `payload`.
+  FAILED
+  /// Signature did not verify. Kept on purpose: a run of these is either a
+  /// wrong secret or somebody probing the endpoint, and both are worth
+  /// being able to see.
+  REJECTED
+}
+
+/// One Kora webhook delivery.
+model KoraWebhookEvent {
+  id String @id @default(cuid())
+
+  /// DERIVED, because Kora sends no per-delivery id.
+  ///
+  /// Their payout payload is `{ event, data: { fee, amount, status,
+  /// currency, reference } }` — nothing unique to the delivery anywhere in
+  /// it. So the id is built as `transfer.<outcome>:<reference>`.
+  ///
+  /// NEVER from a clock for a real event. An id containing Date.now() makes
+  /// every retry look new and defeats this whole table — the bug this
+  /// codebase already found and fixed in the Didit handler, and warns about
+  /// on CardWebhookEvent.eventId. The one place a timestamp IS used is for
+  /// rejected and unparseable deliveries, where nothing in the body can be
+  /// trusted to key on: deriving an id from an unverified payload would let
+  /// an attacker pick one that collides with a real delivery and block it.
+  ///
+  /// The outcome is part of the key rather than the reference alone, because
+  /// one transfer can legitimately produce a failure after a success (a
+  /// reversal), and keying on the reference alone would silently drop the
+  /// second — the customer would see the payout succeed and never see it
+  /// come back.
+  eventId String @unique
+
+  /// The raw `event` string. RECORDED, NEVER BRANCHED ON.
+  ///
+  /// Kora's signature is an HMAC over the `data` object only, so this field
+  /// is unsigned and can be altered in flight without breaking the
+  /// signature. The outcome is read from `data.status` instead.
+  eventType String?
+
+  /// `data.reference`. Whose reference it is — ours or Kora's — is not yet
+  /// confirmed, so the handler matches on both.
+  reference String?
+
+  status KoraWebhookStatus @default(RECEIVED)
+  error  String?
+
+  /// How many times applying this delivery has been attempted.
+  ///
+  /// The handler answers 200 even when applying fails, because the event id
+  /// is already claimed and a Kora retry would be deduplicated — so replay
+  /// is ours to do, and something has to stop it going round forever.
+  attempts Int @default(0)
+
+  /// The untouched body. Stored, never branched on, and the only thing a
+  /// manual replay has to work from.
+  payload Json
+
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  @@index([reference])
+  @@index([status, receivedAt])
+}

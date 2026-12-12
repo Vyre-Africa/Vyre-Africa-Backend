@@ -20,6 +20,7 @@
 declare const process: { exit(code: number): never; env: Record<string, string | undefined> };
 
 import crypto from 'crypto';
+import config from '../../../config/env.config';
 import {
     KORA_SIGNATURE_HEADER,
     koraEventId,
@@ -58,10 +59,25 @@ function throws(fn: () => unknown, match: RegExp, msg: string): void {
 }
 
 /**
- * The secret the harness env stub carries. Must match, or every signature
- * below is wrong and the suite proves nothing.
+ * The signing key for this run.
+ *
+ * ── Why this is set here and not assumed ─────────────────────────────
+ *
+ * It used to be the literal 'sk_test_harness_key', which only existed in my
+ * own test harness. Run in the real repo with KORA_SECRET_KEY unset, the
+ * module read '' and threw, and ten of these tests failed — a suite that
+ * passed everywhere except the place that matters.
+ *
+ * So the key is injected into the config object the module actually reads,
+ * and the module reads it per call rather than at import, which is what
+ * makes that possible. A real KORA_SECRET_KEY in the environment is used as
+ * it is, so this never overwrites a developer's working setup.
  */
-const SECRET = 'sk_test_harness_key';
+const SECRET =
+    (config.kora.KORA_WEBHOOK_SECRET || config.kora.KORA_SECRET_KEY || '').trim()
+    || 'sk_test_harness_key';
+config.kora.KORA_SECRET_KEY = SECRET;
+config.kora.KORA_WEBHOOK_SECRET = SECRET;
 
 /**
  * Kora's own algorithm, written out independently from the implementation.

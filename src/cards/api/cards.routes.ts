@@ -27,6 +27,14 @@
 import type { RequestHandler, Router } from 'express';
 import clog from '../core/log';
 import controller from './cards.controller';
+import { validateBody } from '../../middleware/validateBody';
+import {
+    FundCardRequest,
+    IssueCardRequest,
+    RevealCardRequest,
+    TerminateCardRequest,
+    WithdrawCardRequest,
+} from '../contract/cards.contract';
 
 export interface CardRouteDeps {
     /** `requireAuthWithCORS()` — note it is CALLED to produce the handler. */
@@ -179,14 +187,19 @@ export function registerCardRoutes(router: Router, deps: CardRouteDeps): void {
         '/cards/:id/reveal',
         ...(deps.pinOnReveal === false ? verified : pinned),
         ...(deps.revealLimiter ? [deps.revealLimiter] : []),
+        // An empty body, enforced. The card is in the path and the user is on
+        // the session, so there is nothing legitimate to send — and this is
+        // the endpoint that returns a PAN, so "nothing" is worth enforcing
+        // here more than anywhere else in this file.
+        validateBody(RevealCardRequest),
         controller.reveal.bind(controller),
     );
 
     /* ── Money ─────────────────────────────────────────────────────── */
 
-    router.post('/cards', ...pinned, controller.issue.bind(controller));
-    router.post('/cards/:id/fund', ...pinned, controller.fund.bind(controller));
-    router.post('/cards/:id/withdraw', ...pinned, controller.withdraw.bind(controller));
+    router.post('/cards', ...pinned, validateBody(IssueCardRequest), controller.issue.bind(controller));
+    router.post('/cards/:id/fund', ...pinned, validateBody(FundCardRequest), controller.fund.bind(controller));
+    router.post('/cards/:id/withdraw', ...pinned, validateBody(WithdrawCardRequest), controller.withdraw.bind(controller));
 
     /**
      * Terminate takes the PIN too.
@@ -195,7 +208,7 @@ export function registerCardRoutes(router: Router, deps: CardRouteDeps): void {
      * card's remaining balance to the issuing float — so it belongs with the
      * money routes rather than with freeze.
      */
-    router.post('/cards/:id/terminate', ...pinned, controller.terminate.bind(controller));
+    router.post('/cards/:id/terminate', ...pinned, validateBody(TerminateCardRequest), controller.terminate.bind(controller));
 
     /* ── State ─────────────────────────────────────────────────────── */
 

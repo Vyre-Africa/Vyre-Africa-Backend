@@ -33,8 +33,20 @@ export type PayoutErrorCode =
      */
     | 'DUPLICATE_REFERENCE'
 
-    /** Not enough in the payout float. Fund it; the request was valid. */
+    /** Not enough in VYRE's payout float. Fund it; the request was valid. */
     | 'INSUFFICIENT_FLOAT'
+
+    /**
+     * Not enough in the CUSTOMER's balance.
+     *
+     * Split out from INSUFFICIENT_FLOAT, which it was sharing, because the
+     * two need opposite handling and opposite HTTP statuses. Vyre's float
+     * being short is an operations problem the customer cannot act on — 503,
+     * try later. The customer's balance being short is theirs to fix — 422,
+     * top up. One code for both told a customer with $10 who tried to send
+     * $30 that the service was unavailable.
+     */
+    | 'INSUFFICIENT_BALANCE'
 
     /**
      * The key is missing or genuinely rejected. Names WHICH key in its
