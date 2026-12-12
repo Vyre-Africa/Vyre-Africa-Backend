@@ -43,6 +43,8 @@ import recipientParseController from '../controllers/recipientParse.controller';
 import { parseRateLimiter, useRedisForRateLimit } from '../middleware/parseRateLimiter';
 import payoutCurrenciesController from '../controllers/payoutCurrencies.controller';
 import payoutController from '../payouts/http/payout.controller';
+import { validateBody } from '../middleware/validateBody';
+import { ConfirmRequest, QuoteRequest } from '../payouts/contract/payout.contract';
 import { transferLimiter, readLimiter, revealLimiter } from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
@@ -925,6 +927,7 @@ router.post(
   requireAuthWithCORS(),
   authMiddleware,
   transferLimiter,
+  validateBody(QuoteRequest),
   payoutController.getQuote
 );
 
@@ -935,6 +938,7 @@ router.post(
   authMiddleware,
   requireTransactionPin,
   transferLimiter,
+  validateBody(ConfirmRequest),
   payoutController.confirm
 );
 

@@ -36,7 +36,7 @@ import { confirmPayout } from '../service/payout.service';
 import { createQuote } from '../service/payoutQuote.service';
 import { handleKoraPayoutWebhook } from '../service/payoutWebhook.service';
 import { KORA_SIGNATURE_HEADER } from '../providers/kora/webhook';
-import type { DestinationKind } from '../core/port';
+import type { ConfirmRequestBody, QuoteRequestBody } from '../contract/payout.contract';
 
 /* ═══════════════════════════════════════════════════════════════════════
    Error codes to HTTP
@@ -139,37 +139,24 @@ class PayoutController {
     async getQuote(req: Request & Record<string, any>, res: Response) {
         const { user } = req;
         try {
-            const { sendAmountUsd, destinationCurrency, destinationKind } = req.body ?? {};
-
-            if (typeof sendAmountUsd !== 'string' || !sendAmountUsd.trim()) {
-                /**
-                 * A STRING, deliberately, and refused if it is not.
-                 *
-                 * JSON numbers are IEEE doubles and this is money. Accepting
-                 * 30.07 as a number and stringifying it here would put the
-                 * float back at exactly the boundary core/decimal exists to
-                 * keep it out of. The app sends the digits the user typed.
-                 */
-                return res.status(400).json({
-                    success: false,
-                    msg: 'sendAmountUsd is required, as a string (e.g. "30.00")',
-                });
-            }
-            if (typeof destinationCurrency !== 'string' || !destinationCurrency.trim()) {
-                return res.status(400).json({ success: false, msg: 'destinationCurrency is required' });
-            }
-            if (destinationKind !== 'bank' && destinationKind !== 'mobileMoney') {
-                return res.status(400).json({
-                    success: false,
-                    msg: 'destinationKind must be "bank" or "mobileMoney"',
-                });
-            }
+            /**
+             * Already validated AND normalised by validateBody(QuoteRequest)
+             * on the route: the amount is a plain decimal string, the
+             * currency is upper-cased, and the kind is one of two words.
+             *
+             * The hand-rolled checks that used to live here are gone — not
+             * because they were wrong, but because the app needs the same
+             * rules and a rule written twice is a rule that disagrees with
+             * itself. They are now in payout.contract.ts, which both repos
+             * share, with 45 vectors pinning the edges.
+             */
+            const { sendAmountUsd, destinationCurrency, destinationKind } = req.body as QuoteRequestBody;
 
             const quote = await createQuote({
                 userId: user.id,
-                sendAmountUsd: sendAmountUsd.trim(),
+                sendAmountUsd,
                 destinationCurrency,
-                destinationKind: destinationKind as DestinationKind,
+                destinationKind,
             });
 
             return res.status(200).json({ success: true, quote });
@@ -197,14 +184,12 @@ class PayoutController {
     async confirm(req: Request & Record<string, any>, res: Response) {
         const { user } = req;
         try {
-            const { quoteId, beneficiaryId, paymentDetailId, cryptoCurrencyId, narration } = req.body ?? {};
-
-            if (!quoteId || !beneficiaryId || !paymentDetailId || !cryptoCurrencyId) {
-                return res.status(400).json({
-                    success: false,
-                    msg: 'quoteId, beneficiaryId, paymentDetailId, and cryptoCurrencyId are required',
-                });
-            }
+            // Validated by validateBody(ConfirmRequest). strictObject there
+            // is what refuses an `amount` or an `fxQuoteId` in this body —
+            // the quote is the only source of truth for what was agreed, so
+            // a second opinion in the payload is an error and not noise.
+            const { quoteId, beneficiaryId, paymentDetailId, cryptoCurrencyId, narration } =
+                req.body as ConfirmRequestBody;
 
             const result = await confirmPayout({
                 userId: user.id,
@@ -218,7 +203,9 @@ class PayoutController {
                 // rather than inferred: a user may hold both USDC and USDT,
                 // and choosing for them is choosing which balance to drain.
                 sourceCurrencyId: cryptoCurrencyId,
-                narration: typeof narration === 'string' ? narration.slice(0, 120) : undefined,
+                // Already trimmed, stripped of control characters and
+                // length-checked by the contract.
+                narration,
             });
 
             /**
