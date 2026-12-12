@@ -149,9 +149,31 @@ void (async () => {
             console.log('Verified as NOT from Kora. The signing key here differs from the server\'s —');
             console.log('check KORA_WEBHOOK_SECRET and KORA_SECRET_KEY on both sides.');
         } else if (/FAILED/.test(text)) {
-            console.log('Signature passed, the delivery could not be recorded.');
-            console.log('Most likely the KoraWebhookEvent migration has not run. Check the server log');
-            console.log('for [KORA WEBHOOK — NOT RECORDED].');
+            /**
+             * FAILED has FOUR sources, and this used to name only one of
+             * them — "the migration has not run" — which is a guess
+             * presented as a diagnosis. A live run returned FAILED from the
+             * fourth and the stated cause was wrong, so the next several
+             * hours went into Prisma, which was never involved.
+             *
+             * Each one logs a distinct line. Print them all and let the log
+             * say which.
+             */
+            console.log('Signature passed. Something after it failed — FAILED has four sources,');
+            console.log('each with its own log line. Grep the server log for these, in order:');
+            console.log('');
+            console.log('  [KORA WEBHOOK — HANDLER THREW]        the handler threw: cause is on that line');
+            console.log('  Cannot verify Kora webhooks           no signing key in the SERVER process');
+            console.log('  Could not record a Kora webhook       Prisma refused the insert (code is on the line)');
+            console.log('  [KORA WEBHOOK — MANUAL REPLAY NEEDED] recorded, but the queue add failed');
+            console.log('');
+            console.log('  tail -40 logs/error.log');
+            console.log('  grep -nE "KORA WEBHOOK|Cannot verify Kora|Could not record a Kora" \\');
+            console.log('    ~/.pm2/logs/vyre-backend-out.log | tail');
+            console.log('');
+            console.log('NOTE: config/logger prints message and stack only, so anything logged as a');
+            console.log('second argument is dropped. If a line appears with no reason on it, that is');
+            console.log('the logger, not the absence of a cause.');
         } else if (/IGNORED/.test(text)) {
             console.log('✓ Signature verified, delivery claimed, no transfer matched — which is');
             console.log('  exactly right for a self-test reference. The handler works.');
