@@ -416,12 +416,38 @@ class PayoutController {
 
         try {
             const outcome = await handleKoraPayoutWebhook(req.body, signature);
-            logger.info('Kora payout webhook', { outcome });
+            logger.info(`Kora payout webhook outcome=${outcome}`);
             return res.status(200).json({ received: true, outcome });
         } catch (error: any) {
-            // handleKoraPayoutWebhook is written not to throw. If it ever
-            // does, the answer is still 200 — see point 3.
-            logger.error('Kora webhook handler threw, which it should not:', error);
+            /**
+             * handleKoraPayoutWebhook is written not to throw. If it ever
+             * does, the answer is still 200 — see point 3.
+             *
+             * ⚠ THE REASON MUST BE IN THE MESSAGE STRING.
+             *
+             * This was `logger.error('…threw, which it should not:', error)`,
+             * and config/logger's printf renders `message` and `stack` only —
+             * a second argument is dropped on the floor. So the one branch
+             * that means "something unforeseen happened" logged a sentence
+             * with no reason attached, and the three stage-specific lines
+             * inside the handler never appear because none of them is
+             * reached. A live delivery returned FAILED with both logs/error.log
+             * and the pm2 output completely silent, and it cost several rounds
+             * of guessing from the outside.
+             *
+             * src/payouts/core/log.ts exists for exactly this reason: clog
+             * flattens metadata into the message. Interpolating by hand here
+             * keeps this controller on config/logger like its neighbours
+             * while still saying what happened.
+             */
+            const detail = error instanceof Error
+                ? `${error.name}: ${error.message}`
+                : String(error);
+            logger.error(
+                `[KORA WEBHOOK — HANDLER THREW] ${detail}`
+                + (error?.code ? ` code=${error.code}` : '')
+                + (error instanceof Error && error.stack ? `\n${error.stack}` : ''),
+            );
             return res.status(200).json({ received: true, outcome: 'FAILED' });
         }
     }
