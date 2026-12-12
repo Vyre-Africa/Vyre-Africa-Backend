@@ -342,15 +342,34 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
 
     /**
      * PROVIDER_UNAUTHORIZED carries its own guidance, because the code
-     * cannot say which of two causes applies and the IP is the one the
-     * reader can check in ten seconds.
+     * cannot tell which of two causes applies.
+     *
+     * ── It no longer ranks them, and that is deliberate ──────────────
+     *
+     * This message used to say "check the IP first". It has now pointed the
+     * wrong way twice, in opposite directions:
+     *
+     *   · once the cause WAS a rotated laptop IP, and it was diagnosed as
+     *     an account permission problem — an email went to Kora that should
+     *     not have been sent
+     *   · once the IP was re-whitelisted and the 401 persisted, and the
+     *     advice sent the reader back to re-check an address they had just
+     *     added
+     *
+     * So the message names both causes and the one TEST that separates
+     * them, rather than guessing at an order. The test works because
+     * disburse is known to be IP-gated and its validation runs after auth:
+     * a deliberately malformed disburse payload returns 422 if the address
+     * is allowed and 401 if it is not, without moving money.
      */
     const advice =
         code === 'PROVIDER_UNAUTHORIZED'
-            ? ' Check the calling IP against the provider whitelist first — ' +
-              'a rotated address produces this, and it has been mistaken for an ' +
-              'account permission problem before. If the IP is current, the ' +
-              'account may not be enabled for this operation.'
+            ? ' Two causes produce this and the message does not distinguish them: ' +
+              'the calling IP is not whitelisted, or the account is not enabled for ' +
+              'this operation. To tell them apart without moving money, send a ' +
+              'deliberately malformed disburse payload (scripts/kora-payout-probe.ts ' +
+              '--schema): a 422 means the IP is allowed on money-moving endpoints, so ' +
+              'the cause is entitlement; a 401 means the IP.'
             : '';
 
     throw new PayoutError(

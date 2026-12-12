@@ -42,6 +42,8 @@ import { requireKycTier } from '../middleware/requireKycTier';
 import recipientParseController from '../controllers/recipientParse.controller';
 import { parseRateLimiter, useRedisForRateLimit } from '../middleware/parseRateLimiter';
 import payoutCurrenciesController from '../controllers/payoutCurrencies.controller';
+import payoutController from '../payouts/http/payout.controller';
+import { transferLimiter, readLimiter, revealLimiter } from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
     putPushToStartToken,
@@ -114,6 +116,27 @@ router.post(
 router.post(
   '/webhook/nuvion', 
   nuvionController.nuvionWebhook)
+
+// ── Kora payout webhooks ──────────────────────────────────────────────
+//
+// No requireAuthWithCORS(), no authMiddleware, no limiter. All three
+// deliberate:
+//
+//   UNAUTHENTICATED  Kora's documentation requires the URL to be
+//                    unauthenticated and publicly reachable. The HMAC
+//                    signature IS the authentication, and it is verified
+//                    before the body is read.
+//   NO LIMITER       a 429 is a non-200, and Kora retries non-200s
+//                    periodically for 72 hours. A limiter here multiplies
+//                    load rather than shedding it.
+//
+// ⚠️ NOT in the express.raw() list in app.ts. Kora signs an HMAC over
+// JSON.stringify(body.data), so the body must be PARSED before it can be
+// verified — this route needs the global express.json(), which it gets by
+// not being listed there.
+router.post(
+  '/webhook/kora',
+  payoutController.koraWebhook)
 ;
 
 router.post(
@@ -827,6 +850,7 @@ registerCardRoutes(router, {
     authMiddleware,
     requireTransactionPin,
     requireKycTier: requireKycTier(1),           // also a factory — called
+    revealLimiter,                               // silences the boot warning
 });
 
 router.post(
@@ -882,6 +906,60 @@ router.post(
   requireAuthWithCORS(),
   authMiddleware, 
   nuvionController.getPayoutQuote
+);
+
+
+// ══ Kora payouts. These replace /payouts/nuvion/*. ════════════════════
+//
+// ORDER MATTERS, for the reason the comment above
+// /payouts/nuvion/supported-currencies already records: Express matches
+// top-down, so a GET /payouts/:id declared first swallows
+// /payouts/supported-currencies, getStatus finds no such payout, and a
+// registered route 404s while looking registered. Specific paths first.
+//
+// Keep the /payouts/nuvion/* routes alive until a Kora payout has settled
+// end to end, then delete them with the rest of Nuvion.
+
+router.post(
+  '/payouts/quote',
+  requireAuthWithCORS(),
+  authMiddleware,
+  transferLimiter,
+  payoutController.getQuote
+);
+
+// The ONLY route here that moves money, and the only one with the PIN.
+router.post(
+  '/payouts/confirm',
+  requireAuthWithCORS(),
+  authMiddleware,
+  requireTransactionPin,
+  transferLimiter,
+  payoutController.confirm
+);
+
+router.get(
+  '/payouts/supported-currencies',
+  requireAuthWithCORS(),
+  authMiddleware,
+  readLimiter,
+  payoutController.getSupportedCurrencies
+);
+
+router.get(
+  '/payouts',
+  requireAuthWithCORS(),
+  authMiddleware,
+  readLimiter,
+  payoutController.list
+);
+
+router.get(
+  '/payouts/:id',
+  requireAuthWithCORS(),
+  authMiddleware,
+  readLimiter,
+  payoutController.getStatus
 );
 
 

@@ -17,6 +17,8 @@ import { syncRampOrders } from '../services/rampOrderSync.service';
 // implementation moved to treasuryReplenishment.service.ts and is re-exported
 // from there, so this import needs no change.
 import { processNuvionPayoutJob, handleTreasuryReplenishment } from '../services/nuvionpayout.service';
+import { PAYOUT_JOB, processPayoutJob } from '../payouts/service/payout.service';
+import { SETTLE_JOB, settleKoraPayoutEvent } from '../payouts/service/payoutWebhook.service';
 // NEW — steps 5 and 6 of the replenishment, plus the sweeper that covers all of it.
 import { handleTreasuryConversion, sweepTreasury } from '../services/treasuryConversion.service';
 // NEW — checked once at boot so a wrong treasury map entry is caught on deploy
@@ -116,6 +118,24 @@ export function startGeneralWorker() {
 
                     case 'Nuvion_Payout_Process':
                         return await processNuvionPayoutJob(job.data);
+
+                    // ── Kora payouts ──────────────────────────────────
+                    //
+                    // `return await`, matching the Nuvion cases, and for the
+                    // reason stated below them: a thrown error must reach
+                    // BullMQ or a genuinely retryable failure never retries.
+                    //
+                    // BOTH cases are required. With the webhook live and
+                    // SETTLE_JOB unhandled, a delivery verifies, claims its
+                    // event id, and queues a job nothing handles — and
+                    // because the id is claimed, Kora's retry is
+                    // deduplicated and the work never happens. The payout
+                    // sits PROCESSING with the customer's funds held.
+                    case PAYOUT_JOB:                // 'Kora_Payout_Process'
+                        return await processPayoutJob(job.data);
+
+                    case SETTLE_JOB:                // 'Kora_Payout_Settle'
+                        return await settleKoraPayoutEvent(job.data);
 
                     // ── Treasury replenishment, steps 4 to 6 ──
                     // A thrown error must reach BullMQ: that is how a genuinely
