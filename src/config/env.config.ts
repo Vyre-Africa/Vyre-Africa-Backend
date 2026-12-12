@@ -25,37 +25,6 @@ const config = {
     NUVION_WEBHOOK_SECRET: process.env.NUVION_WEBHOOK_SECRET || '',
     NUVION_ENTITY_ID: process.env.NUVION_ENTITY_ID || '',
 
-    // ── Kora ──────────────────────────────────────────────────────────
-    //
-    // TWO KEYS, and they are not interchangeable — measured, repeatedly:
-    //   secret  money, balances, conversions, disburse
-    //   public  every /api/v1/misc/* endpoint (bank lists, operators,
-    //           payout countries). The secret key answers those with 401
-    //           "Invalid authentication token".
-    // The secret key is also the WEBHOOK signing key: Kora's signature is
-    // an HMAC-SHA256 over JSON.stringify(body.data) using it.
-    //
-    // These were missing until now, which is why the payouts module did
-    // not compile: the probe SCRIPTS read process.env directly (so the
-    // live probes worked), while client.ts and webhook.ts read them from
-    // this object, where they did not exist.
-    KORA_BASE_URL: process.env.KORA_BASE_URL || '',
-    KORA_SECRET_KEY: process.env.KORA_SECRET_KEY || '',
-    KORA_PUBLIC_KEY: process.env.KORA_PUBLIC_KEY || '',
-
-    // ── Payout routing ────────────────────────────────────────────────
-    //
-    // PAYOUT_DISABLED turns corridors OFF only — it can never enable one
-    // that the config table does not already route, so a typo here cannot
-    // open a corridor by accident.
-    //   PAYOUT_DISABLED=KES,GHS
-    //
-    // PAYOUT_ROUTE_OVERRIDES reassigns a live corridor to another
-    // provider without a deploy. Per-kind beats per-currency beats table.
-    //   PAYOUT_ROUTE_OVERRIDES=NGN:bank=kora,KES=yellowcard
-    PAYOUT_DISABLED: process.env.PAYOUT_DISABLED || '',
-    PAYOUT_ROUTE_OVERRIDES: process.env.PAYOUT_ROUTE_OVERRIDES || '',
-
     CONTRO_ENV: process.env.CONTRO_ENV || 'sandbox',
     CONTRO_API_KEY: process.env.CONTRO_API_KEY || '',
     CONTRO_WEBHOOK_SECRET: process.env.CONTRO_WEBHOOK_SECRET || '',

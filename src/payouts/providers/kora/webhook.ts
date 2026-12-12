@@ -58,7 +58,19 @@ export const KORA_SIGNATURE_HEADER = 'x-korapay-signature';
  * Read per call, a missing key throws where it can be reported.
  */
 function signingKey(): string {
-    return (config.KORA_SECRET_KEY || '').trim();
+    /**
+     * KORA_WEBHOOK_SECRET first, falling back to the API secret key.
+     *
+     * Not a guess — exactly what cards/providers/kora/events.ts:187 already
+     * does, and consistency matters here more than my own reading of the
+     * docs. Kora's webhook documentation says the signature is an HMAC over
+     * the `data` object using "your secret key", which is why the fallback
+     * is the right default. But if someone sets KORA_WEBHOOK_SECRET because
+     * the card webhooks need it, a payout handler that ignored it would
+     * verify with a different key than the card handler and reject every
+     * delivery, with the two halves of the same integration disagreeing.
+     */
+    return (config.kora.KORA_WEBHOOK_SECRET || config.kora.KORA_SECRET_KEY || '').trim();
 }
 
 /* ═══════════════════════════════════════════════════════════════════════

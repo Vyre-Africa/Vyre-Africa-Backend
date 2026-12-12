@@ -55,10 +55,10 @@ import { toDisbursePayload, toFeeString, toPayoutStatus } from './mapper';
  * that was fine.
  */
 const BASE =
-    (config.KORA_BASE_URL || '').trim() || 'https://api.korapay.com/merchant';
+    (config.kora.KORA_BASE_URL || '').trim() || 'https://api.korapay.com/merchant';
 
-const SECRET = (config.KORA_SECRET_KEY || '').trim();
-const PUBLIC = (config.KORA_PUBLIC_KEY || '').trim();
+const SECRET = (config.kora.KORA_SECRET_KEY || '').trim();
+const PUBLIC = (config.kora.KORA_PUBLIC_KEY || '').trim();
 
 /** Tolerates a key that already carries the scheme. */
 function bearer(raw: string): string {

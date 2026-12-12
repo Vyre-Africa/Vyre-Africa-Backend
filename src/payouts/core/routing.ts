@@ -165,8 +165,8 @@ function parseRouteOverrides(raw: string): { routes: Map<string, ProviderName>; 
 
 function env(): Overrides {
     if (!overrides) {
-        const d = parseDisabled((config.PAYOUT_DISABLED || '').trim());
-        const r = parseRouteOverrides((config.PAYOUT_ROUTE_OVERRIDES || '').trim());
+        const d = parseDisabled((config.payout.PAYOUT_DISABLED || '').trim());
+        const r = parseRouteOverrides((config.payout.PAYOUT_ROUTE_OVERRIDES || '').trim());
         overrides = {
             disabled: d.disabled,
             routes: r.routes,

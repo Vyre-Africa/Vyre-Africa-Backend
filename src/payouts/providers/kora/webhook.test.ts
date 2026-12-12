@@ -73,8 +73,11 @@ function throws(fn: () => unknown, match: RegExp, msg: string): void {
  * makes that possible. A real KORA_SECRET_KEY in the environment is used as
  * it is, so this never overwrites a developer's working setup.
  */
-const SECRET = (config.KORA_SECRET_KEY || '').trim() || 'sk_test_harness_key';
-(config as { KORA_SECRET_KEY?: string }).KORA_SECRET_KEY = SECRET;
+const SECRET =
+    (config.kora.KORA_WEBHOOK_SECRET || config.kora.KORA_SECRET_KEY || '').trim()
+    || 'sk_test_harness_key';
+config.kora.KORA_SECRET_KEY = SECRET;
+config.kora.KORA_WEBHOOK_SECRET = SECRET;
 
 /**
  * Kora's own algorithm, written out independently from the implementation.
