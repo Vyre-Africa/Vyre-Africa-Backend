@@ -104,6 +104,19 @@ function fail(message: string): never {
     process.exit(1);
 }
 
+/** Decimal places in a numeric string. */
+function decimalPlaces(value: string): number {
+    const dot = value.indexOf('.');
+    return dot === -1 ? 0 : value.length - dot - 1;
+}
+
+/** Half-up to `places`, as a string. For comparing, never for money. */
+function round(value: string, places: number): string {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return value;
+    return n.toFixed(places);
+}
+
 function describe(e: unknown): string {
     if (e instanceof PayoutError) {
         const detail = e.meta.detail ? ` — ${e.meta.detail}` : '';
@@ -552,12 +565,42 @@ async function main(): Promise<void> {
     if (result.message) line(`  message          ${result.message}`);
     line();
 
-    if (result.rate && quote.rate && result.rate !== quote.rate) {
-        line(`  ⚠ The rate APPLIED (${result.rate}) differs from the rate QUOTED`);
-        line(`    (${quote.rate}). That matters: it means the quote is indicative`);
-        line('    rather than binding, and a customer cannot be shown a rate and');
-        line('    held to it without Vyre absorbing the difference in its margin.');
-        line();
+    if (result.rate && quote.rate) {
+        /**
+         * ── Compare at the SHORTER precision, not as strings ──────────
+         *
+         * An earlier version compared the two rates with !== and announced
+         * that the quote was "indicative rather than binding" on the first
+         * real conversion. It was wrong: quoted 1482.398062 and applied
+         * 1482.3981 are the same rate, the second reported to four decimal
+         * places.
+         *
+         * That false alarm pointed at a real design decision — whether the
+         * margin has to absorb rate drift between quote and execution — so
+         * getting it wrong would have led to building for a risk that is
+         * not there.
+         */
+        const places = Math.min(decimalPlaces(result.rate), decimalPlaces(quote.rate));
+        const same = round(result.rate, places) === round(quote.rate, places);
+
+        if (same) {
+            line(`  Rate honoured: quoted ${quote.rate}, applied ${result.rate}`);
+            line(`  (identical at ${places} dp — the shorter of the two).`);
+            line();
+            line('    So the quote is BINDING. A customer can be shown a rate and');
+            line('    held to it, and the margin covers Vyre\'s spread rather than');
+            line('    rate drift between quote and execution.');
+            line();
+        } else {
+            line(`  ⚠ The rate APPLIED (${result.rate}) genuinely differs from the`);
+            line(`    rate QUOTED (${quote.rate}) — not a precision artefact; they`);
+            line(`    disagree at ${places} dp.`);
+            line();
+            line('    That means the quote is indicative rather than binding, and a');
+            line('    customer cannot be shown a rate and held to it without Vyre');
+            line('    absorbing the difference in its margin.');
+            line();
+        }
     }
 
     /* ── The measurement that decides the architecture ───────────────── */

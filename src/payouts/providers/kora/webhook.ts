@@ -45,7 +45,21 @@ import { PayoutError } from '../../core/errors';
 /** The header Kora signs with. */
 export const KORA_SIGNATURE_HEADER = 'x-korapay-signature';
 
-const SECRET = (config.kora.KORA_SECRET_KEY || '').trim();
+/**
+ * The signing key, read at CALL time rather than at import.
+ *
+ * It was `const SECRET = ...` at module scope, which has two problems. The
+ * small one is that the value freezes at first import, so nothing can change
+ * it afterwards — a test cannot supply one, and a config reload would not be
+ * seen. The real one is that a module-scope read makes the failure silent and
+ * early: the module captures `''` if the env var was not set at boot, and
+ * every webhook from then on is rejected by a module that looks fine.
+ *
+ * Read per call, a missing key throws where it can be reported.
+ */
+function signingKey(): string {
+    return (config.KORA_SECRET_KEY || '').trim();
+}
 
 /* ═══════════════════════════════════════════════════════════════════════
    Verification
@@ -65,6 +79,7 @@ const SECRET = (config.kora.KORA_SECRET_KEY || '').trim();
  * unset is how a payout queue stops moving with nothing to show why.
  */
 export function verifyKoraWebhook(body: unknown, signature: string | undefined): boolean {
+    const SECRET = signingKey();
     if (!SECRET) {
         throw new PayoutError('PROVIDER_CREDENTIALS', 'Cannot verify Kora webhooks.', {
             detail: 'KORA_SECRET_KEY is not set, and it is the webhook signing key as well as the API key.',

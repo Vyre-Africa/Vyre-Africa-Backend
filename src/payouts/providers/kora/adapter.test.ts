@@ -312,10 +312,21 @@ check('canConvert implies all three conversion methods exist', () => {
     }
 });
 
-check('verifiesWebhooks is false until the scheme is known', () => {
-    // False keeps the handler failing closed. Flipping this to true is the
-    // last step of implementing verification, never the first.
-    ok(koraPayoutProvider.capabilities.verifiesWebhooks === false, 'verifiesWebhooks should be false');
+check('verifiesWebhooks is true, and verifyWebhook exists', () => {
+    // Flipped once Kora documented the scheme: header x-korapay-signature,
+    // HMAC SHA256 over the `data` object with the secret key.
+    //
+    // The second assertion is the one that matters. The flag's whole job is
+    // to let a caller skip a runtime check, so a true flag with no method
+    // behind it is worse than a false one — which is exactly how
+    // `quoteConversion!` shipped against an adapter that did not implement
+    // it. webhook.test.ts covers what the method actually does.
+    const c = koraPayoutProvider.capabilities;
+    ok(c.verifiesWebhooks === true, 'verifiesWebhooks should be true now the scheme is known');
+    ok(
+        !c.verifiesWebhooks || typeof koraPayoutProvider.verifyWebhook === 'function',
+        'verifiesWebhooks is claimed but verifyWebhook is not implemented',
+    );
 });
 
 check('resolveAccount and listBanks exist when claimed', () => {

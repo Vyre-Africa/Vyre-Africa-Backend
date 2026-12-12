@@ -10,3 +10,10 @@ my-migrations/.DS_Store)
 build
 prisma/seed.ts
 prisma/seed.js
+
+# Runtime logs. Tracked until now, which put 1.5 MB of production log into a
+# public repository. Nothing credential-shaped was in it at the time, but an
+# unhandled axios dump in this project did once print a provider secret key
+# to a terminal — and whatever the last exception captured is what gets
+# committed next.
+logs/

@@ -97,3 +97,28 @@ export const otpLimiter = rateLimit({
         });
     }
 });
+
+// Revealing a card number.
+//
+// Its own limiter rather than a shared one, because what is being limited is
+// not request volume but EXPOSURE. Unlimited, POST /cards/:id/reveal is a
+// card-enumeration oracle for anyone holding a session — which is why
+// cards.routes.ts warns at every boot when deps.revealLimiter is absent.
+//
+// Five in fifteen minutes is far more than a person ever needs to look at
+// their own card, and far less than a script wants.
+export const revealLimiter = rateLimit({
+    store: new RedisStore({
+        // @ts-ignore
+        client: redis,
+        prefix: 'rl:reveal:',
+    }),
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        success: false,
+        message: 'Too many card detail requests. Please wait before trying again.'
+    }
+});
