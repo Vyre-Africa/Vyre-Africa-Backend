@@ -173,9 +173,36 @@ export async function handleKoraPayoutWebhook(
         error: null,
     });
 
-    if (!claimed) {
+    if (claimed === 'duplicate') {
         clog.info('Kora webhook already handled', { eventId });
         return 'DUPLICATE';
+    }
+
+    if (claimed === 'error') {
+        /**
+         * NOT a duplicate, and the distinction is the whole reason record()
+         * returns three states instead of a boolean.
+         *
+         * It used to return false for both a unique violation and any other
+         * database failure, and this branch mapped false to DUPLICATE with
+         * the log line "already handled". So a MISSING KoraWebhookEvent
+         * TABLE — the state of this repo until the migration runs — made
+         * every delivery look like a retry of something already dealt with.
+         * The payout stayed PROCESSING with the customer's funds held, and
+         * the log pointed whoever investigated in exactly the wrong
+         * direction.
+         *
+         * Nothing was claimed here, so a Kora retry can still land. That is
+         * why this is the one failure path worth being noisy about: the
+         * delivery is recoverable, but only if somebody notices.
+         */
+        clog.error('[KORA WEBHOOK — NOT RECORDED] Could not claim this delivery', {
+            eventId,
+            reference: event.reference,
+            outcome: event.outcome,
+            hint: 'Has the KoraWebhookEvent migration run? Nothing was claimed, so Kora\'s retry can still land.',
+        });
+        return 'FAILED';
     }
 
     /* ── 4. Queue ────────────────────────────────────────────────────── */
@@ -387,7 +414,7 @@ interface RecordInput {
  * a create, which two concurrent deliveries of the same retry both pass.
  * P2002 is Prisma's code for a unique constraint failure.
  */
-async function record(input: RecordInput): Promise<boolean> {
+async function record(input: RecordInput): Promise<'claimed' | 'duplicate' | 'error'> {
     try {
         await prisma.koraWebhookEvent.create({
             data: {
@@ -399,16 +426,18 @@ async function record(input: RecordInput): Promise<boolean> {
                 error: input.error,
             },
         });
-        return true;
+        return 'claimed';
     } catch (error) {
-        if ((error as { code?: string })?.code === 'P2002') return false;
-        // Anything else is a real database problem. Logged, and treated as
-        // "not claimed" so the delivery is not silently swallowed.
+        // P2002 is Prisma's unique-constraint code, and the ONLY thing that
+        // means "seen before". Everything else is a database problem and
+        // must not be reported as a duplicate.
+        if ((error as { code?: string })?.code === 'P2002') return 'duplicate';
         clog.error('Could not record a Kora webhook delivery', {
             eventId: input.eventId,
+            code: (error as { code?: string })?.code,
             error: (error as Error).message,
         });
-        return false;
+        return 'error';
     }
 }
 
