@@ -11,5 +11,29 @@
         "skipLibCheck": true,
         "jsx": "react-jsx"
     },
-    "exclude": ["node_modules","prisma.config.ts"]
+    "exclude": [
+        "node_modules",
+        "prisma.config.ts",
+
+        // Tests and contract checks are EXCLUDED FROM THE BUILD.
+        //
+        // There is no "include", so this was otherwise **/* — which compiled
+        // all 15 test and check files into build/ and, because postinstall
+        // runs tsc, meant ANY error in ANY test file failed `npm install`
+        // outright. That is exactly what happened on the VM: two test files
+        // differing only in casing (Client.test.ts beside client.test.ts, a
+        // leftover from hand-copying files) produced TS1149 and took the
+        // whole install down with them.
+        //
+        // forceConsistentCasingInFileNames is on, which is why that is an
+        // error rather than TypeScript silently picking one of the two — and
+        // it should stay on.
+        //
+        // A test can no longer break a deploy, and test code stops shipping
+        // to production. They are still type-checked where it counts:
+        // ts-node compiles an explicitly named entry file regardless of
+        // exclude, so `npx ts-node src/**/*.test.ts` checks it as before.
+        "**/*.test.ts",
+        "**/*.check.ts"
+    ]
 }
