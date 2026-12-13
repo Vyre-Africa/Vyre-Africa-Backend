@@ -35,6 +35,7 @@
 // outcome; it tells a person. That distinction is the whole point of it.
 
 import prisma from '../../config/prisma.client';
+import config from '../../config/env.config';
 import { ulid } from 'ulid';
 import virtualAccountService from '../../services/virtualAccount.service';
 import notificationService from '../../services/notification.service';
@@ -839,10 +840,27 @@ function recipientName(
  * the same env var, so there is one answer to "where does provider mail go".
  */
 function payoutCustomerEmail(): string {
-    const template = process.env.VYRE_PLACEHOLDER_EMAIL?.trim();
+    // Via config, not process.env — every other setting in this module reads
+    // config.*, and a direct process.env read is invisible to anyone auditing
+    // what this service needs to run.
+    const template = config.payout.VYRE_PLACEHOLDER_EMAIL?.trim();
+
+    /**
+     * Now a safety net rather than the expected path.
+     *
+     * env.config defaults this to payouts+{id}@vyre.africa via `|| default`,
+     * so an unset OR empty value both yield the default. The only way to
+     * reach this branch is a whitespace-only value ("   "), which is truthy
+     * for `||` and empty after trim.
+     *
+     * Kept anyway: that is a real way to misconfigure a service, an empty
+     * customer.email would be rejected by Kora regardless, and failing with a
+     * sentence that names the variable beats a provider 422 on a field nobody
+     * will connect back to configuration.
+     */
     if (!template) {
         throw new PayoutError('INVALID_REQUEST', 'Payouts are not fully configured.', {
-            detail: 'VYRE_PLACEHOLDER_EMAIL is not set, and Kora requires customer.email on disburse.',
+            detail: 'VYRE_PLACEHOLDER_EMAIL is set to an empty value, and Kora requires customer.email on disburse.',
         });
     }
     return template.replace('{id}', 'payout');

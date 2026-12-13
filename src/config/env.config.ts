@@ -150,14 +150,50 @@ const config = {
         PAYOUT_DISABLED: process.env.PAYOUT_DISABLED || '',
         PAYOUT_ROUTE_OVERRIDES: process.env.PAYOUT_ROUTE_OVERRIDES || '',
         /**
-         * The smallest transfer accepted, in USD. Default $20.00.
+         * The smallest transfer accepted, in USD.
          *
          * Overridable so a dev environment can test with real money without
-         * $20 a go. It is CLAMPED in pricing.config — it cannot be set below
-         * what Kora will actually convert, because every payout converts and
-         * Kora refuses an amount at or below USD 2.
+         * $20 a go. It is CLAMPED in pricing.config to Kora's conversion
+         * floor, which is $1.00 — measured 13 Dec, 1.00 returns a rate and
+         * 0.99 is refused. (This comment said "at or below USD 2" for a day,
+         * from a figure the live API does not reproduce.)
+         *
+         * ⚠ The default is $1.00, which means the FEE is 200% of the transfer
+         * at the minimum: VYRE_PAYOUT_FEE.minUsd is $2.00, so sending $1
+         * costs $3.00. That is fine for testing and indefensible as a
+         * customer-facing floor. The two numbers have to move together.
          */
         MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '1.00',
+
+        /**
+         * The email address put on a provider's payout payload.
+         *
+         * Kora requires customer.email on disburse and Nuvion requires a
+         * recipient email, and this is VYRE'S address, deliberately — never
+         * the recipient's. A guessed john.smith@gmail.com can be a real
+         * stranger's inbox receiving another person's payment notifications.
+         * One variable so there is a single answer to "where does provider
+         * mail go".
+         *
+         * `{id}` is substituted per caller: the Nuvion path inserts the
+         * beneficiary id for uniqueness, the Kora payout path inserts the
+         * literal "payout". Both land in one mailbox via plus-addressing.
+         *
+         * The default is a ROLE ADDRESS ON A DOMAIN WE CONTROL — the only
+         * kind safe to default to here. Never wrong, survives staff changes,
+         * and not anyone's personal inbox.
+         *
+         * ⚠ DO NOT DROP THIS ENTRY. payout.service.ts reads
+         * config.payout.VYRE_PLACEHOLDER_EMAIL, and config.payout is an
+         * object literal — removing this is a TS2339 that fails `postinstall`
+         * tsc and therefore the whole Cloud Build. It was lost once in a
+         * merge resolution and caught only by typecheck.
+         *
+         * ⚠ vyre.africa must actually accept mail at this address, and its MX
+         * must support plus-addressing, or provider notifications bounce.
+         */
+        VYRE_PLACEHOLDER_EMAIL:
+            process.env.VYRE_PLACEHOLDER_EMAIL || 'payouts+{id}@vyre.africa',
     },
 
     providers: {
