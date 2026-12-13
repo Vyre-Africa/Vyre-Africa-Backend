@@ -97,12 +97,28 @@ function fail(res: Response, error: any, where: string) {
     if (error instanceof PayoutError) {
         const status = error.meta?.httpStatus ?? STATUS[error.code] ?? 500;
 
-        logger.warn(`${where} refused`, {
-            code: error.code,
-            status,
-            detail: error.meta?.detail,
-            retryable: isRetryable(error.code),
-        });
+        /**
+         * ⚠ EVERYTHING WORTH READING GOES IN THE MESSAGE STRING.
+         *
+         * config/logger's printf renders `message` and `stack` only, so a
+         * second argument is silently dropped. This used to pass code,
+         * status and detail as metadata, which meant a refused payout logged
+         * the bare words "POST /payouts/quote refused" — the error code and
+         * the detail, the two things that say WHY, both discarded.
+         *
+         * That cost hours on the Kora webhook, where the same mistake in the
+         * catch block below made a failure unreadable. Interpolating is ugly
+         * and it works.
+         *
+         * `detail` still never goes over the wire — it names internal state
+         * (which key is missing, what the provider returned). Log only.
+         */
+        logger.warn(
+            `${where} refused code=${error.code} status=${status}`
+            + ` retryable=${isRetryable(error.code)}`
+            + ` msg=${error.message}`
+            + (error.meta?.detail ? ` detail=${error.meta.detail}` : ''),
+        );
 
         return res.status(status).json({
             success: false,
@@ -112,7 +128,14 @@ function fail(res: Response, error: any, where: string) {
         });
     }
 
-    logger.error(`${where} threw:`, error);
+    // Same rule — the reason belongs in the message, not in an argument the
+    // formatter throws away.
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    logger.error(
+        `${where} threw: ${detail}`
+        + (error?.code ? ` code=${error.code}` : '')
+        + (error instanceof Error && error.stack ? `\n${error.stack}` : ''),
+    );
     return res.status(500).json({ success: false, msg: 'Internal Server Error' });
 }
 
