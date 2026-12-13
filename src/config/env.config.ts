@@ -158,41 +158,7 @@ const config = {
          * 0.99 is refused. (This comment said "at or below USD 2" for a day,
          * from a figure the live API does not reproduce.)
          */
-        MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '20.00',
-
-        /**
-         * The email address put on a provider's payout payload.
-         *
-         * Kora requires customer.email on disburse and Nuvion requires a
-         * recipient email, and this is VYRE'S address, deliberately — never
-         * the recipient's. A guessed john.smith@gmail.com can be a real
-         * stranger's inbox receiving another person's payment notifications.
-         * One variable so there is a single answer to "where does provider
-         * mail go".
-         *
-         * `{id}` is substituted per caller: the Nuvion path inserts the
-         * beneficiary id for uniqueness, the Kora payout path inserts the
-         * literal "payout".
-         *
-         * The default is a ROLE ADDRESS ON A DOMAIN WE CONTROL. That is the
-         * only kind of value safe to default to here: it is never wrong, it
-         * survives staff changes, and it is not anyone's personal inbox. A
-         * personal address was considered and rejected — provider mail about
-         * customer payouts should not sit behind one person's account.
-         *
-         * The trade accepted by having a default at all: a new environment
-         * that forgets this variable now sends quietly to payouts@ instead of
-         * refusing. Before this, unset meant payouts failed with "Payouts are
-         * not fully configured" — which is exactly what happened on the first
-         * live attempt, in the worker, after the hold was placed. Mailing a
-         * controlled address beats failing a payout after taking the money.
-         *
-         * ⚠ The domain must actually accept mail at this address, or the
-         * provider's notifications bounce. Plus-addressing (payouts+x@) has
-         * to be supported by whatever serves MX for vyre.africa.
-         */
-        VYRE_PLACEHOLDER_EMAIL:
-            process.env.VYRE_PLACEHOLDER_EMAIL || 'payouts+{id}@vyre.africa',
+        MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '1.00',
     },
 
     providers: {
