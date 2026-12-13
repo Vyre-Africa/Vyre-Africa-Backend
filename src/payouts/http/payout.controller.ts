@@ -95,14 +95,44 @@ const STATUS: Record<PayoutErrorCode, number> = {
  */
 function fail(res: Response, error: any, where: string) {
     if (error instanceof PayoutError) {
-        const status = error.meta?.httpStatus ?? STATUS[error.code] ?? 500;
+        /**
+         * The STATUS[] table WINS for the PROVIDER_* family.
+         *
+         * Every PROVIDER_* code is mapped to 503 above on purpose, and that
+         * mapping must not be overridable: a provider's own status is
+         * meaningless as our answer, and one specific value is harmful. The
+         * Kora client used to pass Kora's status as meta.httpStatus, so a
+         * Kora 401 was answered as HTTP 401 — and the mobile client turns any
+         * 401 into AUTH_ERROR and tells the user their session expired. It
+         * had not; our egress IP was not on Kora's allowlist. The customer
+         * was signed out for our infrastructure problem.
+         */
+        const status = error.code.startsWith('PROVIDER_')
+            ? (STATUS[error.code] ?? 503)
+            : (error.meta?.httpStatus ?? STATUS[error.code] ?? 500);
 
-        logger.warn(`${where} refused`, {
-            code: error.code,
-            status,
-            detail: error.meta?.detail,
-            retryable: isRetryable(error.code),
-        });
+        /**
+         * ⚠ EVERYTHING WORTH READING GOES IN THE MESSAGE STRING.
+         *
+         * config/logger's printf renders `message` and `stack` only, so a
+         * second argument is silently dropped. This used to pass code,
+         * status and detail as metadata, which meant a refused payout logged
+         * the bare words "POST /payouts/quote refused" — the error code and
+         * the detail, the two things that say WHY, both discarded.
+         *
+         * That cost hours on the Kora webhook, where the same mistake in the
+         * catch block below made a failure unreadable. Interpolating is ugly
+         * and it works.
+         *
+         * `detail` still never goes over the wire — it names internal state
+         * (which key is missing, what the provider returned). Log only.
+         */
+        logger.warn(
+            `${where} refused code=${error.code} status=${status}`
+            + ` retryable=${isRetryable(error.code)}`
+            + ` msg=${error.message}`
+            + (error.meta?.detail ? ` detail=${error.meta.detail}` : ''),
+        );
 
         return res.status(status).json({
             success: false,
@@ -112,7 +142,14 @@ function fail(res: Response, error: any, where: string) {
         });
     }
 
-    logger.error(`${where} threw:`, error);
+    // Same rule — the reason belongs in the message, not in an argument the
+    // formatter throws away.
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+    logger.error(
+        `${where} threw: ${detail}`
+        + (error?.code ? ` code=${error.code}` : '')
+        + (error instanceof Error && error.stack ? `\n${error.stack}` : ''),
+    );
     return res.status(500).json({ success: false, msg: 'Internal Server Error' });
 }
 

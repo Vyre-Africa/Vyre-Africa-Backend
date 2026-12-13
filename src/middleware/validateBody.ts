@@ -46,14 +46,15 @@ export function validateBody(schema: z.ZodType) {
              * person's details — the issue paths say which field was wrong
              * without saying what was in it.
              */
-            logger.warn('Request body rejected by schema', {
-                path: req.originalUrl,
-                issues: result.error.issues.map((i) => ({
-                    at: i.path.join('.'),
-                    code: i.code,
-                    message: i.message,
-                })),
-            });
+            const issues = result.error.issues
+                .map((i) => `${i.path.join('.') || '(root)'}:${i.code}:${i.message}`)
+                .join(' | ');
+
+            // In the message string on purpose: config/logger renders
+            // `message` and `stack` only, so an object passed as a second
+            // argument is dropped. This logged the sentence and lost every
+            // issue — which is the whole diagnostic value of the line.
+            logger.warn(`Request body rejected by schema ${req.originalUrl} :: ${issues}`);
 
             return res.status(400).json({ success: false, msg: firstProblem(result.error) });
         }
