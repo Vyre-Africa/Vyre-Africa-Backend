@@ -297,13 +297,32 @@ function seedFor(rail: string): RailFeeEstimate {
  * The estimate in force for a rail. Synchronous by design — the payout path
  * calls it inline.
  *
- * `amount` matters only for a rail measured as proportional, where the fee
- * is a share of what is being sent rather than a constant.
+ * ⚠ PRIORS ONLY. This deliberately does NOT read the cache or the RailFee
+ * table. Pricing is a pure function of the constants at the top of this file.
+ *
+ * Why: the quote path is served by whichever process answers HTTP, and on
+ * Cloud Run `railFee.findMany` times out with (EAUTHTIMEOUT) — so the cache
+ * was empty there and the same corridor priced differently depending on which
+ * box took the request. A fee a customer is shown must not depend on that.
+ *
+ * It costs nothing in accuracy: seedFor() prefers RAIL_SEED_USD, which holds
+ * the per-rail figures that WERE measured (nip 0.04 from a real ₦53.75
+ * settlement, rtc 0.63, ke_eft 3.54). The $3.54-on-NGN problem was never this
+ * value — it was the AFRICAN_BANK family fallback firing when the cache was
+ * empty and RAIL_SEED_USD did not yet exist.
+ *
+ * `amount` still matters for a rail priced proportionally. No prior is
+ * MEASURED_PERCENT today, so that branch is inert — kept so a proportional
+ * seed works the day one is added, rather than silently charging a flat fee.
+ *
+ * To go back to learned fees: restore `cache.get(rail) ?? seedFor(rail)`
+ * below AND call loadRailFees() at boot. Both, or it reads an empty cache —
+ * which is the bug this file carried for months.
  */
 export function railFeeFor(rail: string | null | undefined, amount?: number): RailFeeEstimate {
     if (!rail) return { rail: 'default', usd: UNKNOWN_RAIL_USD, mode: 'UNKNOWN', observations: 0 };
 
-    const hit = cache.get(rail) ?? seedFor(rail);
+    const hit = seedFor(rail);
 
     if (hit.mode === 'MEASURED_PERCENT' && hit.percentage && amount && amount > 0) {
         // Never below the smallest fee ever seen on this rail — a percentage
@@ -315,9 +334,18 @@ export function railFeeFor(rail: string | null | undefined, amount?: number): Ra
     return hit;
 }
 
-/** Everything known, for an ops endpoint or a review of what is being charged. */
+/**
+ * What is actually being charged, for an ops endpoint or a price review.
+ *
+ * Reads the same priors railFeeFor() does, NOT the cache. It used to dump the
+ * cache, which now returns [] and would read as "no fees configured" while
+ * real fees were being charged from the constants.
+ */
 export function dumpRailFees(): RailFeeEstimate[] {
-    return [...cache.values()].sort((a, b) => a.rail.localeCompare(b.rail));
+    const rails = new Set([...Object.keys(RAIL_SEED_USD), ...Object.keys(FAMILY_OF)]);
+    return [...rails]
+        .map((rail) => seedFor(rail))
+        .sort((a, b) => a.rail.localeCompare(b.rail));
 }
 
 // ── Writing ─────────────────────────────────────────────────────────────
