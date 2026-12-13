@@ -16,15 +16,45 @@
 // with.
 
 /**
- * Kora refuses a conversion at or below this. MEASURED, not chosen:
- * "You can only convert an amount above USD 2".
+ * The smallest amount Kora will convert. MEASURED 13 Dec, USD→NGN:
  *
- * It bites in a way worth naming. A payout whose pot is short by 50 Naira
- * needs about $0.03 of conversion, and Kora will not do it — so a tiny
- * shortfall forces a conversion 60× its size. That is the real reason the
+ *     0.50   422  "One or more fields are invalid"
+ *     0.99   422  "One or more fields are invalid"
+ *     1      200  rate returned          <- inclusive floor
+ *     1.00   200  rate returned
+ *
+ * ⚠ THIS WAS WRONG UNTIL 13 Dec. It read '2.01', on a recorded message of
+ * "You can only convert an amount above USD 2" that this probe could not
+ * reproduce — the live API accepts exactly 1.00. The stale figure was then
+ * used to tell someone that a $1 payout was impossible and to clamp
+ * MIN_SEND_AMOUNT_USD at $2.01, blocking amounts Kora accepts. A remembered
+ * provider limit is not a measured one; re-probe before trusting this.
+ *
+ * It still bites at the small end. A payout whose pot is short by 50 Naira
+ * needs about $0.03 of conversion and Kora will not do it, so a tiny
+ * shortfall forces a conversion ~30× its size. That is the real reason the
  * buffer below exists: not efficiency, but that the alternative is refusal.
  */
-export const KORA_MIN_CONVERSION_USD = '2.01';
+export const KORA_MIN_CONVERSION_USD = '1.00';
+
+/**
+ * The largest amount Kora will convert in one call. MEASURED 13 Dec:
+ *
+ *     9999    200  rate returned
+ *     10000   200  rate returned         <- inclusive ceiling
+ *     10001   400  AA027 "You can only convert an amount between USD 1 and USD 10000"
+ *     1000000 400  AA027  (same)
+ *
+ * Note the two ends fail DIFFERENTLY: under the floor is a 422 field
+ * validation, over the ceiling is a 400 with Kora's own code AA027. Anything
+ * classifying provider errors by status alone will read them as unrelated.
+ *
+ * ⚠ NOTHING ENFORCED THIS BEFORE 13 Dec. A payout above $10,000 passed our
+ * quote, held the customer's funds, and then failed at conversion inside the
+ * worker — funds frozen for a limit we knew about and never checked. The
+ * quote path now refuses it up front, before any hold.
+ */
+export const KORA_MAX_CONVERSION_USD = '10000.00';
 
 /**
  * Convert this much more than the shortfall, as a fraction.

@@ -24,6 +24,7 @@ import {
     railForCorridor,
     vyreFeeUsd,
 } from '../config/pricing.config';
+import { KORA_MAX_CONVERSION_USD } from '../config/treasury.config';
 import { dCmp, dDiv, isDecimal } from '../core/decimal';
 import { PayoutError } from '../core/errors';
 import clog from '../core/log';
@@ -61,14 +62,43 @@ export async function createQuote(input: CreateQuoteInput): Promise<PayoutQuoteV
         /**
          * Checked here rather than at the provider.
          *
-         * Kora refuses a conversion at or below USD 2 anyway, but our own
-         * floor is higher and for a different reason: at $2 the fee is 100%
-         * of the transfer. Refusing locally also saves a round trip on an
-         * amount we were never going to accept.
+         * Kora accepts from USD 1.00 (measured 13 Dec), but our own floor is
+         * higher and for a different reason: at $1 the fee is $2, which is
+         * 200% of the transfer. Refusing locally also saves a round trip on
+         * an amount we were never going to accept.
          */
         throw new PayoutError('INVALID_REQUEST', `The smallest transfer is $${MIN_SEND_AMOUNT_USD}.`, {
             detail: `Below MIN_SEND_AMOUNT_USD. Our fee floor is $${VYRE_PAYOUT_FEE.minUsd}.`,
         });
+    }
+
+    if (dCmp(sendAmountUsd, KORA_MAX_CONVERSION_USD) > 0) {
+        /**
+         * ⚠ REFUSED BEFORE THE HOLD, which is the entire point.
+         *
+         * Kora converts at most USD 10,000 in one call — measured 13 Dec,
+         * 10000 returns a rate and 10001 returns 400 AA027 "You can only
+         * convert an amount between USD 1 and USD 10000".
+         *
+         * Nothing checked this until now. A larger payout passed the quote,
+         * the customer's funds were frozen on confirm, and the conversion
+         * then failed inside the worker — money locked up for a provider
+         * limit we had written down and never enforced. Checking it at quote
+         * time costs nothing and means the customer is told before anything
+         * is held.
+         *
+         * This is a PROVIDER limit, not a product one, so it is not in
+         * pricing.config and it is not the corridor ceiling checked at step
+         * 4. That ceiling is in the destination currency and can only be
+         * applied after the rate is known; this one is in USD and must be
+         * applied before the rate is requested, because requesting it is
+         * what fails.
+         */
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            `The largest transfer is $${KORA_MAX_CONVERSION_USD}. Please send a smaller amount.`,
+            { detail: `sendAmountUsd ${sendAmountUsd} > KORA_MAX_CONVERSION_USD ${KORA_MAX_CONVERSION_USD}` },
+        );
     }
 
     /* ── 2. Is this corridor live ────────────────────────────────────── */
@@ -116,10 +146,32 @@ export async function createQuote(input: CreateQuoteInput): Promise<PayoutQuoteV
         );
     }
 
+    /**
+     * ── The reference must stay SHORT ────────────────────────────────
+     *
+     * This was `vyre-quote-${userId}-${Date.now()}`. With a 32-character
+     * Clerk user id that is 57 characters, and Kora answers 400 "invalid
+     * request data" — no field named, no code, nothing to go on. MEASURED
+     * 13 Dec: 31 and 50 characters are accepted, 57 is refused. Every quote
+     * from the app failed this way while the same call from a script
+     * succeeded, because the script used a shorter id.
+     *
+     * The user id is not needed here. Kora documents this field as "a string
+     * to reference this user... a customer ID, a session ID, or similar", so
+     * it is for OUR reconciliation — and a quote moves no money, so there is
+     * nothing to reconcile against. Putting a customer identifier in a
+     * provider-visible field bought nothing and cost the length budget.
+     *
+     * The timestamp plus six random characters is unique enough for a
+     * non-mutating call and is 30 characters, inside the proven-safe bound
+     * by a wide margin.
+     */
+    const quoteReference = `vyre-q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
     const rateQuote = await provider.quoteConversion(
         { amount: sendAmountUsd, currency: 'USD' },
         destinationCurrency,
-        { reference: `vyre-quote-${userId}-${Date.now()}` },
+        { reference: quoteReference },
     );
 
     const recipientAmount = rateQuote.to.amount;
