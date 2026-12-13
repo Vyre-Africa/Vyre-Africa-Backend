@@ -488,7 +488,7 @@ async function main(): Promise<void> {
         line();
         line(`      code        ${err.code}`);
         line(`      message     ${err.message}`);
-        if (err.meta?.httpStatus) line(`      http        ${err.meta.httpStatus}`);
+        if (err.meta?.providerStatus) line(`      kora http   ${err.meta.providerStatus}`);
         if (err.meta?.detail) line(`      detail      ${err.meta.detail}`);
         line();
 

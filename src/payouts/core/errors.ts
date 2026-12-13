@@ -101,7 +101,23 @@ export type PayoutErrorCode =
     | 'PROVIDER_UNAVAILABLE';
 
 export interface PayoutErrorMeta {
+    /**
+     * OUR response status, where a thrower needs to force one. Rarely set.
+     *
+     * Do NOT put a provider's status here — that is `providerStatus`. The
+     * controller honours this field over the STATUS[] table, so a provider's
+     * code placed here becomes the answer we give the client. A Kora 401 got
+     * here once and was returned as HTTP 401, which the mobile client reads as
+     * a dead session: the user was told to sign in again because our egress IP
+     * was not on Kora's allowlist.
+     */
     httpStatus?: number;
+
+    /**
+     * The status the PROVIDER returned. Diagnostic only — never our answer.
+     */
+    providerStatus?: number;
+
     /** Flattened per-field validation detail, where the provider gave any. */
     detail?: string;
 }
