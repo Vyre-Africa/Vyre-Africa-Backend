@@ -149,6 +149,15 @@ const config = {
     payout:{
         PAYOUT_DISABLED: process.env.PAYOUT_DISABLED || '',
         PAYOUT_ROUTE_OVERRIDES: process.env.PAYOUT_ROUTE_OVERRIDES || '',
+        /**
+         * The smallest transfer accepted, in USD. Default $20.00.
+         *
+         * Overridable so a dev environment can test with real money without
+         * $20 a go. It is CLAMPED in pricing.config — it cannot be set below
+         * what Kora will actually convert, because every payout converts and
+         * Kora refuses an amount at or below USD 2.
+         */
+        MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '20.00',
     },
 
     providers: {
