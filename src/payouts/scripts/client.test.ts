@@ -37,10 +37,29 @@ t('CREDENTIALS no retry',       isRetryable('PROVIDER_CREDENTIALS'), false);
 t('INSUFFICIENT_FLOAT no retry',isRetryable('INSUFFICIENT_FLOAT'), false);
 t('UNAUTHORIZED no retry',      isRetryable('PROVIDER_UNAUTHORIZED'), false);
 
+// httpStatus is OUR status, and forcing one is legitimate for a code that is
+// not in the PROVIDER_* family.
 const e = new PayoutError('INVALID_REQUEST', 'nope', { httpStatus: 422, detail: 'amount: required' });
 t('error carries code',   e.code, 'INVALID_REQUEST');
-t('error carries status', e.meta.httpStatus, 422);
+t('error carries our status', e.meta.httpStatus, 422);
 t('error is an Error',    e instanceof Error, true);
+
+/**
+ * providerStatus is the provider's status and must stay separate from ours.
+ *
+ * The Kora client used to put Kora's status in httpStatus, and the controller
+ * honours httpStatus over the STATUS[] table — so a Kora 401 was answered to
+ * the app as HTTP 401, which the mobile client reads as a dead session. The
+ * user was told to sign in again because our egress IP was not whitelisted.
+ * These two fields staying distinct is what prevents that.
+ */
+const p = new PayoutError('PROVIDER_UNAUTHORIZED', 'temporarily unavailable', {
+    providerStatus: 401,
+    detail: 'IP not whitelisted, or account not entitled',
+});
+t('provider status recorded',      p.meta.providerStatus, 401);
+t('provider status is NOT ours',   p.meta.httpStatus, undefined);
+t('provider code not retryable',   isRetryable('PROVIDER_UNAUTHORIZED'), false);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

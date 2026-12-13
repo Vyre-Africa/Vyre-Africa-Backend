@@ -95,7 +95,21 @@ const STATUS: Record<PayoutErrorCode, number> = {
  */
 function fail(res: Response, error: any, where: string) {
     if (error instanceof PayoutError) {
-        const status = error.meta?.httpStatus ?? STATUS[error.code] ?? 500;
+        /**
+         * The STATUS[] table WINS for the PROVIDER_* family.
+         *
+         * Every PROVIDER_* code is mapped to 503 above on purpose, and that
+         * mapping must not be overridable: a provider's own status is
+         * meaningless as our answer, and one specific value is harmful. The
+         * Kora client used to pass Kora's status as meta.httpStatus, so a
+         * Kora 401 was answered as HTTP 401 — and the mobile client turns any
+         * 401 into AUTH_ERROR and tells the user their session expired. It
+         * had not; our egress IP was not on Kora's allowlist. The customer
+         * was signed out for our infrastructure problem.
+         */
+        const status = error.code.startsWith('PROVIDER_')
+            ? (STATUS[error.code] ?? 503)
+            : (error.meta?.httpStatus ?? STATUS[error.code] ?? 500);
 
         /**
          * ⚠ EVERYTHING WORTH READING GOES IN THE MESSAGE STRING.

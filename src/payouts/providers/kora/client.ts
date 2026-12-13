@@ -361,10 +361,20 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
      * disburse is known to be IP-gated and its validation runs after auth:
      * a deliberately malformed disburse payload returns 422 if the address
      * is allowed and 401 if it is not, without moving money.
+     *
+     * ⚠ THIS GUIDANCE IS FOR US, AND IT GOES IN `detail`.
+     *
+     * It used to be appended to the PayoutError's MESSAGE, which the
+     * controller returns to the client as `msg`. So a mobile user tapping
+     * "Send" was shown Kora's "You are not authorized to access this
+     * resource" — which reads as though THEY are not authorized — followed
+     * by an instruction to run scripts/kora-payout-probe.ts. Internal tool
+     * names and infrastructure reasoning, on a phone screen, for a problem
+     * no customer can act on.
      */
     const advice =
         code === 'PROVIDER_UNAUTHORIZED'
-            ? ' Two causes produce this and the message does not distinguish them: ' +
+            ? 'Two causes produce this and the message does not distinguish them: ' +
               'the calling IP is not whitelisted, or the account is not enabled for ' +
               'this operation. To tell them apart without moving money, send a ' +
               'deliberately malformed disburse payload (scripts/kora-payout-probe.ts ' +
@@ -372,11 +382,37 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
               'the cause is entitlement; a 401 means the IP.'
             : '';
 
-    throw new PayoutError(
-        code,
-        (message || 'The payout provider rejected the request.') + advice,
-        { httpStatus: status, detail },
-    );
+    /**
+     * The customer sentence for the PROVIDER_* family is OURS, not Kora's.
+     *
+     * Every PROVIDER_* code means our side is misconfigured or the provider
+     * is refusing us — never anything the person sending money did. Passing
+     * the provider's wording through blames them for our problem, and in the
+     * 401 case it does so in the most alarming way available.
+     */
+    const isOurs = code.startsWith('PROVIDER_');
+    const customerMsg = isOurs
+        ? 'This payout route is temporarily unavailable. Nothing has been taken from your balance — please try again shortly.'
+        : (message || 'The payout provider rejected the request.');
+
+    throw new PayoutError(code, customerMsg, {
+        /**
+         * `providerStatus`, NOT `httpStatus`.
+         *
+         * This was `httpStatus: status`, and payout.controller does
+         * `error.meta?.httpStatus ?? STATUS[error.code]` — so KORA's status
+         * became OUR status. A Kora 401 was answered to the app as HTTP 401,
+         * the mobile client turns any 401 into AUTH_ERROR, and the user was
+         * told their session had expired and bounced to sign-in. Their
+         * session was fine; our egress IP was not on Kora's allowlist.
+         *
+         * STATUS[] in the controller maps every PROVIDER_* code to 503 on
+         * purpose — "a customer cannot fix a missing API key". That mapping
+         * was being silently overridden by this one field.
+         */
+        providerStatus: status,
+        detail: [detail, advice].filter(Boolean).join(' '),
+    });
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
