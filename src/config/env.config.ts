@@ -153,11 +153,33 @@ const config = {
          * The smallest transfer accepted, in USD. Default $20.00.
          *
          * Overridable so a dev environment can test with real money without
-         * $20 a go. It is CLAMPED in pricing.config — it cannot be set below
-         * what Kora will actually convert, because every payout converts and
-         * Kora refuses an amount at or below USD 2.
+         * $20 a go. It is CLAMPED in pricing.config to Kora's conversion
+         * floor, which is $1.00 — measured 13 Dec, 1.00 returns a rate and
+         * 0.99 is refused. (This comment said "at or below USD 2" for a day,
+         * from a figure the live API does not reproduce.)
          */
         MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '20.00',
+
+        /**
+         * The email address put on a provider's payout payload.
+         *
+         * Kora requires customer.email on disburse and Nuvion requires a
+         * recipient email, and this is VYRE'S address, deliberately — never
+         * the recipient's. A guessed john.smith@gmail.com can be a real
+         * stranger's inbox receiving another person's payment notifications.
+         * One variable so there is a single answer to "where does provider
+         * mail go".
+         *
+         * `{id}` is substituted per caller: the Nuvion path inserts the
+         * beneficiary id for uniqueness, the Kora payout path inserts the
+         * literal "payout".
+         *
+         * ⚠ NO DEFAULT, on purpose. An invented fallback would send real
+         * payment mail somewhere nobody chose. Unset means payouts refuse
+         * with "Payouts are not fully configured." — which is what happened
+         * on the first live attempt, after the hold, in the worker.
+         */
+        VYRE_PLACEHOLDER_EMAIL: process.env.VYRE_PLACEHOLDER_EMAIL || '',
     },
 
     providers: {

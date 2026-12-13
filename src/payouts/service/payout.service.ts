@@ -35,6 +35,7 @@
 // outcome; it tells a person. That distinction is the whole point of it.
 
 import prisma from '../../config/prisma.client';
+import config from '../../config/env.config';
 import { ulid } from 'ulid';
 import virtualAccountService from '../../services/virtualAccount.service';
 import notificationService from '../../services/notification.service';
@@ -839,7 +840,10 @@ function recipientName(
  * the same env var, so there is one answer to "where does provider mail go".
  */
 function payoutCustomerEmail(): string {
-    const template = process.env.VYRE_PLACEHOLDER_EMAIL?.trim();
+    // Via config, not process.env — every other setting in this module reads
+    // config.*, and a direct process.env read is invisible to anyone auditing
+    // what this service needs to run.
+    const template = config.payout.VYRE_PLACEHOLDER_EMAIL?.trim();
     if (!template) {
         throw new PayoutError('INVALID_REQUEST', 'Payouts are not fully configured.', {
             detail: 'VYRE_PLACEHOLDER_EMAIL is not set, and Kora requires customer.email on disburse.',
