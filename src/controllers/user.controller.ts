@@ -1431,8 +1431,10 @@ class UserController {
 
     async verifyAccountDetail(req: Request & Record<string, any>, res: Response) {
         const { bankId, bankCode, accountNumber } = req.body;
-        const user = req.user;
-    
+        // `const user = req.user` was declared here and never read. It was also
+        // always undefined, because this route's auth middleware was commented
+        // out — the unused variable was the only trace of that.
+
         if (!bankId && !bankCode) {
             return res.status(400).json({ msg: 'bankId or bankCode is required', success: false });
         }

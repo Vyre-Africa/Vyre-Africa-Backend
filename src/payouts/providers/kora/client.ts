@@ -145,6 +145,55 @@ function renderDetail(detail: unknown): string {
 }
 
 /**
+ * What we SENT, with everything identifying removed.
+ *
+ * ⚠ ALLOW-LIST, never a deny-list. A new field added to a request body must
+ * be invisible here until someone decides it is safe, because the bodies on
+ * this client include recipient account numbers and phone numbers. Those must
+ * never reach a log: a payout body names a real person who is not our
+ * customer, and `detail` from a 422 is already careful about the same thing.
+ *
+ * Why this exists: Kora answered a conversion rate call with 400 "invalid
+ * request data" and no field detail, and the log recorded the operation, the
+ * path and the status — but not one byte of what we had sent. Diagnosing it
+ * meant replaying hand-built bodies against the live API and guessing which
+ * field differed. The currencies and the amount are not sensitive and they
+ * are exactly what a validation error is about.
+ *
+ * `reference` is reduced to its length. It is ours, not the recipient's, but
+ * the quote path embeds a user id in it, and a length is all a
+ * too-long-reference failure needs.
+ */
+const LOG_SAFE_KEYS = ['from_currency', 'to_currency', 'currency', 'amount', 'type'] as const;
+
+export function safeRequestSummary(body: unknown): string {
+    if (!body || typeof body !== 'object') return 'none';
+
+    const src = body as Record<string, unknown>;
+    const parts: string[] = [];
+
+    for (const key of LOG_SAFE_KEYS) {
+        if (src[key] === undefined) continue;
+        // The runtime type is only interesting for `amount`: a number where a
+        // decimal string belongs is a real and otherwise invisible bug, and
+        // JSON.stringify renders "20" and 20 almost identically in a log.
+        const suffix = key === 'amount' ? ` (${typeof src[key]})` : '';
+        parts.push(`${key}=${JSON.stringify(src[key])}${suffix}`);
+    }
+
+    if (typeof src.reference === 'string') {
+        parts.push(`referenceLength=${src.reference.length}`);
+    }
+
+    const withheld = Object.keys(src).filter(
+        (k) => k !== 'reference' && !(LOG_SAFE_KEYS as readonly string[]).includes(k),
+    );
+    if (withheld.length) parts.push(`withheld=[${withheld.join(',')}]`);
+
+    return parts.join(' ') || 'none';
+}
+
+/**
  * Flattens a 422's per-field detail into one readable line.
  *
  * Kora's 422 carries a constant top-level message — "One or more fields are
@@ -323,6 +372,8 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
         return body?.data as T;
     }
 
+    /* falls through to the failure path below */
+
     const code = classify(status, message);
     const detail = status === 422 ? fieldErrors(body?.data) : '';
 
@@ -338,6 +389,8 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
         code,
         message,
         detail,
+        // What we actually sent, PII removed. See safeRequestSummary.
+        sent: safeRequestSummary(req.body),
     });
 
     /**

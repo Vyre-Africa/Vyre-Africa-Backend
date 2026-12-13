@@ -106,6 +106,45 @@ export const readLimiter = rateLimit({
     legacyHeaders: false,
 });
 
+/**
+ * Account-name resolution. Tighter than readLimiter on purpose.
+ *
+ * ⚠ This is not an ordinary read. Resolving an account number returns the
+ * REAL NAME of a person who is not our customer and never agreed to anything.
+ * We proved how indiscriminate it is by accident: a made-up ten-digit number
+ * used as a test resolved to a real Nigerian account holder, full name
+ * returned, looking entirely legitimate.
+ *
+ * So the endpoint is a name-disclosure oracle over every account in the
+ * country, and readLimiter's 100/minute is 144,000 lookups a day per caller.
+ * 20/minute is well above what a real payout needs — a handful of lookups
+ * before sending money — and far below what enumeration needs.
+ *
+ * It matches the limit already placed on /transfers/parse-recipient, which
+ * is throttled for the same shape of reason.
+ *
+ * Keyed per user, falling back to the IPv6-safe subnet key. The limiter is
+ * the second line: the first is that this route requires authentication at
+ * all, which it did not until scan-to-pay made us look at it.
+ */
+export const resolveLimiter = rateLimit({
+    store: store('rl:resolve:'),
+    windowMs: 60 * 1000,
+    max: 20,
+    keyGenerator: (req: Request & { user?: any }) => {
+        return req.user?.id || ipKeyGenerator(req.ip ?? '');
+    },
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (req, res) => {
+        res.status(429).json({
+            success: false,
+            msg: 'Too many account lookups. Please wait a moment and try again.',
+            retryAfter: res.getHeader('Retry-After'),
+        });
+    },
+});
+
 // OTP/SMS routes (very strict)
 export const otpLimiter = rateLimit({
     store: store('rl:otp:'),
