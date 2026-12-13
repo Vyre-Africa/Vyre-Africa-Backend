@@ -174,12 +174,25 @@ const config = {
          * beneficiary id for uniqueness, the Kora payout path inserts the
          * literal "payout".
          *
-         * ⚠ NO DEFAULT, on purpose. An invented fallback would send real
-         * payment mail somewhere nobody chose. Unset means payouts refuse
-         * with "Payouts are not fully configured." — which is what happened
-         * on the first live attempt, after the hold, in the worker.
+         * The default is a ROLE ADDRESS ON A DOMAIN WE CONTROL. That is the
+         * only kind of value safe to default to here: it is never wrong, it
+         * survives staff changes, and it is not anyone's personal inbox. A
+         * personal address was considered and rejected — provider mail about
+         * customer payouts should not sit behind one person's account.
+         *
+         * The trade accepted by having a default at all: a new environment
+         * that forgets this variable now sends quietly to payouts@ instead of
+         * refusing. Before this, unset meant payouts failed with "Payouts are
+         * not fully configured" — which is exactly what happened on the first
+         * live attempt, in the worker, after the hold was placed. Mailing a
+         * controlled address beats failing a payout after taking the money.
+         *
+         * ⚠ The domain must actually accept mail at this address, or the
+         * provider's notifications bounce. Plus-addressing (payouts+x@) has
+         * to be supported by whatever serves MX for vyre.africa.
          */
-        VYRE_PLACEHOLDER_EMAIL: process.env.VYRE_PLACEHOLDER_EMAIL || '',
+        VYRE_PLACEHOLDER_EMAIL:
+            process.env.VYRE_PLACEHOLDER_EMAIL || 'payouts+{id}@vyre.africa',
     },
 
     providers: {
