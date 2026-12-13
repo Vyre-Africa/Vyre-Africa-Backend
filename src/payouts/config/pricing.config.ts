@@ -12,6 +12,9 @@
 // and a thin fee is the same mistake as writing an uncovered option.
 
 import { dAdd, dCmp, dDiv, dMax, dMin, dMul } from '../core/decimal';
+import config from '../../config/env.config';
+import logger from '../../config/logger';
+import { KORA_MIN_CONVERSION_USD } from './treasury.config';
 import type { DestinationKind } from '../core/port';
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -115,7 +118,50 @@ export const RATE_MARGIN_BPS = 0;
  * tied to the fee curve: the minimum transfer and the minimum fee have to be
  * set together or the smallest allowed transfer is absurd.
  */
-export const MIN_SEND_AMOUNT_USD = '20.00';
+/**
+ * ── Overridable, and clamped ─────────────────────────────────────────
+ *
+ * MIN_SEND_AMOUNT_USD in the environment lowers this so a dev environment can
+ * be tested with real money without $20 a go. Production leaves it unset and
+ * gets $20.00.
+ *
+ * It CANNOT be set below what Kora will convert. Every payout converts
+ * USD→local, and Kora refuses an amount at or below USD 2 — so $1 is not a
+ * smaller minimum, it is a payout that fails after the customer's funds are
+ * already held. An env var that produces that is worse than no env var, so a
+ * value below the conversion floor is clamped up and logged rather than
+ * honoured.
+ *
+ * What the clamp does NOT fix is the fee. At $2.01 the fee is still $2.00
+ * (VYRE_PAYOUT_FEE.minUsd), so the customer pays $4.01 to send $2.01 — 99.5%.
+ * That is tolerable for a test you are running against your own wallet and
+ * indefensible as a product. Lowering this below about $20 for real customers
+ * means lowering minUsd in the same change, which is the warning the comment
+ * above already carries.
+ */
+function resolveMinSend(): string {
+    const configured = (config.payout.MIN_SEND_AMOUNT_USD || '').trim();
+
+    if (!/^\d{1,12}(\.\d{1,6})?$/.test(configured) || Number(configured) <= 0) {
+        logger.warn(
+            `MIN_SEND_AMOUNT_USD is not a positive decimal ("${configured}"); using 20.00`,
+        );
+        return '20.00';
+    }
+
+    if (dCmp(configured, KORA_MIN_CONVERSION_USD) < 0) {
+        logger.warn(
+            `MIN_SEND_AMOUNT_USD=${configured} is below Kora's conversion floor `
+            + `(${KORA_MIN_CONVERSION_USD}); clamped to ${KORA_MIN_CONVERSION_USD}. `
+            + 'Kora refuses any conversion at or below USD 2, and every payout converts.',
+        );
+        return KORA_MIN_CONVERSION_USD;
+    }
+
+    return configured;
+}
+
+export const MIN_SEND_AMOUNT_USD = resolveMinSend();
 
 /* ═══════════════════════════════════════════════════════════════════════
    How long a quote lives

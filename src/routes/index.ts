@@ -45,7 +45,7 @@ import payoutCurrenciesController from '../controllers/payoutCurrencies.controll
 import payoutController from '../payouts/http/payout.controller';
 import { validateBody } from '../middleware/validateBody';
 import { ConfirmRequest, QuoteRequest } from '../payouts/contract/payout.contract';
-import { transferLimiter, readLimiter, revealLimiter } from '../middleware/rateLimiter';
+import { transferLimiter, readLimiter, revealLimiter, resolveLimiter } from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
     putPushToStartToken,
@@ -599,10 +599,28 @@ router.get(
   userController.getCurrencyBanks,
 );
 
+/**
+ * Resolve an account number to its holder's name.
+ *
+ * ⚠ AUTH IS NOT OPTIONAL HERE. These two lines were commented out, which left
+ * an unauthenticated endpoint on a public host that turns any ten-digit number
+ * into a real person's name. We found out how indiscriminate it is by
+ * accident: a made-up number used as a test resolved to a real Nigerian
+ * account holder.
+ *
+ * Safe to enable — the mobile client already declares this route `auth: true`
+ * and sends a Bearer token (lib/vyre/routes.ts), and the handler declares
+ * `const user = req.user` without ever using it, so nothing downstream
+ * depended on running unauthenticated.
+ *
+ * resolveLimiter rather than readLimiter: 20/minute, not 100. See the note on
+ * the limiter for why this is not an ordinary read.
+ */
 router.post(
   '/user/verify-account-detail',
-  //  requireAuthWithCORS(),
-  // authMiddleware,
+  requireAuthWithCORS(),
+  authMiddleware,
+  resolveLimiter,
   userValidator.verifyAccountDetail(),
   middleware.handleValidationError,
   userController.verifyAccountDetail
