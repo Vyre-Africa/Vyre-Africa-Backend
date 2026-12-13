@@ -147,9 +147,9 @@ function resolveMinSend(): string {
 
     if (!/^\d{1,12}(\.\d{1,6})?$/.test(configured) || Number(configured) <= 0) {
         logger.warn(
-            `MIN_SEND_AMOUNT_USD is not a positive decimal ("${configured}"); using 20.00`,
+            `MIN_SEND_AMOUNT_USD is not a positive decimal ("${configured}"); using 1.00`,
         );
-        return '20.00';
+        return '1.00';
     }
 
     if (dCmp(configured, KORA_MIN_CONVERSION_USD) < 0) {

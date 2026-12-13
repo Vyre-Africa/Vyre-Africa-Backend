@@ -157,7 +157,7 @@ const config = {
          * what Kora will actually convert, because every payout converts and
          * Kora refuses an amount at or below USD 2.
          */
-        MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '20.00',
+        MIN_SEND_AMOUNT_USD: process.env.MIN_SEND_AMOUNT_USD || '1.00',
     },
 
     providers: {
