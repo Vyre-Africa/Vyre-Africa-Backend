@@ -38,6 +38,42 @@ import { CURRENCIES, isCurrencyCode } from '../../core/currencies';
 import { koraRequest } from './client';
 
 const RATES_PATH = '/api/v1/conversions/rates';
+
+/**
+ * The longest reference Kora accepts on a conversion. PROVEN-SAFE BOUND, not
+ * the measured maximum.
+ *
+ * MEASURED 13 Dec, USD→NGN rates:
+ *
+ *     31 chars   200  rate returned
+ *     50 chars   200  rate returned
+ *     57 chars   400  "invalid request data"   <- no code, no field named
+ *
+ * The true limit is somewhere in 51..56 and has not been pinned. 50 is used
+ * because it is proven rather than inferred; narrowing it buys nothing, since
+ * every reference we generate is now around 30 characters.
+ *
+ * Worth knowing how this presents: a too-long reference is NOT a field
+ * validation error. Kora answers a bare 400 with no `code` and no per-field
+ * `data`, which is indistinguishable from a malformed body until you compare
+ * a working request side by side.
+ */
+const REFERENCE_MAX_CHARS = 50;
+
+function capReference(reference: string): string {
+    const trimmed = reference.trim();
+    if (trimmed.length <= REFERENCE_MAX_CHARS) return trimmed;
+
+    const capped = trimmed.slice(0, REFERENCE_MAX_CHARS);
+    clog.warn('Conversion reference truncated to Kora\'s accepted length', {
+        from: trimmed.length,
+        to: capped.length,
+        // The reference is ours, not the recipient's — but the quote path has
+        // embedded a user id in it before, so only the length is logged.
+        max: REFERENCE_MAX_CHARS,
+    });
+    return capped;
+}
 const CONVERSIONS_PATH = '/api/v1/conversions';
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -231,8 +267,20 @@ export async function quoteConversion(
              * ID, a session ID, or similar". So it is OURS to choose and is
              * for reconciliation, not idempotency — a rate quote moves no
              * money, so there is nothing to make idempotent.
+             *
+             * ⚠ LENGTH-CAPPED. Kora rejects a long reference with 400
+             * "invalid request data" — no field named, no code, nothing
+             * actionable. MEASURED 13 Dec: 31 and 50 characters accepted,
+             * 57 refused. The quote path sent 57 (a 32-character Clerk user
+             * id inside the string) and every quote from the app failed while
+             * the identical call from a script succeeded.
+             *
+             * Capped here as well as fixed at the caller, so no future caller
+             * can reintroduce it. Truncation is safe: the service uses the
+             * reference Kora ECHOES back, not the one it sent, so a shortened
+             * handle still reconciles.
              */
-            reference: opts.reference ?? `vyre-rate-${Date.now()}`,
+            reference: capReference(opts.reference ?? `vyre-rate-${Date.now()}`),
         },
     });
 

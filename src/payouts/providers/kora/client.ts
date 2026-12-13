@@ -95,6 +95,16 @@ const http: AxiosInstance = axios.create({
 interface Envelope<T> {
     status?: unknown;
     message?: unknown;
+    /**
+     * Kora's own error code, e.g. AA027. MEASURED 13 Dec on a rejected
+     * conversion: {"status":false,"code":"AA027","message":"You can only
+     * convert an amount between USD 1 and USD 10000","data":null}.
+     *
+     * `unknown` like its neighbours — this envelope is read defensively
+     * because every field in it has at some point arrived as a type the
+     * documentation did not promise.
+     */
+    code?: unknown;
     data?: T;
 }
 
@@ -377,6 +387,18 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
     const code = classify(status, message);
     const detail = status === 422 ? fieldErrors(body?.data) : '';
 
+    /**
+     * Kora's OWN error code, e.g. AA027. Logged separately from ours.
+     *
+     * `code` below is Vyre's classification. Kora also returns a stable code
+     * of its own, and it was being discarded — so a log line read
+     * `code=NOT_FOUND_AT_PROVIDER` and nothing else, when Kora had actually
+     * said AA027 "You can only convert an amount between USD 1 and USD 10000".
+     * One field would have identified a provider limit immediately instead of
+     * three rounds of probing.
+     */
+    const koraCode = typeof body?.code === 'string' ? body.code : '';
+
     clog.error('Kora payout request failed', {
         operation: req.operation,
         path: req.path,
@@ -387,6 +409,8 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
         // success in any log that only has the status code.
         envelopeStatus: JSON.stringify(body?.status),
         code,
+        // Kora's own code, which is stable and searchable in their docs.
+        koraCode: koraCode || '(none)',
         message,
         detail,
         // What we actually sent, PII removed. See safeRequestSummary.

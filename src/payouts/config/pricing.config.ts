@@ -125,19 +125,22 @@ export const RATE_MARGIN_BPS = 0;
  * be tested with real money without $20 a go. Production leaves it unset and
  * gets $20.00.
  *
- * It CANNOT be set below what Kora will convert. Every payout converts
- * USD→local, and Kora refuses an amount at or below USD 2 — so $1 is not a
- * smaller minimum, it is a payout that fails after the customer's funds are
- * already held. An env var that produces that is worse than no env var, so a
- * value below the conversion floor is clamped up and logged rather than
- * honoured.
+ * It CANNOT be set below what Kora will convert, because every payout
+ * converts USD→local: a lower value would not be a smaller minimum, it would
+ * be a payout that fails after the customer's funds are already held. So a
+ * value below KORA_MIN_CONVERSION_USD is clamped up and logged.
  *
- * What the clamp does NOT fix is the fee. At $2.01 the fee is still $2.00
- * (VYRE_PAYOUT_FEE.minUsd), so the customer pays $4.01 to send $2.01 — 99.5%.
- * That is tolerable for a test you are running against your own wallet and
- * indefensible as a product. Lowering this below about $20 for real customers
- * means lowering minUsd in the same change, which is the warning the comment
- * above already carries.
+ * That floor is $1.00, MEASURED 13 Dec — 1.00 returns a rate, 0.99 is
+ * refused. It was '2.01' for a day, from a remembered "above USD 2" that the
+ * live API does not reproduce, and that stale figure was used to tell someone
+ * a $1 payout was impossible. $1 works.
+ *
+ * What the clamp does NOT fix is the fee. At $1 the fee is still $2.00
+ * (VYRE_PAYOUT_FEE.minUsd), so the customer pays $3.00 to send $1 — 200%.
+ * That is tolerable for a test against your own wallet and indefensible as a
+ * product. Lowering this below about $20 for real customers means lowering
+ * minUsd in the same change, which is the warning the comment above already
+ * carries.
  */
 function resolveMinSend(): string {
     const configured = (config.payout.MIN_SEND_AMOUNT_USD || '').trim();
@@ -153,7 +156,8 @@ function resolveMinSend(): string {
         logger.warn(
             `MIN_SEND_AMOUNT_USD=${configured} is below Kora's conversion floor `
             + `(${KORA_MIN_CONVERSION_USD}); clamped to ${KORA_MIN_CONVERSION_USD}. `
-            + 'Kora refuses any conversion at or below USD 2, and every payout converts.',
+            + 'Every payout converts USD to the destination currency, and Kora '
+            + 'refuses a conversion below that floor — measured, not assumed.',
         );
         return KORA_MIN_CONVERSION_USD;
     }
