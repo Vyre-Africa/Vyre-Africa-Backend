@@ -38,7 +38,6 @@ import prisma from '../../config/prisma.client';
 import { ulid } from 'ulid';
 import virtualAccountService from '../../services/virtualAccount.service';
 import notificationService from '../../services/notification.service';
-import { recordRailFee } from '../../services/railFee.service';
 import { generalQueue } from '../../workers/general.worker';
 import {
     CONVERSION_BUFFER_FRACTION,
@@ -740,15 +739,19 @@ async function recordSettledFee(
         } as never,
     });
 
-    // Never throws into this path — the money has already moved, and a
-    // bookkeeping problem must not undo a settled payout.
-    await recordRailFee(
-        quote.networkRail,
-        Number(feeUsd),
-        Number(String(quote.sendAmountUsd)),
-        quote.destinationCurrency,
-    );
-
+    /**
+     * The TransferRequest update above IS the fee record now.
+     *
+     * This used to also call recordRailFee() to append an observation that
+     * railFee.service recomputed its estimate from. That loop is gone —
+     * pricing is priors-only, because a per-process cache made the same
+     * corridor quote differently on Cloud Run and on the VM.
+     *
+     * So actualFeeUsd is the only place a real charge is written down, which
+     * makes this line load-bearing: it is the evidence for correcting
+     * RAIL_SEED_USD by hand. Nothing reads it automatically. After a batch of
+     * real payouts, read the column and update the table.
+     */
     clog.info('Settled fee recorded', {
         transferRequestId,
         rail: quote.networkRail,
