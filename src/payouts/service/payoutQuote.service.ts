@@ -146,10 +146,32 @@ export async function createQuote(input: CreateQuoteInput): Promise<PayoutQuoteV
         );
     }
 
+    /**
+     * ── The reference must stay SHORT ────────────────────────────────
+     *
+     * This was `vyre-quote-${userId}-${Date.now()}`. With a 32-character
+     * Clerk user id that is 57 characters, and Kora answers 400 "invalid
+     * request data" — no field named, no code, nothing to go on. MEASURED
+     * 13 Dec: 31 and 50 characters are accepted, 57 is refused. Every quote
+     * from the app failed this way while the same call from a script
+     * succeeded, because the script used a shorter id.
+     *
+     * The user id is not needed here. Kora documents this field as "a string
+     * to reference this user... a customer ID, a session ID, or similar", so
+     * it is for OUR reconciliation — and a quote moves no money, so there is
+     * nothing to reconcile against. Putting a customer identifier in a
+     * provider-visible field bought nothing and cost the length budget.
+     *
+     * The timestamp plus six random characters is unique enough for a
+     * non-mutating call and is 30 characters, inside the proven-safe bound
+     * by a wide margin.
+     */
+    const quoteReference = `vyre-q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
     const rateQuote = await provider.quoteConversion(
         { amount: sendAmountUsd, currency: 'USD' },
         destinationCurrency,
-        { reference: `vyre-quote-${userId}-${Date.now()}` },
+        { reference: quoteReference },
     );
 
     const recipientAmount = rateQuote.to.amount;
