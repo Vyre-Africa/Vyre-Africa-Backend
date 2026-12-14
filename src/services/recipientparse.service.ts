@@ -102,7 +102,7 @@ export const addressRequiredFor = (currency?: string) =>
 // payout service both already import — so there is one definition rather than
 // three copies drifting apart. Re-exported here because this is where the
 // rest of the codebase already comes for address questions.
-export { ADDRESS_PLACEHOLDER_CURRENCIES, isPlaceholderRail } from './railRequirements';
+export { ADDRESS_PLACEHOLDER_CURRENCIES, isPlaceholderRail, railCurrencyFor } from './railRequirements';
 
 /** True when the USER must supply the recipient's address for this currency. */
 export const addressCollectedFromUser = (currency?: string) =>

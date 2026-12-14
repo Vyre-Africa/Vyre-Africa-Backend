@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import prisma from '../config/prisma.client';
 import logger from '../config/logger';
 import { getBankCodes, updatePaymentDetail } from '../services/nuvion.service';
-import { addressCollectedFromUser, emailCollectedFromUser } from '../services/recipientparse.service';
+import { addressCollectedFromUser, emailCollectedFromUser, railCurrencyFor } from '../services/recipientparse.service';
 import { ensureNuvionCounterpartyAndPaymentDetail } from '../services/nuvionpayout.service';
 
 // ── Registering the recipient with Nuvion at the moment it is saved ──────
@@ -99,8 +99,18 @@ class BeneficiaryController {
             // different one: must the USER supply it? On the African rails
             // Vyre's placeholder fills both the address and the email, so
             // demanding them rejects recipients Nuvion will accept.
-            const needsAddress = addressCollectedFromUser(ISO);
-            const needsEmail = emailCollectedFromUser(ISO);
+            //
+            // FIXED 14 Dec — both predicates were being handed `ISO` raw.
+            // Every client fills ISO with a COUNTRY ('NG'), and the predicates
+            // test a list of CURRENCIES ('NGN'), so isPlaceholderRail('NG')
+            // was false and the placeholder rails demanded an email and a
+            // street address anyway. Nothing could create a Nigerian
+            // beneficiary without inventing both. The scan flow surfaced it:
+            // it has the account holder's name from the bank and nothing else
+            // to give, which is the whole point of a verified lookup.
+            const rail = railCurrencyFor(ISO);
+            const needsAddress = addressCollectedFromUser(rail);
+            const needsEmail = emailCollectedFromUser(rail);
 
             // Country stays unconditional — it drives the rail and the bank
             // country, and nothing can stand in for it.
@@ -109,7 +119,7 @@ class BeneficiaryController {
             }
 
             if (type === 'BANK' && needsEmail && !email) {
-                return res.status(400).json({ success: false, msg: `An email address is required for ${ISO} payouts` });
+                return res.status(400).json({ success: false, msg: `An email address is required for ${rail} payouts` });
             }
 
             // CHANGED — was all four address fields. Nuvion's measured minimum
@@ -118,7 +128,7 @@ class BeneficiaryController {
             // still STORED when supplied; this guard is about what we REFUSE,
             // not what we keep.
             if (type === 'BANK' && needsAddress && (!addressLine1 || !addressCity)) {
-                return res.status(400).json({ success: false, msg: `A street address and city are required for ${ISO} payouts` });
+                return res.status(400).json({ success: false, msg: `A street address and city are required for ${rail} payouts` });
             }
 
             const beneficiary = await prisma.beneficiary.create({
