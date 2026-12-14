@@ -185,6 +185,38 @@ export const isPlaceholderRail = (currency?: string | null) =>
     ADDRESS_PLACEHOLDER_CURRENCIES.includes(currency ?? '');
 
 /**
+ * The placeholder rails by COUNTRY, because one caller only has a country.
+ *
+ * POST /beneficiaries is given `ISO`, which every client fills with a country
+ * code — 'NG', not 'NGN'. It was passing that straight into the predicates
+ * above, which test a list of CURRENCIES, so `isPlaceholderRail('NG')` was
+ * false and every Nigerian, Ghanaian, Kenyan, Ugandan, Tanzanian and South
+ * African beneficiary was refused without an email and a street address. That
+ * is the precise behaviour the placeholder work existed to remove.
+ *
+ * Country codes are two letters and currency codes are three, so the two sets
+ * cannot collide and a resolver can safely take either.
+ */
+const PLACEHOLDER_COUNTRY_TO_CURRENCY: Record<string, string> = {
+    NG: 'NGN', GH: 'GHS', KE: 'KES', UG: 'UGX', TZ: 'TZS', ZA: 'ZAR',
+};
+
+/**
+ * Resolve a country or currency to the currency the rail predicates expect.
+ *
+ * Deliberately NOT done by widening isPlaceholderRail to accept countries:
+ * that predicate answers a question about a currency, and teaching it to
+ * tolerate wrong-typed input would hide the next caller that makes the same
+ * mistake. Anything unrecognised passes through unchanged, so USD and GBP
+ * keep collecting a real address.
+ */
+export function railCurrencyFor(isoOrCurrency?: string | null): string {
+    const value = (isoOrCurrency ?? '').toUpperCase();
+    if (ADDRESS_PLACEHOLDER_CURRENCIES.includes(value)) return value;
+    return PLACEHOLDER_COUNTRY_TO_CURRENCY[value] ?? value;
+}
+
+/**
  * The person-level fields Vyre fills in rather than asking for, on this rail.
  *
  * One list, used by the question logic and the requirements fallback alike,
