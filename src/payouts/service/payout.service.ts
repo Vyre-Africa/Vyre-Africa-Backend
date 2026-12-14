@@ -232,15 +232,91 @@ export async function confirmPayout(
         } as never,
     });
 
-    await generalQueue.add(PAYOUT_JOB, {
-        transferRequestId: transferRequest.id,
-        transactionId: held.transaction.id,
-        blockId: held.block.id,
-        sharedReference,
-        destination,
-        customerName: recipientName(beneficiary, paymentDetail),
-        narration: input.narration ?? 'Vyre payout',
-    });
+    /**
+     * ── The only window with nothing to recover it ───────────────────
+     *
+     * The customer's funds are ALREADY FROZEN by this point
+     * (initiateGlobalPayoutBlock above). This call is a Redis write, and if
+     * it throws with no handling the money stays held forever:
+     *
+     *   · nothing releases it — the only release paths are the catch on the
+     *     hold itself, already passed, and settleFailed, which needs a job
+     *   · no job exists, so no worker ever runs processPayoutJob, Kora is
+     *     never called, and no webhook is ever coming
+     *   · nothing retries. Every other failure in this system has something
+     *     behind it: a disburse failure releases the hold, a webhook has
+     *     Kora's 72-hour retry. A payout that was never queued has no
+     *     external event to rescue it
+     *   · sweepStalePayouts flags it after six hours and, by design, decides
+     *     nothing — so a person has to notice and unfreeze it by hand
+     *
+     * The customer taps send, sees a 500, and their balance is short by the
+     * full totalDebitUsd with no transaction to show for it.
+     *
+     * Realistically reachable rather than theoretical: this Redis has had
+     * "READONLY Writes are temporarily rejected due to server upgrade" and
+     * runs of "write EPIPE". In such a window the hold succeeds (Postgres)
+     * and this fails (Redis).
+     *
+     * So: release the hold, fail the transfer, and tell the customer to try
+     * again. The quote is burned, which is an inconvenience; a stranded hold
+     * is their money.
+     */
+    try {
+        await generalQueue.add(PAYOUT_JOB, {
+            transferRequestId: transferRequest.id,
+            transactionId: held.transaction.id,
+            blockId: held.block.id,
+            sharedReference,
+            destination,
+            customerName: recipientName(beneficiary, paymentDetail),
+            narration: input.narration ?? 'Vyre payout',
+        });
+    } catch (error) {
+        const reason = `Could not queue the payout: ${(error as Error).message}`;
+
+        await prisma.transferRequest.update({
+            where: { id: transferRequest.id },
+            data: { status: 'FAILED', failedAt: new Date(), errorMessage: reason },
+        });
+
+        try {
+            await virtualAccountService.failGlobalPayoutBlock({
+                transactionId: held.transaction.id,
+                blockId: held.block.id,
+                reason,
+            });
+            clog.warn('Payout could not be queued, and the hold was released', {
+                transferRequestId: transferRequest.id,
+                quoteId: quote.id,
+                totalDebitUsd: quote.totalDebitUsd,
+                error: (error as Error).message,
+            });
+        } catch (releaseError) {
+            // The one case a person must see. Same marker settleFailed uses,
+            // so both land in the same search.
+            clog.error('[PAYOUT LEDGER — MANUAL ACTION NEEDED] Could not queue AND could not release', {
+                transferRequestId: transferRequest.id,
+                transactionId: held.transaction.id,
+                blockId: held.block.id,
+                totalDebitUsd: quote.totalDebitUsd,
+                queueError: (error as Error).message,
+                releaseError: (releaseError as Error).message,
+            });
+        }
+
+        /**
+         * PROVIDER_UNAVAILABLE, not INVALID_REQUEST: nothing the customer
+         * sent was wrong, and retrying is the correct advice. The controller
+         * maps the PROVIDER_* family to 503 and never to 401, so the app
+         * shows an error instead of ejecting them to sign-in.
+         */
+        throw new PayoutError(
+            'PROVIDER_UNAVAILABLE',
+            'We could not start that transfer. Nothing has been taken from your balance — please try again.',
+            { detail: reason },
+        );
+    }
 
     await notificationService.queue({
         userId,
