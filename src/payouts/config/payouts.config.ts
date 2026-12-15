@@ -126,7 +126,21 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
      * routes from the number.
      */
     GHS: {
-        enabled: false,
+        /**
+         * ENABLED 15 Dec, to test the flow end to end.
+         *
+         * ⚠️ Kora's entitlement is a SEPARATE switch and was last seen as
+         * NOT_ENABLED. Enabling here makes the corridor LIVE in routing, so
+         * a quote will be offered and a hold placed against the sender's
+         * balance before disburse refuses. That release path is proven — it
+         * ran cleanly on 13 Dec when a payout failed on a missing env var —
+         * but it is user-visible, so this stays enabled only while testing.
+         *
+         * Operators measured the same day: MTN 0004, VODAFONE 0006,
+         * AIRTEL 0005, TIGO 0009. All accept GHS 1 to 50,000, so the 500
+         * ceiling below is well inside every one of them.
+         */
+        enabled: true,
         route: { mobileMoney: 'kora' },
         maxPerPayout: '500',
     },
@@ -143,7 +157,18 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
      * cheap. Raise toward 100,000 once one has landed, never past it.
      */
     KES: {
-        enabled: false,
+        /**
+         * ENABLED 15 Dec. The same caveat as GHS above: Kora's own
+         * entitlement is separate and was last seen NOT_ENABLED, so a quote
+         * will hold funds and disburse will refuse until that is switched on.
+         *
+         * The operator caps in the note above are now measured rather than
+         * inferred: SAFARICOM 0001 and AIRTEL 0002 run 10 to 150,000,
+         * EQUITEL 0003 to 100,000, T-Kash 63907 and Telcom 97 from 50 to
+         * 200,000. Equitel's 100,000 is still the binding ceiling, and the
+         * FLOOR differs too — 50 on T-Kash and Telkom against 10 elsewhere.
+         */
+        enabled: true,
         route: { mobileMoney: 'kora' },
         maxPerPayout: '5000',
     },
