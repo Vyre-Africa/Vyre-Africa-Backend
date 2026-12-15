@@ -145,6 +145,34 @@ export const QuoteRequest = z.strictObject({
 export type QuoteRequestBody = z.infer<typeof QuoteRequest>;
 
 /**
+ * POST /payouts/resolve-mobile-money
+ *
+ * A name enquiry, not a payout. No amount, no reference, nothing stored.
+ *
+ * `operatorCode` is Kora's numeric mobileMoneyCode — '0004', '63907', '97'.
+ * It is a string because the widths differ and the leading zeros matter: a
+ * number would turn '0001' into 1 and resolve would refuse it.
+ *
+ * `phoneNumber` is digits with the country code. Measured 15 Dec: the
+ * national form resolves nothing (AA024, no country to route by) and a
+ * spaced number fails the /^[0-9]+$/ pattern with 422. A leading `+` is
+ * accepted here and stripped before it reaches Kora.
+ */
+export const ResolveMobileMoneyRequest = z.strictObject({
+    operatorCode: z.string().trim().min(1).max(12).regex(/^[0-9]+$/, 'Digits only.'),
+    phoneNumber: z
+        .string()
+        .trim()
+        .min(7)
+        .max(20)
+        .regex(/^\+?[0-9]+$/, 'Digits only, with the country code.'),
+    // Kora documents no other currency on this endpoint, and refusing here
+    // is a clearer answer than a provider error the user cannot act on.
+    currency: z.enum(['GHS', 'KES']),
+});
+export type ResolveMobileMoneyRequestBody = z.infer<typeof ResolveMobileMoneyRequest>;
+
+/**
  * POST /payouts/confirm
  *
  * NO AMOUNTS, and the schema is what enforces that. Everything the customer

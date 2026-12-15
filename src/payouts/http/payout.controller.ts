@@ -31,12 +31,17 @@ import { Request, Response } from 'express';
 import prisma from '../../config/prisma.client';
 import logger from '../../config/logger';
 import { PayoutError, isRetryable, type PayoutErrorCode } from '../core/errors';
-import { listCorridors, liveCurrencies } from '../core/routing';
+import { listCorridors, liveCurrencies, providerFor } from '../core/routing';
 import { confirmPayout } from '../service/payout.service';
 import { createQuote } from '../service/payoutQuote.service';
 import { handleKoraPayoutWebhook } from '../service/payoutWebhook.service';
 import { KORA_SIGNATURE_HEADER } from '../providers/kora/webhook';
-import type { ConfirmRequestBody, QuoteRequestBody } from '../contract/payout.contract';
+import type {
+    ConfirmRequestBody,
+    QuoteRequestBody,
+    ResolveMobileMoneyRequestBody,
+} from '../contract/payout.contract';
+
 
 /* ═══════════════════════════════════════════════════════════════════════
    Error codes to HTTP
@@ -363,6 +368,69 @@ class PayoutController {
     /* ═══════════════════════════════════════════════════════════════════
        GET /payouts/supported-currencies
        ═══════════════════════════════════════════════════════════════════ */
+
+    /**
+     * POST /payouts/resolve-mobile-money
+     *
+     * Who owns this wallet, according to the operator.
+     *
+     * ── WHY THIS IS NOT OPTIONAL POLISH ──────────────────────────────
+     *
+     * A momo payout cannot be recalled and the number has no checksum —
+     * nothing about the digits proves whose they are. Until this existed
+     * the app told users, in as many words, that no name check was
+     * possible on mobile money, and asked them to confirm a number
+     * instead. This replaces a warning with an answer.
+     *
+     * Reads only. No amount, no hold, no record written. Safe to call
+     * whenever the number or the operator changes, which is exactly how the
+     * client uses it.
+     */
+    async resolveMobileMoney(req: Request & Record<string, any>, res: Response) {
+        const { operatorCode, phoneNumber, currency } =
+            req.body as ResolveMobileMoneyRequestBody;
+
+        try {
+            // Throws INVALID_DESTINATION for a currency with no mobile money
+            // corridor, which fail() turns into the right status and message.
+            const provider = providerFor(currency, 'mobileMoney');
+
+            if (!provider.resolveMobileMoney) {
+                throw new PayoutError(
+                    'INVALID_DESTINATION',
+                    'Mobile money cannot be checked for this currency.',
+                    { detail: `${provider.name} has no resolveMobileMoney for ${currency}` },
+                );
+            }
+
+            const resolved = await provider.resolveMobileMoney({
+                operatorCode,
+                phoneNumber,
+                currency,
+            });
+
+            return res.status(200).json({
+                success: true,
+                // `accountName` deliberately matches the bank name enquiry's
+                // field, so the client has one shape to render whichever
+                // rail it is on.
+                accountName: resolved.accountName,
+                operator: resolved.operator,
+                operatorCode: resolved.operatorCode,
+                phoneNumber: resolved.phoneNumber,
+            });
+        } catch (error: any) {
+            /**
+             * The number is NOT logged, here or in the failure path.
+             *
+             * A resolve failure's useful content is the operator and the
+             * currency; the number adds nothing to a diagnosis and a log of
+             * phone numbers paired with the names they resolve to is a
+             * different kind of artefact than a log.
+             */
+            return fail(res, error, `resolveMobileMoney ${currency} operator=${operatorCode}`);
+        }
+    }
 
     /**
      * What can actually be paid out.

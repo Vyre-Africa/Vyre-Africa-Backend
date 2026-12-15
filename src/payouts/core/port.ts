@@ -126,6 +126,17 @@ export interface ResolvedAccount {
     bankCode: string;
 }
 
+/** What a mobile money name enquiry answers with. */
+export interface ResolvedMobileMoney {
+    accountName: string;
+    /** As the operator echoed it: digits with the country code, no plus. */
+    phoneNumber: string;
+    /** The operator's own name, e.g. 'MTN'. */
+    operator: string;
+    /** The numeric code the enquiry was made with. */
+    operatorCode: string;
+}
+
 export interface PayoutBank {
     name: string;
     code: string;
@@ -183,6 +194,22 @@ export interface PayoutProvider {
      * number is unrecoverable, and bank details change.
      */
     resolveAccount?(bank: string, account: string): Promise<ResolvedAccount>;
+
+    /**
+     * Name enquiry for a mobile money wallet. Optional, and narrower than
+     * the bank one: Kora documents GHS and KES only.
+     *
+     * It was once recorded here that momo could not be verified at all,
+     * reasoned from the fact that disburse takes the number alone and never
+     * reports the operator. That is still true of disburse and the
+     * conclusion was still wrong — there is a separate misc endpoint, and
+     * a momo payout gets the same safety net as a bank one.
+     */
+    resolveMobileMoney?(opts: {
+        operatorCode: string;
+        phoneNumber: string;
+        currency: string;
+    }): Promise<ResolvedMobileMoney>;
 
     /** The directory a bank picker is built from. */
     listBanks?(countryCode: string): Promise<PayoutBank[]>;

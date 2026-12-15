@@ -15,6 +15,7 @@ import {
     ConfirmResponse,
     QuoteRequest,
     QuoteResponse,
+    ResolveMobileMoneyRequest,
     firstProblem,
 } from './payout.contract';
 import vectors from './payout.vectors.json';
@@ -68,6 +69,53 @@ for (const [name, schema] of Object.entries(SCHEMAS)) {
             console.log(`  FAIL   should REJECT — ${v.why}`);
         }
     }
+}
+
+
+/* ── POST /payouts/resolve-mobile-money ───────────────────────────────── */
+
+{
+    const ok = (label: string, body: unknown) => {
+        const r = ResolveMobileMoneyRequest.safeParse(body);
+        if (r.success) { passed++; console.log(`  ok     ${label}`); }
+        else { failed++; console.log(`  FAIL   should ACCEPT — ${label}: ${firstProblem(r.error)}`); }
+    };
+    const no = (label: string, body: unknown) => {
+        const r = ResolveMobileMoneyRequest.safeParse(body);
+        if (!r.success) { passed++; console.log(`  ok     ${label}`); }
+        else { failed++; console.log(`  FAIL   should REJECT — ${label}`); }
+    };
+
+    const base = { operatorCode: '0004', phoneNumber: '233548668726', currency: 'GHS' };
+
+    ok('the documented example', base);
+    ok('a leading + is accepted and stripped downstream', { ...base, phoneNumber: '+233548668726' });
+    ok('KES is the other documented currency', { ...base, operatorCode: '0001', currency: 'KES' });
+    ok("Telkom's two-digit code", { ...base, operatorCode: '97', currency: 'KES' });
+    ok("T-Kash's five-digit code", { ...base, operatorCode: '63907', currency: 'KES' });
+    ok('surrounding whitespace is trimmed', { ...base, phoneNumber: '  233548668726  ' });
+
+    // The leading zeros are the whole reason operatorCode is a string.
+    no('a numeric operatorCode is refused', { ...base, operatorCode: 4 });
+    no('an empty operatorCode is refused', { ...base, operatorCode: '' });
+    no('a slug is not an operator code', { ...base, operatorCode: 'mtn-gh' });
+
+    // Measured: a spaced number fails Kora's own /^[0-9]+$/ with 422, so it
+    // is refused here instead of being sent to collect that answer.
+    no('a spaced number is refused', { ...base, phoneNumber: '233 548 668 726' });
+    no('letters in the number are refused', { ...base, phoneNumber: '233abc668726' });
+    no('an empty number is refused', { ...base, phoneNumber: '' });
+    no('a number too short to carry a country code', { ...base, phoneNumber: '12345' });
+
+    // Kora documents GHS and KES only; refusing here is a clearer answer
+    // than a provider error the user cannot act on.
+    no('NGN has no mobile money', { ...base, currency: 'NGN' });
+    no('UGX is not served', { ...base, currency: 'UGX' });
+    no('lowercase currency is refused', { ...base, currency: 'ghs' });
+
+    no('an unknown field is refused', { ...base, amount: '100' });
+    no('a missing operatorCode is refused', { phoneNumber: '233548668726', currency: 'GHS' });
+    no('a missing number is refused', { operatorCode: '0004', currency: 'GHS' });
 }
 
 console.log(`\n${passed} passed, ${failed} failed\n`);
