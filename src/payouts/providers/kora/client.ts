@@ -267,7 +267,37 @@ const BUSINESS_404 = [
  */
 const WRONG_KEY = /invalid authentication token|no authorization token/i;
 
-function classify(status: number, message: string): PayoutErrorCode {
+/**
+ * A business answer wearing a 503.
+ *
+ * MEASURED 15 Dec: /misc/mobile-money/resolve answers HTTP 503, code AA024,
+ * "Unable to resolve bank account." for a number the operator does not hold
+ * — including a correct Ghanaian number with its country code stripped off.
+ * It is not an outage. The wallet is not there.
+ *
+ * Left in the transient default it became PROVIDER_UNAVAILABLE, which the
+ * customer reads as "This payout route is temporarily unavailable. Nothing
+ * has been taken from your balance — please try again shortly." Every part
+ * of that is wrong for a name enquiry: the route is fine, no balance was
+ * ever involved, and retrying a number the operator does not hold will fail
+ * for as long as the user is willing to keep tapping.
+ *
+ * The message is matched rather than the code, to the same standard as
+ * BUSINESS_404 above: `AA024` is not documented as stable and Kora has
+ * reused codes across endpoints before, while this wording is what was
+ * actually observed. Both are checked, so either identifies it.
+ */
+const BUSINESS_503 = [/unable to resolve/i];
+
+function classify(status: number, message: string, providerCode?: string): PayoutErrorCode {
+    // Checked before the status, because the status is the misleading part.
+    if (
+        BUSINESS_503.some((re) => re.test(message)) ||
+        (providerCode ?? '').toUpperCase() === 'AA024'
+    ) {
+        return 'NOT_FOUND_AT_PROVIDER';
+    }
+
     switch (status) {
         case 400:
             // Validated, looked up, and the answer is no — a name enquiry
@@ -384,9 +414,6 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
 
     /* falls through to the failure path below */
 
-    const code = classify(status, message);
-    const detail = status === 422 ? fieldErrors(body?.data) : '';
-
     /**
      * Kora's OWN error code, e.g. AA027. Logged separately from ours.
      *
@@ -398,6 +425,11 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
      * three rounds of probing.
      */
     const koraCode = typeof body?.code === 'string' ? body.code : '';
+
+    // Read before classify, which uses it: AA024 arrives as a 503 and has to
+    // be recognised as a business answer rather than an outage.
+    const code = classify(status, message, koraCode);
+    const detail = status === 422 ? fieldErrors(body?.data) : '';
 
     clog.error('Kora payout request failed', {
         operation: req.operation,
