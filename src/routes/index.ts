@@ -44,7 +44,7 @@ import { parseRateLimiter, useRedisForRateLimit } from '../middleware/parseRateL
 import payoutCurrenciesController from '../controllers/payoutCurrencies.controller';
 import payoutController from '../payouts/http/payout.controller';
 import { validateBody } from '../middleware/validateBody';
-import { ConfirmRequest, QuoteRequest } from '../payouts/contract/payout.contract';
+import { ConfirmRequest, QuoteRequest, ResolveMobileMoneyRequest } from '../payouts/contract/payout.contract';
 import { transferLimiter, readLimiter, revealLimiter, resolveLimiter } from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
@@ -958,6 +958,19 @@ router.post(
   transferLimiter,
   validateBody(ConfirmRequest),
   payoutController.confirm
+);
+
+// A name enquiry, not a payout: reads only, writes nothing, moves nothing.
+// Rate-limited with resolveLimiter — the same 20/min the bank name enquiry
+// uses, because the client calls this whenever the number or the operator
+// changes and a typo should not be able to walk the operator's directory.
+router.post(
+  '/payouts/resolve-mobile-money',
+  requireAuthWithCORS(),
+  authMiddleware,
+  resolveLimiter,
+  validateBody(ResolveMobileMoneyRequest),
+  payoutController.resolveMobileMoney
 );
 
 router.get(

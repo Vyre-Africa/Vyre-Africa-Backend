@@ -9,7 +9,7 @@
 // `proven`, because those are different degrees of confidence and the first
 // real payout through an unproven corridor should not be a discovery.
 
-import { corridor, type PayoutBank, type PayoutCapabilities, type PayoutProvider, type ResolvedAccount } from '../../core/port';
+import { corridor, type PayoutBank, type PayoutCapabilities, type PayoutProvider, type ResolvedAccount, type ResolvedMobileMoney } from '../../core/port';
 import type { PayoutRequest, PayoutResult } from '../../core/types';
 import type { ConversionQuote, ConversionResult } from '../../core/conversion';
 import {
@@ -18,6 +18,7 @@ import {
     listBanks,
     payoutFloat,
     resolveAccount,
+    resolveMobileMoney,
 } from './client';
 import { executeConversion, fetchConversion, quoteConversion } from './conversion';
 import { verifyKoraWebhook } from './webhook';
@@ -215,6 +216,24 @@ export const koraPayoutProvider: PayoutProvider = {
             accountNumber: r.account_number,
             bankName: r.bank_name,
             bankCode: r.bank_code,
+        };
+    },
+
+    async resolveMobileMoney(opts: {
+        operatorCode: string;
+        phoneNumber: string;
+        currency: string;
+    }): Promise<ResolvedMobileMoney> {
+        const r = await resolveMobileMoney({
+            mobileMoneyCode: opts.operatorCode,
+            phoneNumber: opts.phoneNumber,
+            currency: opts.currency,
+        });
+        return {
+            accountName: r.account_name,
+            phoneNumber: r.phone_number,
+            operator: r.mobile_money_operator,
+            operatorCode: r.mobile_money_code,
         };
     },
 
