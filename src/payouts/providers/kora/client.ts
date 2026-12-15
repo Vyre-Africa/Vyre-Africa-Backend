@@ -818,6 +818,63 @@ export async function settledFee(reference: string): Promise<string | null> {
     return toFeeString(tx.fee);
 }
 
+/** What /misc/mobile-money/resolve answers with. Measured shape, from docs. */
+export interface KoraResolvedMobileMoney {
+    mobile_money_operator: string;
+    mobile_money_code: string;
+    phone_number: string;
+    account_name: string;
+}
+
+/**
+ * Name enquiry for a mobile money wallet. Public key. GHS and KES only.
+ *
+ * ── THIS EXISTS, WHICH OVERTURNS AN EARLIER CONCLUSION ───────────────
+ *
+ * It was recorded in this codebase that mobile money could not be verified
+ * at all — that Kora's disburse takes `mobile_number` alone, routes to the
+ * operator from the number itself, never reports which, and offers no name
+ * lookup. The first two are still true of DISBURSE. The conclusion drawn
+ * from them was wrong: there is a separate misc endpoint that resolves a
+ * wallet to its account holder, exactly as /misc/banks/resolve does for a
+ * bank account.
+ *
+ * So momo gets the same safety net as a bank payout on these two
+ * corridors, and a momo confirmation must show a name the operator
+ * returned rather than telling the user that no such name exists.
+ *
+ * ── THE NUMBER FORMAT HERE IS NOT E.164 ──────────────────────────────
+ *
+ * The documented example sends `233548668726`: country code, then the
+ * national number, and NO leading `+`. The response echoes the same form
+ * back. Callers hold E.164 (`+233548668726`) because that is unambiguous
+ * to store, so the `+` is stripped here, at the one place that knows this
+ * endpoint's requirement.
+ *
+ * ⚠️ This says NOTHING about disburse. `mobile_number` on a payout is
+ * still unmeasured, and the two must not be assumed equal — resolving a
+ * number proves the wallet exists, not that the payout body is right.
+ */
+export function resolveMobileMoney(opts: {
+    mobileMoneyCode: string;
+    /** E.164 or bare; the `+` is removed before sending. */
+    phoneNumber: string;
+    /** GHS or KES. Kora documents no others. */
+    currency: string;
+}): Promise<KoraResolvedMobileMoney> {
+    return koraRequest<KoraResolvedMobileMoney>({
+        method: 'POST',
+        path: '/api/v1/misc/mobile-money/resolve',
+        auth: 'public',
+        body: {
+            mobileMoneyCode: opts.mobileMoneyCode,
+            phoneNumber: opts.phoneNumber.replace(/^\+/, ''),
+            currency: opts.currency,
+        },
+        operation: 'resolveMobileMoney',
+    });
+}
+
 /** Mobile-money operators. GH for GHS, KE for KES. Public key. */
 export function listMobileMoneyOperators(countryCode: string): Promise<unknown> {
     return koraRequest<unknown>({
