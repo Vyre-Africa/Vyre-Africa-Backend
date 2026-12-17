@@ -48,7 +48,7 @@ import {
     STALE_PAYOUT_MS,
 } from '../config/treasury.config';
 import { CURRENCIES, isCurrencyCode } from '../core/currencies';
-import { dAdd, dCmp, dDiv, dMul } from '../core/decimal';
+import { dAdd, dCmp, dDiv, dMul, dRound } from '../core/decimal';
 import { PayoutError } from '../core/errors';
 import clog from '../core/log';
 import type { DestinationKind, PayoutProvider } from '../core/port';
@@ -532,7 +532,21 @@ async function ensurePot(args: {
      * hair too little fails the disburse after the customer saw a success.
      */
     const usdNeeded = dDiv(shortfall, rate, 2, 'up');
-    const buffered = dMul(usdNeeded, dAdd('1', CONVERSION_BUFFER_FRACTION));
+
+    /**
+     * The buffer, rounded back to 2 dp — UP, for the reason above.
+     *
+     * dMul is exact and adds the scales of its operands, so multiplying a
+     * 2 dp amount by a 2 dp buffer gives 4 dp: 5.15 × 1.02 = 5.2530, which
+     * trims to 5.253. Kora refuses it — 422, "amount: Amount must be in 2
+     * decimal places" — and that killed a KES payout on 17 Dec AFTER the
+     * hold was taken. The hold released cleanly, but the customer saw a
+     * failure caused entirely by arithmetic.
+     *
+     * usdNeeded is already rounded and the floor is a constant, so this is
+     * the only place the third decimal could come from.
+     */
+    const buffered = dRound(dMul(usdNeeded, dAdd('1', CONVERSION_BUFFER_FRACTION)), 2, 'up');
     const toConvert = dCmp(buffered, KORA_MIN_CONVERSION_USD) < 0 ? KORA_MIN_CONVERSION_USD : buffered;
 
     clog.info('Pot is short, converting', {
