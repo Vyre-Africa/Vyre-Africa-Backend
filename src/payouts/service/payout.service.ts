@@ -880,21 +880,29 @@ function destinationFor(
 ): PayoutDestination {
     if (kind === 'mobileMoney') {
         /**
-         * The phone number, straight through, and NOT normalised here.
+         * MEASURED 17 Dec, on the first real KES disburse:
          *
-         * ⚠️ UNMEASURED. Nuvion accepted E.164 with a leading `+` and
-         * refused every other form — `254712345678`, `0712345678` and
-         * `+254 712 345 678` were all rejected. Kora's requirement is NOT
-         * known: their mobile_money destination takes `mobile_number` alone
-         * and routes to the operator from the number itself, which is all
-         * that has been established.
+         *   destination.mobile_money.mobile_number should only be
+         *   12 characters, no less, no more
          *
-         * Normalising to a guess would be worse than passing it through: a
-         * wrong transformation sends money to a different number, while a
-         * refusal is just a refusal. Measure it on the first KES or GHS
-         * payout before this corridor is enabled.
+         * So: country code plus the national number, digits only, and the
+         * leading `+` is one character too many. `+254712196245` is 13 and
+         * was refused; `254712196245` is 12. Ghana is the same shape —
+         * 233 plus nine digits.
+         *
+         * This is the OPPOSITE of Nuvion, which accepted E.164 with the
+         * plus and refused every form without it. Two providers, two
+         * requirements, one stored value: the payment detail holds E.164
+         * because that is the unambiguous form to keep, and each provider
+         * is handed what it asks for at the point of the call. The Kora
+         * client already does exactly this for /misc/mobile-money/resolve.
+         *
+         * ONLY the plus is removed. Nothing else is reshaped — no digits
+         * added, dropped or reordered — because a wrong transformation
+         * sends money to a different person's wallet, while a refusal is
+         * only a refusal.
          */
-        return { kind: 'mobileMoney', mobileNumber: pd.accountNumber };
+        return { kind: 'mobileMoney', mobileNumber: pd.accountNumber.replace(/^\+/, '') };
     }
     if (!pd.bankCode) {
         throw new PayoutError('INVALID_DESTINATION', 'That account has no bank set.', {
