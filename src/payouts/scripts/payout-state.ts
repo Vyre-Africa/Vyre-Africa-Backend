@@ -52,6 +52,10 @@ async function main() {
         where: reference ? { OR: [{ reference }, { idempotencyKey: reference }] } : {},
         orderBy: { createdAt: 'desc' },
         take: Math.max(1, count),
+        // `currency` is a RELATION, not a column — the scalar is currencyId.
+        // Without this include it is simply absent, which is what broke the
+        // first version of this script on the VM.
+        include: { currency: { select: { ISO: true, name: true } } },
     });
 
     if (!requests.length) {
@@ -61,7 +65,8 @@ async function main() {
 
     for (const r of requests) {
         console.log('\n' + '═'.repeat(70));
-        console.log(`${r.status}   ${r.currency}  ${r.amount}   ${age(r.createdAt)}`);
+        const iso = r.currency?.ISO ?? r.currencyId;
+        console.log(`${r.status}   ${iso}  ${r.amount}   ${age(r.createdAt)}`);
         console.log('═'.repeat(70));
         console.log(`  id              ${r.id}`);
         console.log(`  idempotencyKey  ${r.idempotencyKey}`);
