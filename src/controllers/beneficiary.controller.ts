@@ -4,6 +4,8 @@ import logger from '../config/logger';
 import { getBankCodes, updatePaymentDetail } from '../services/nuvion.service';
 import { addressCollectedFromUser, emailCollectedFromUser, railCurrencyFor } from '../services/recipientparse.service';
 import { ensureNuvionCounterpartyAndPaymentDetail } from '../services/nuvionpayout.service';
+import { assignedProviderName } from '../payouts/core/routing';
+import type { DestinationKind } from '../payouts/core/port';
 
 // ── Registering the recipient with Nuvion at the moment it is saved ──────
 //
@@ -75,6 +77,40 @@ function isValidationFailure(err: any): boolean {
 // becomes slow enough to hurt. Off means the old behaviour exactly: the
 // registration happens at quote time instead.
 const VERIFY_ON_SAVE = process.env.VERIFY_RECIPIENT_WITH_NUVION !== 'false';
+
+/** paymentMethod on a payment detail → the routing table's kind. */
+const KIND_FOR_METHOD: Record<string, DestinationKind | undefined> = {
+    'bank-transfer': 'bank',
+    'momo-transfer': 'mobileMoney',
+    'stablecoin-transfer': 'crypto',
+};
+
+/**
+ * Does saving this destination need Nuvion at all?
+ *
+ * No, whenever the corridor is routed to somebody else. Registering a Kora
+ * destination with Nuvion achieves nothing — the payout will never go
+ * through Nuvion — and it is not merely wasted work: Nuvion validates the
+ * scheme against ITS OWN list, so a perfectly good Kora destination is
+ * refused outright. That is what blocked saving an M-Pesa wallet whose
+ * holder Safaricom had just confirmed by name: scheme `safaricom-ke` is a
+ * Kora slug, Nuvion has never heard of it, and the save failed with
+ * "\"safaricom-ke\" is not a payment scheme Nuvion accepts".
+ *
+ * A null routing answer means nothing is configured for the corridor, which
+ * is treated as "no opinion" and leaves the previous behaviour in place —
+ * this removes Nuvion from corridors that demonstrably belong to someone
+ * else, and changes nothing about the ones that are still its own.
+ */
+function needsNuvionRegistration(currency?: string | null, paymentMethod?: string | null): boolean {
+    const kind = KIND_FOR_METHOD[paymentMethod ?? ''];
+    if (!currency || !kind) return true;
+    // ProviderName is 'kora' | 'yellowcard' — Nuvion is not a member, because
+    // the payouts module never had it as a provider. So ANY name here is a
+    // provider that is not Nuvion, and the only question is whether one is
+    // configured at all.
+    return assignedProviderName(currency, kind) === null;
+}
 
 class BeneficiaryController {
 
@@ -276,6 +312,15 @@ class BeneficiaryController {
             });
 
             if (!VERIFY_ON_SAVE) {
+                return res.status(200).json({ success: true, msg: 'Payment method added', paymentDetail });
+            }
+
+            if (!needsNuvionRegistration(paymentDetail.currency, paymentDetail.paymentMethod)) {
+                logger.info(
+                    '[Beneficiary] payment method saved without Nuvion ' +
+                        `currency=${paymentDetail.currency} method=${paymentDetail.paymentMethod} ` +
+                        `owner=${assignedProviderName(paymentDetail.currency, KIND_FOR_METHOD[paymentDetail.paymentMethod] ?? 'bank')}`,
+                );
                 return res.status(200).json({ success: true, msg: 'Payment method added', paymentDetail });
             }
 

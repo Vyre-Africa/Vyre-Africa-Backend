@@ -218,6 +218,25 @@ export function resetRoutes(raw?: { disabled?: string; routes?: string }): void 
 export type CorridorState = 'LIVE' | 'DISABLED' | 'NOT_ENABLED' | 'UNROUTED' | 'UNCAPABLE' | 'UNKNOWN';
 
 /** Who the config says serves this currency and kind, override first. */
+/**
+ * Which provider owns this corridor, by name, without throwing.
+ *
+ * providerFor() needs the provider to be REGISTERED and throws when the
+ * corridor is unroutable. Some callers only need to know whose corridor it
+ * is — above all, whether it is Nuvion's — and must not blow up or import a
+ * provider to find out. This answers from configuration alone.
+ *
+ * Null means nothing is configured, which callers should treat as "no
+ * opinion" rather than as any particular provider.
+ */
+export function assignedProviderName(
+    currency: string,
+    kind: DestinationKind,
+): ProviderName | null {
+    const code = currency.toUpperCase();
+    return isCurrencyCode(code) ? assignedProvider(code, kind) : null;
+}
+
 function assignedProvider(code: CurrencyCode, kind: DestinationKind): ProviderName | null {
     const o = env().routes;
 
