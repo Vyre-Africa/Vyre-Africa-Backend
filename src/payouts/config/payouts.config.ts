@@ -122,8 +122,10 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
      * because the validator accepted that pairing. It is not a corridor —
      * see the retraction note in the adapter.
      *
-     * The payload needs only `mobile_number`: no operator field, Kora
-     * routes from the number.
+     * The payload needs `mobile_number` AND `operator` — the slug, e.g.
+     * `mtn-gh`. This comment said the opposite until 17 Dec ("no operator
+     * field, Kora routes from the number"), which was read from the docs
+     * rather than measured and cost several failed KES payouts.
      */
     GHS: {
         /**
@@ -149,9 +151,17 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
      * Mobile money only. M-Pesa is the rail that matters here regardless.
      *
      * The ceiling is NOT arbitrary. Kora's five Kenyan operators cap
-     * between 100,000 and 200,000 KES, and Kora picks the operator from the
-     * phone number — so the safe limit is the lowest of them, Equitel's
-     * 100,000. See the note in core/types.ts.
+     * between 100,000 and 200,000 KES, and the binding one is the lowest,
+     * Equitel's 100,000.
+     *
+     * The REASONING behind that was wrong, though the number is right. It
+     * ran: Kora picks the operator from the number, so the operator is
+     * unknowable at send time, so only the intersection of all five is
+     * safe. Kora does not pick — the operator slug is a required field, so
+     * the operator is known before sending and its own cap applies. The
+     * floor is the part this actually matters for: 50 on T-Kash and Telkom
+     * against 10 elsewhere, and a send under an operator's floor is
+     * refused. See the note in core/types.ts.
      *
      * 5,000 while unproven, well inside that, so the first live payout is
      * cheap. Raise toward 100,000 once one has landed, never past it.

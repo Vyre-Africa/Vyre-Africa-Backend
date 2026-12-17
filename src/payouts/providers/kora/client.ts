@@ -338,7 +338,25 @@ const WRONG_KEY = /invalid authentication token|no authorization token/i;
  */
 const BUSINESS_503 = [/unable to resolve/i];
 
-function classify(status: number, message: string, providerCode?: string): PayoutErrorCode {
+/**
+ * An entitlement refusal wearing a 409.
+ *
+ * MEASURED 17 Dec, KES momo disburse, a valid body in every other respect:
+ *
+ *   409  "You are not authorized for payout in KES"
+ *
+ * 409 is otherwise the idempotency collision, so this landed as
+ * DUPLICATE_REFERENCE — the one code that tells an operator the money may
+ * ALREADY HAVE GONE and to check before retrying. Nothing had been sent.
+ * A refusal that reads as a possible double payment is the worst direction
+ * for this mistake to point.
+ *
+ * Matched on the message, because 409 keeps its original meaning for every
+ * other refusal and only this wording identifies the entitlement case.
+ */
+const NOT_ENTITLED_409 = [/not authorized for payout in/i];
+
+export function classify(status: number, message: string, providerCode?: string): PayoutErrorCode {
     // Checked before the status, because the status is the misleading part.
     if (
         BUSINESS_503.some((re) => re.test(message)) ||
@@ -371,6 +389,10 @@ function classify(status: number, message: string, providerCode?: string): Payou
                 : 'PROVIDER_PATH';
 
         case 409:
+            // Two different refusals share this status. The entitlement one
+            // is checked first: mistaking it for a collision tells an
+            // operator to go and look for money that was never sent.
+            if (NOT_ENTITLED_409.some((re) => re.test(message))) return 'PROVIDER_NOT_ENTITLED';
             // "Already carried out" — the idempotency collision signal, and
             // the one status that must NOT be retried blindly.
             return 'DUPLICATE_REFERENCE';
@@ -557,7 +579,18 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
      * 401 case it does so in the most alarming way available.
      */
     const isOurs = code.startsWith('PROVIDER_');
-    const customerMsg = isOurs
+
+    /**
+     * Entitlement is not a wait. "Please try again shortly" is true of an
+     * outage, a rate limit and a bad gateway, and false of an account that
+     * has never been enabled for the currency — there, it invites the user
+     * to keep tapping a button that cannot succeed until somebody emails
+     * Kora. Exactly the error the BUSINESS_503 note above describes, in the
+     * copy rather than the classification.
+     */
+    const customerMsg = code === 'PROVIDER_NOT_ENTITLED'
+        ? 'This payout route is not available on your account yet. Nothing has been taken from your balance.'
+        : isOurs
         ? 'This payout route is temporarily unavailable. Nothing has been taken from your balance — please try again shortly.'
         : (message || 'The payout provider rejected the request.');
 
