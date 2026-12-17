@@ -8,7 +8,7 @@ import 'dotenv/config';
 //
 //   # Show the exact body we would send. Sends nothing. The default.
 //   npx ts-node src/payouts/scripts/kora-disburse-probe.ts \
-//     --momo KES +254712196245
+//     --momo KES +254712196245 safaricom-ke
 //
 //   # Same for a bank destination
 //   npx ts-node src/payouts/scripts/kora-disburse-probe.ts \
@@ -16,7 +16,7 @@ import 'dotenv/config';
 //
 //   # Actually call Kora. THIS MOVES REAL MONEY.
 //   npx ts-node src/payouts/scripts/kora-disburse-probe.ts \
-//     --momo KES +254712196245 --amount 10 --send
+//     --momo KES +254712196245 safaricom-ke --amount 10 --send
 //
 // ── WHY THIS EXISTS ─────────────────────────────────────────────────
 //
@@ -64,14 +64,26 @@ const FLOOR: Record<string, string> = { KES: '10', GHS: '1', NGN: '100', ZAR: '1
 
 function destinationFrom(): { dest: PayoutDestination; currency: string } {
     if (has('--momo')) {
-        const [currency, number] = after('--momo', 2);
-        if (!currency || !number) throw new Error('--momo needs <CURRENCY> <NUMBER>');
+        const [currency, number, operator] = after('--momo', 3);
+        if (!currency || !number || !operator) {
+            throw new Error(
+                '--momo needs <CURRENCY> <NUMBER> <OPERATOR_SLUG>\n'
+                + '  slugs: safaricom-ke airtel-ke equitel-ke t-kash-ke telcom-ke\n'
+                + '         mtn-gh vodafone-gh airtel-gh tigo-gh',
+            );
+        }
         return {
             currency: currency.toUpperCase(),
             // EXACTLY what payout.service does: strip the leading plus and
             // change nothing else. Measured 17 Dec — Kora wants 12
             // characters, digits only, and + makes it 13.
-            dest: { kind: 'mobileMoney', mobileNumber: number.replace(/^\+/, '') },
+            dest: {
+                kind: 'mobileMoney',
+                mobileNumber: number.replace(/^\+/, ''),
+                // REQUIRED on disburse. Kora: "you need to input the mobile
+                // money operator slug ... in the mobile_money.operator field".
+                operator,
+            },
         };
     }
     if (has('--bank')) {
@@ -96,7 +108,7 @@ async function main() {
             [
                 'kora-disburse-probe   — dry run by default, sends nothing',
                 '',
-                '  --momo <CUR> <NUMBER>              e.g. --momo KES +254712196245',
+                '  --momo <CUR> <NUMBER> <SLUG>       e.g. --momo KES +254712196245 safaricom-ke',
                 '  --bank <CUR> <CODE> <ACCOUNT>      e.g. --bank NGN 058 0123456789',
                 '  --amount <N>                       default: the operator minimum',
                 '  --send                             ⚠️  ACTUALLY PAYS. Real money.',

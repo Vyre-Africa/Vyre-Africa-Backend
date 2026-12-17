@@ -63,7 +63,15 @@ const ADDRESS: PayoutAddress = {
 
 /** A destination of the given kind, filled in as completely as that kind needs. */
 function destinationFor(kind: DestinationKind, currency: string): PayoutDestination {
-    if (kind === 'mobileMoney') return { kind: 'mobileMoney', mobileNumber: '+233501234567' };
+    // The operator slug is REQUIRED on disburse (measured 17 Dec) and the
+    // slug differs by country, so the fixture follows the currency.
+    if (kind === 'mobileMoney') {
+        return {
+            kind: 'mobileMoney',
+            mobileNumber: currency === 'KES' ? '254712345678' : '233501234567',
+            operator: currency === 'KES' ? 'safaricom-ke' : 'mtn-gh',
+        };
+    }
     if (kind === 'crypto') return { kind: 'crypto', network: 'TRON', destinationAddress: 'TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' };
 
     if (currency === 'USD') {

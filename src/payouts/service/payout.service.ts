@@ -875,7 +875,13 @@ function kindOf(paymentMethod: string): DestinationKind {
 }
 
 function destinationFor(
-    pd: { accountNumber: string; bankCode: string | null; currency: string },
+    pd: {
+        accountNumber: string;
+        bankCode: string | null;
+        currency: string;
+        /** The operator slug on a momo rail. Required by Kora's disburse. */
+        scheme?: string | null;
+    },
     kind: DestinationKind,
 ): PayoutDestination {
     if (kind === 'mobileMoney') {
@@ -902,7 +908,26 @@ function destinationFor(
          * sends money to a different person's wallet, while a refusal is
          * only a refusal.
          */
-        return { kind: 'mobileMoney', mobileNumber: pd.accountNumber.replace(/^\+/, '') };
+        /**
+         * The operator is REQUIRED and lives in `scheme`.
+         *
+         * Refused here rather than at Kora, because Kora's refusal is a 400
+         * naming no field at all — it reads like a malformed envelope and
+         * is actually a missing key. Several disburses were spent learning
+         * that; the message below says it in one line.
+         */
+        if (!pd.scheme) {
+            throw new PayoutError('INVALID_DESTINATION', 'That wallet has no network set.', {
+                detail:
+                    `scheme is null on the payment detail for ${pd.currency}. Kora's disburse `
+                    + 'requires mobile_money.operator — the slug, e.g. safaricom-ke.',
+            });
+        }
+        return {
+            kind: 'mobileMoney',
+            mobileNumber: pd.accountNumber.replace(/^\+/, ''),
+            operator: pd.scheme,
+        };
     }
     if (!pd.bankCode) {
         throw new PayoutError('INVALID_DESTINATION', 'That account has no bank set.', {
