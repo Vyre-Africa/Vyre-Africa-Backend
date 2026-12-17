@@ -1,5 +1,19 @@
 // import { Request, Response } from 'express';
 // import prisma from '../config/prisma.config';
+//
+// ⚠️ This module is GONE. It was replaced by ../config/prisma.client, which
+// constructs PrismaClient with the PrismaPg adapter that Prisma 7 requires.
+//
+// Its stale compiled output took the VM's workers down for three days in
+// December. `tsc` never deletes output for sources that no longer exist, no
+// build script cleaned build/, and so build/config/prisma.config.js survived
+// every deploy — still constructing PrismaClient the old way and still being
+// required by other stale output. The process died at module load on every
+// restart with "Using engine type \"client\" requires either \"adapter\" or
+// \"accelerateUrl\"", PM2 restarted it forever, and the payout queue simply
+// stopped being consumed.
+//
+// The build scripts now remove build/ first. Do not resurrect this import.
 // import { OrderType, AwaitingStatus, Awaiting, Wallet, Currency } from '@prisma/client';
 // import walletService from './wallet.service';
 // import orderService from './order.service';
