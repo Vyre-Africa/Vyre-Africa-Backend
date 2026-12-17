@@ -195,8 +195,35 @@ export function safeRequestSummary(body: unknown): string {
         parts.push(`referenceLength=${src.reference.length}`);
     }
 
+    /**
+     * The destination's SHAPE — which fields were sent and how long each
+     * value was — and never a value.
+     *
+     * `withheld=[destination]` was correct and useless. Two KES disburses
+     * failed on the mobile number's length and neither log could say what
+     * length had been sent, so confirming a one-character fix meant
+     * deploying and failing again. The length is exactly what Kora
+     * complains about, and it identifies nobody.
+     */
+    const dest = src.destination;
+    if (dest && typeof dest === 'object') {
+        const d = dest as Record<string, unknown>;
+        const shape: string[] = [];
+        if (typeof d.type === 'string') shape.push(`type=${d.type}`);
+        for (const [group, value] of Object.entries(d)) {
+            if (group === 'type' || !value || typeof value !== 'object') continue;
+            for (const [field, v] of Object.entries(value as Record<string, unknown>)) {
+                shape.push(`${group}.${field}:len=${String(v ?? '').length}`);
+            }
+        }
+        if (shape.length) parts.push(`destination{${shape.join(' ')}}`);
+    }
+
     const withheld = Object.keys(src).filter(
-        (k) => k !== 'reference' && !(LOG_SAFE_KEYS as readonly string[]).includes(k),
+        (k) =>
+            k !== 'reference' &&
+            k !== 'destination' &&
+            !(LOG_SAFE_KEYS as readonly string[]).includes(k),
     );
     if (withheld.length) parts.push(`withheld=[${withheld.join(',')}]`);
 
@@ -211,6 +238,28 @@ export function safeRequestSummary(body: unknown): string {
  * `data`, keyed by field. Logging only the top-level message loses every
  * useful thing about the failure.
  */
+/**
+ * Blank out anything that looks like an account identifier, keeping its
+ * length.
+ *
+ * Kora's validation details sometimes quote the offending VALUE back:
+ * "phoneNumber with value 233 548 668 726 fails to match the required
+ * pattern". That line is the single most useful thing in a failed disburse
+ * — and writing it to a log puts a recipient's phone number in the log,
+ * permanently, for everyone with log access.
+ *
+ * The length is what the complaint is actually about ("should only be 12
+ * characters"), so the length is what is kept. Six digits is the floor
+ * because an amount like 644.44 must survive untouched; a NUBAN is ten, a
+ * mobile number twelve.
+ */
+function redactIdentifiers(text: string): string {
+    return text.replace(/\d[\d\s-]{5,}\d/g, (run) => {
+        const digits = run.replace(/\D/g, '');
+        return `«${digits.length} digits»`;
+    });
+}
+
 function fieldErrors(data: unknown): string {
     if (!data || typeof data !== 'object') return '';
     return Object.entries(data as Record<string, unknown>)
@@ -429,7 +478,15 @@ export async function koraRequest<T>(req: KoraRequest): Promise<T> {
     // Read before classify, which uses it: AA024 arrives as a 503 and has to
     // be recognised as a business answer rather than an outage.
     const code = classify(status, message, koraCode);
-    const detail = status === 422 ? fieldErrors(body?.data) : '';
+    /**
+     * Was 422 only. A 400 carries field errors too and they were being
+     * thrown away — on 17 Dec a KES disburse failed 400 with an EMPTY
+     * detail, and the one line that would have named the bad field had
+     * been discarded two lines earlier.
+     *
+     * Redacted, because Kora quotes values back. See redactIdentifiers.
+     */
+    const detail = redactIdentifiers(fieldErrors(body?.data));
 
     clog.error('Kora payout request failed', {
         operation: req.operation,
