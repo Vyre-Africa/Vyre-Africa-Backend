@@ -189,20 +189,31 @@ function mobileMoneyBlock(d: MobileMoneyDestination): Record<string, unknown> {
     if (!number) reject('The mobile number is required.');
 
     /**
-     * Sent as given.
+     * MEASURED 17 Dec, on real KES disburses:
      *
-     * Nuvion's momo rail measured strictly: `+254712345678` was accepted
-     * while `254712345678`, `0712345678` and `+254 712 345 678` were all
-     * refused, so the plus, the country code and the absence of spaces were
-     * each load-bearing. Kora's requirement is UNMEASURED, and normalising
-     * on a guess would be the worst of both — a number silently rewritten
-     * into a format the provider does not want.
+     *   mobile_number — exactly 12 characters, digits only. Kora:
+     *     "should only be 12 characters, no less, no more". The leading
+     *     plus makes it 13 and is stripped by the caller.
      *
-     * So whatever writes this column owns the format, exactly as it did
-     * before. The first real GHS payout tells us what to normalise to, and
-     * then it belongs here.
+     *   operator — REQUIRED, and the one thing that was missing. Kora's
+     *     payout documentation: "you need to input the mobile money
+     *     operator slug of the transaction in the mobile_money.operator
+     *     field." Omitting it gives 400 "One or more fields are invalid"
+     *     naming NO field, which looks structural and is not.
+     *
+     * This is the opposite of Nuvion, which took E.164 WITH the plus. Two
+     * providers, two formats, one stored value — each is given what it
+     * asks for at the point of the call.
      */
-    return { mobile_number: number };
+    const operator = d.operator?.trim();
+    if (!operator) {
+        reject(
+            'A mobile money operator is required. Kora needs the operator slug '
+            + '(safaricom-ke, mtn-gh and so on) and refuses the payout without it.',
+        );
+    }
+
+    return { mobile_number: number, operator };
 }
 
 function cryptoBlock(d: CryptoDestination): Record<string, unknown> {

@@ -109,16 +109,20 @@ export interface MobileMoneyDestination {
     kind: 'mobileMoney';
 
     /**
-     * The whole destination. Kora requires NO operator or network field —
-     * measured on both GHS and KES — and infers the network from the
-     * number.
+     * ⚠️ CORRECTED 17 Dec. This said Kora requires NO operator field and
+     * infers the network from the number. That was WRONG, and it cost
+     * several failed disburses to find out. Kora's own payout
+     * documentation:
      *
-     * That removes a problem rather than moving it. Nuvion required a
-     * scheme per network, and an "AirtelTigo" paste was genuinely ambiguous
-     * between its `airtel` and `tigo` values, so the parser refused to
-     * resolve it and asked the user. Here there is nothing to resolve.
+     *   "For a successful mobile money payout, you need to input the
+     *    mobile money operator slug of the transaction in the
+     *    mobile_money.operator field."
      *
-     * ── But the operator limits create a problem of their own ────────
+     * Without it the API answers 400 "One or more fields are invalid" with
+     * NO field named — which reads like a structural problem and is
+     * actually a missing required key.
+     *
+     * ── The limits, which the operator now resolves ──────────────────
      *
      * Measured 10 Dec, /misc/mobile-money?countryCode=KE:
      *
@@ -128,21 +132,23 @@ export interface MobileMoneyDestination {
      *     T-Kash     63907  min 50   max 200,000
      *     Telcom     97     min 50   max 200,000
      *
-     * The ceilings differ by a factor of two and the floors by five. And
-     * because Kora picks the operator from the number, WE CANNOT KNOW WHICH
-     * ONE WILL APPLY before sending.
-     *
-     * So the only safe envelope is the intersection: the HIGHEST of the
-     * minimums and the LOWEST of the maximums. For Kenya that is 50 to
-     * 100,000 KES. Using Safaricom's 150,000 because most numbers are
-     * Safaricom would fail on Equitel, and it would fail after the user was
-     * told the amount was fine.
-     *
-     * A per-prefix operator lookup would widen that, and it is the kind of
-     * table that rots the moment a range is reallocated. Narrower limits
-     * that are always right beat wider ones that are usually right.
+     * The ceilings differ by a factor of two and the floors by five — and
+     * since the operator is now NAMED rather than inferred, the limits that
+     * apply are known before sending. The intersection no longer has to be
+     * used as a stand-in for not knowing.
      */
     mobileNumber: string;
+
+    /**
+     * Kora's operator slug: `safaricom-ke`, `mtn-gh`, `airtel-ke`, and so
+     * on, from GET /api/v1/misc/mobile-money?countryCode=.
+     *
+     * The SLUG, not the numeric mobileMoneyCode. Resolve takes the code and
+     * disburse takes the slug — two identifiers for the same operator, and
+     * they are not interchangeable. The payment detail stores the slug in
+     * `scheme`.
+     */
+    operator?: string;
 }
 
 export interface CryptoDestination {

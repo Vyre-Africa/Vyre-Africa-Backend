@@ -58,11 +58,23 @@ eq('NIBSS code passes through', nibss.destination.bank_account.bank, '000014');
 // ── mobile money: one field, no operator ──
 const mm = toDisbursePayload(ngn({
     money: { amount: '50', currency: 'GHS' },
-    destination: { kind: 'mobileMoney', mobileNumber: '+233501234567' },
+    // operator is REQUIRED on disburse (measured 17 Dec); without it Kora
+    // answers 400 naming no field at all.
+    destination: { kind: 'mobileMoney', mobileNumber: '233501234567', operator: 'mtn-gh' },
 })) as any;
 eq('momo type', mm.destination.type, 'mobile_money');
-eq('momo block is exactly {mobile_number}', Object.keys(mm.destination.mobile_money), ['mobile_number']);
-eq('momo number sent as given', mm.destination.mobile_money.mobile_number, '+233501234567');
+// Both of these asserted the OPPOSITE until 17 Dec, from a reading of the
+// docs rather than a disburse. Kora requires the operator slug, and the
+// number must be 12 characters with no plus — the two facts that several
+// failed KES payouts established.
+eq('momo block carries the number AND the operator',
+   Object.keys(mm.destination.mobile_money).sort(), ['mobile_number', 'operator']);
+eq('momo number is digits only, no plus',
+   mm.destination.mobile_money.mobile_number, '233501234567');
+eq('momo number is 12 characters',
+   String(mm.destination.mobile_money.mobile_number).length, 12);
+eq('momo operator is the slug, not the numeric code',
+   mm.destination.mobile_money.operator, 'mtn-gh');
 
 // ── crypto ──
 const cr = toDisbursePayload(ngn({
