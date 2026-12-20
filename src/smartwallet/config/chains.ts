@@ -1,0 +1,326 @@
+/**
+ * ═══════════════════════════════════════════════════════════════════════
+ *  The chain table
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * Every chain Smart Wallets can serve for us, and nothing else. This file
+ * is pure: no SDK import, no network, no env read at module load. It is
+ * the first thing built and the first thing tested, because every other
+ * file in the module asks it a question.
+ *
+ * ── Why `ChainKey` is a closed union ─────────────────────────────────
+ *
+ * XRP is configured in blockchain.config.ts:171 and has NO Smart Wallets
+ * path — it is not in Tatum's `WalletChain` enum at all. Leaving it out of
+ * the union makes `chainEntry('XRP')` a compile error instead of a runtime
+ * surprise in a payout. Stellar is the only chain Tatum covers in that
+ * family, and we do not run it.
+ *
+ * The keys are OUR internal names, the ones already used in
+ * blockchain.config.ts and SweepJobData.chain, so callers do not have to
+ * translate twice.
+ */
+
+/** Our internal chain names. XRP is deliberately absent — see above. */
+export type ChainKey =
+    | 'ETHEREUM'
+    | 'POLYGON'
+    | 'BSC'
+    | 'BASE'
+    | 'ARBITRUM'
+    | 'OPTIMISM'
+    | 'TRON'
+    | 'BTC'
+    | 'LTC'
+    | 'SOLANA';
+
+export type Curve = 'SECP256K1' | 'ED25519';
+
+/**
+ * CAIP-2 namespace. This is what an address is keyed by in
+ * `getClientDetails().metadata.namespaces` — NOT the full chain id. All six
+ * EVM chains share `eip155`, and therefore share one address.
+ */
+export type Namespace = 'eip155' | 'solana' | 'tron' | 'bip122';
+
+export interface ChainEntry {
+    key: ChainKey;
+
+    /**
+     * The `WalletChain` enum VALUE, which is what the API matches on.
+     *
+     * Stored as a string rather than imported from the SDK on purpose: the
+     * SDK is ESM-only (see core/sdk.ts) and this file must stay importable
+     * from CommonJS without awaiting anything. chains.test.ts asserts these
+     * against the real enum when the SDK is installed, which is where the
+     * two of them are kept honest.
+     */
+    walletChain: string;
+
+    curve: Curve;
+    namespace: Namespace;
+
+    /**
+     * Whether Tatum's gas sponsorship covers this chain.
+     *
+     * MEASURED NOWHERE YET — this column is from the Gas Sponsorship doc
+     * dated 27 Nov 2026, which states it three times across three pages:
+     * "Tron and Stellar transactions aren't sponsored, so the sending
+     * wallet needs native tokens (TRX, XLM) for fees."
+     *
+     * Settle it with `getGasSponsorshipChains()`, which lists every chain
+     * in the account's configuration. If TRON comes back with an allowance,
+     * this flag is wrong and the Tron fund-then-sweep step is unnecessary.
+     *
+     * Note also that "sponsored" means WE pay from a per-chain allowance
+     * (`updateGasSponsorship({ value })`, in native units), not that Tatum
+     * absorbs the cost. An exhausted allowance presents as a signing
+     * failure, not a billing message.
+     */
+    sponsored: boolean;
+
+    /**
+     * UTXO chains have no gas to sponsor: the fee comes out of the inputs
+     * being spent, so a 1 BTC sweep lands slightly under 1 BTC. That is
+     * arithmetic, not policy, and no third party can pay it. Separate from
+     * `sponsored` so a caller can tell "nobody sponsors this" from "the
+     * wallet must hold native tokens".
+     */
+    feeFromInputs: boolean;
+
+    /**
+     * Tatum RPC Gateway host, WITHOUT the API key. `rpcUrl()` appends it.
+     * null for Tron, which signs through a managed gateway and ignores any
+     * rpcUrl passed (SDK 0.7.1+), though the field is still required by the
+     * TypeScript types.
+     */
+    rpcHost: string | null;
+
+    nativeToken: string;
+    decimals: number;
+}
+
+const TABLE: Record<ChainKey, ChainEntry> = {
+    ETHEREUM: {
+        key: 'ETHEREUM',
+        walletChain: 'eip155:1',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://ethereum-mainnet.gateway.tatum.io',
+        nativeToken: 'ETH',
+        decimals: 18,
+    },
+    POLYGON: {
+        key: 'POLYGON',
+        walletChain: 'eip155:137',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://polygon-mainnet.gateway.tatum.io',
+        // POL, not MATIC. The rebrand landed; gaspump.service.ts:17 still
+        // sends 'MATIC' as Tatum's chain param, which is a different field
+        // on a different (v3) API and is correct there.
+        nativeToken: 'POL',
+        decimals: 18,
+    },
+    BSC: {
+        key: 'BSC',
+        walletChain: 'eip155:56',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://bsc-mainnet.gateway.tatum.io',
+        nativeToken: 'BNB',
+        decimals: 18,
+    },
+    BASE: {
+        key: 'BASE',
+        walletChain: 'eip155:8453',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://base-mainnet.gateway.tatum.io',
+        nativeToken: 'ETH',
+        decimals: 18,
+    },
+    ARBITRUM: {
+        key: 'ARBITRUM',
+        walletChain: 'eip155:42161',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        // Arbitrum One. The gateway host says "arbitrum-one-mainnet" while
+        // the testnet host says "arbitrum-one-sepolia" — neither matches
+        // the enum name, so both are copied verbatim from the docs rather
+        // than derived.
+        rpcHost: 'https://arbitrum-one-mainnet.gateway.tatum.io',
+        nativeToken: 'ETH',
+        decimals: 18,
+    },
+    OPTIMISM: {
+        key: 'OPTIMISM',
+        walletChain: 'eip155:10',
+        curve: 'SECP256K1',
+        namespace: 'eip155',
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://optimism-mainnet.gateway.tatum.io',
+        nativeToken: 'ETH',
+        decimals: 18,
+    },
+    SOLANA: {
+        key: 'SOLANA',
+        walletChain: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+        curve: 'ED25519',
+        namespace: 'solana',
+        // Sponsored, but via a gas-sponsor ACCOUNT whose address and balance
+        // are part of the chain's sponsorship config — a balance to keep
+        // funded, not an allowance. `gasSponsor` is non-null on Solana only.
+        sponsored: true,
+        feeFromInputs: false,
+        rpcHost: 'https://solana-mainnet.gateway.tatum.io',
+        nativeToken: 'SOL',
+        decimals: 9,
+    },
+    TRON: {
+        key: 'TRON',
+        walletChain: 'tron:mainnet',
+        curve: 'SECP256K1',
+        namespace: 'tron',
+        sponsored: false,
+        feeFromInputs: false,
+        rpcHost: null,
+        nativeToken: 'TRX',
+        decimals: 6,
+    },
+    BTC: {
+        key: 'BTC',
+        // Bitcoin's enum value adds a `-p2wpkh` suffix the standard CAIP-2
+        // id does not have. Pass the enum value, not the standard id.
+        walletChain: 'bip122:000000000019d6689c085ae165831e93-p2wpkh',
+        curve: 'SECP256K1',
+        namespace: 'bip122',
+        sponsored: false,
+        feeFromInputs: true,
+        rpcHost: 'https://bitcoin-mainnet.gateway.tatum.io',
+        nativeToken: 'BTC',
+        decimals: 8,
+    },
+    LTC: {
+        key: 'LTC',
+        // 31 characters, not 32: the enum uses a truncated genesis hash
+        // prefix. The standard CAIP-2 id ends `...6e98`. Copied verbatim
+        // from the docs; chains.test.ts pins the length so a "helpful"
+        // correction to 32 gets caught.
+        walletChain: 'bip122:12a765e31ffd4059bada1e25190f6e9',
+        curve: 'SECP256K1',
+        namespace: 'bip122',
+        sponsored: false,
+        feeFromInputs: true,
+        rpcHost: 'https://litecoin-mainnet.gateway.tatum.io',
+        nativeToken: 'LTC',
+        decimals: 8,
+    },
+};
+
+/** Testnet counterparts, for the pilot. Same keys. */
+const TESTNET: Partial<Record<ChainKey, { walletChain: string; rpcHost: string | null }>> = {
+    ETHEREUM: { walletChain: 'eip155:11155111', rpcHost: 'https://ethereum-sepolia.gateway.tatum.io' },
+    POLYGON: { walletChain: 'eip155:80002', rpcHost: 'https://polygon-amoy.gateway.tatum.io' },
+    BSC: { walletChain: 'eip155:97', rpcHost: 'https://bsc-testnet.gateway.tatum.io' },
+    BASE: { walletChain: 'eip155:84532', rpcHost: 'https://base-sepolia.gateway.tatum.io' },
+    ARBITRUM: { walletChain: 'eip155:421614', rpcHost: 'https://arbitrum-one-sepolia.gateway.tatum.io' },
+    OPTIMISM: { walletChain: 'eip155:11155420', rpcHost: 'https://optimism-testnet.gateway.tatum.io' },
+    SOLANA: { walletChain: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1', rpcHost: 'https://solana-devnet.gateway.tatum.io' },
+    TRON: { walletChain: 'tron:nile', rpcHost: null },
+    BTC: { walletChain: 'bip122:000000000933ea01ad0ee984209779ba-p2wpkh', rpcHost: 'https://bitcoin-testnet.gateway.tatum.io' },
+    // Litecoin testnet is not in the documented table. Absent rather than
+    // guessed: a wrong enum value fails at send time, after a wallet exists.
+};
+
+const KEYS = Object.keys(TABLE) as ChainKey[];
+
+/** Every chain we serve. */
+export function allChains(): ChainEntry[] {
+    return KEYS.map((k) => TABLE[k]);
+}
+
+/**
+ * Narrowing guard. Use this on anything arriving from outside the module —
+ * `SweepJobData.chain` and `ChainConfig.blockchain` are both plain strings,
+ * and 'XRP' is a value either of them can legitimately hold.
+ */
+export function isSmartWalletChain(chain: string): chain is ChainKey {
+    return Object.prototype.hasOwnProperty.call(TABLE, chain);
+}
+
+/**
+ * Throws rather than returning undefined. A missing chain is a
+ * programming error or an XRP row reaching code that cannot serve it, and
+ * both deserve to stop here instead of becoming `undefined.curve` later.
+ */
+export function chainEntry(chain: string, network: 'mainnet' | 'testnet' = 'mainnet'): ChainEntry {
+    if (!isSmartWalletChain(chain)) {
+        throw new Error(
+            `No Smart Wallets path for chain "${chain}". Supported: ${KEYS.join(', ')}.`,
+        );
+    }
+    const base = TABLE[chain];
+    if (network === 'mainnet') return base;
+
+    const t = TESTNET[chain];
+    if (!t) throw new Error(`No documented testnet for ${chain}.`);
+    return { ...base, walletChain: t.walletChain, rpcHost: t.rpcHost };
+}
+
+/** Which share signs for this chain. */
+export function curveFor(chain: string, network?: 'mainnet' | 'testnet'): Curve {
+    return chainEntry(chain, network).curve;
+}
+
+/**
+ * Which address belongs to this chain.
+ *
+ * Returns a namespace, not an address, and the caller looks it up — the
+ * point being that six EVM chains return 'eip155' and therefore share one
+ * address. Anything that assumes an address per chain breaks here, loudly,
+ * which is the intent.
+ */
+export function namespaceFor(chain: string, network?: 'mainnet' | 'testnet'): Namespace {
+    return chainEntry(chain, network).namespace;
+}
+
+/**
+ * Build the RPC URL, API key included.
+ *
+ * ⚠️ The returned string is a SECRET. The SDK does not send an `x-api-key`
+ * header to the RPC endpoint, so the key has to live in the path — which
+ * means this value must never be logged, returned to a client, or stored.
+ * Built per call rather than held in config so there is one place to audit.
+ *
+ * Tron ignores the rpcUrl entirely (managed gateway) but the SDK's types
+ * still require the field, so a placeholder is returned rather than an
+ * empty string: an empty string reads like a bug at the call site.
+ */
+export function rpcUrl(
+    chain: string,
+    apiKey: string,
+    network?: 'mainnet' | 'testnet',
+): string {
+    const entry = chainEntry(chain, network);
+    if (!apiKey) throw new Error(`Cannot build an RPC URL for ${entry.key} without an API key.`);
+    if (entry.rpcHost === null) return 'https://managed-gateway.invalid/tron';
+    return `${entry.rpcHost}/${apiKey}`;
+}
+
+/** Does this chain need the sending wallet to hold native tokens for fees? */
+export function needsNativeForFees(chain: string, network?: 'mainnet' | 'testnet'): boolean {
+    const entry = chainEntry(chain, network);
+    return !entry.sponsored && !entry.feeFromInputs;
+}
