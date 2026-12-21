@@ -40,7 +40,7 @@ import 'dotenv/config';
  */
 
 import { allChains, chainEntry } from '../config/chains';
-import { custodian, tatumApiKey } from '../core/sdk';
+import { custodian, rawApi, tatumApiKey } from '../core/sdk';
 import { sponsorship, tatumSponsorshipApi } from '../tx/sponsorship';
 import { classify, redact, SmartWalletError } from '../core/errors';
 import { nodeProcess } from '../core/env';
@@ -50,6 +50,21 @@ declare const console: { log(...a: unknown[]): void };
 const line = (c = '─') => console.log(c.repeat(72));
 const argv = nodeProcess.argv.slice(2);
 const DO_IT = argv.includes('--activate');
+/**
+ * MEASURED 21 Dec 2026: createClient with isAccountAbstracted:true was
+ * refused 400 —
+ *
+ *   "Account abstraction is not enabled for this account. Enable it with
+ *    PUT /v4/wallets/enable-account-abstraction, then retry."
+ *
+ * So there are TWO switches, and account abstraction is the prerequisite
+ * for the one we came for. It is an ACCOUNT-LEVEL setting, not per client,
+ * which is why it takes a flag of its own rather than riding along with
+ * --activate.
+ */
+const ENABLE_AA = argv.includes('--enable-aa');
+/** Activate without account abstraction, deferring that decision. */
+const NO_AA = argv.includes('--no-aa');
 
 function report(err: unknown): void {
     console.log(`  ✗ ${classify(err)}`);
@@ -161,7 +176,37 @@ async function main() {
     line();
     console.log('WHAT --activate WOULD DO');
     line();
-    console.log('  POST /v4/wallets/clients   { isAccountAbstracted: true }');
+
+    if (!ENABLE_AA && !NO_AA) {
+        console.log('  Two switches, and this needs a choice. Account abstraction is OFF');
+        console.log('  on this account, and createClient with it on is refused:');
+        console.log();
+        console.log('    400  "Account abstraction is not enabled for this account.');
+        console.log('          Enable it with PUT /v4/wallets/enable-account-abstraction"');
+        console.log();
+        console.log('  --enable-aa   PUT /v4/wallets/enable-account-abstraction, then create');
+        console.log('                an account-abstracted client.');
+        console.log('                ⚠️  ACCOUNT-LEVEL. Every EVM address this account ever');
+        console.log('                issues becomes an ERC-4337 contract account rather than');
+        console.log('                a plain EOA. It is also the ONLY way to get gas');
+        console.log('                sponsorship, which is what retires the gas pump.');
+        console.log();
+        console.log('  --no-aa       Create a plain client. Activates Smart Wallets now and');
+        console.log('                changes no account setting, but there is no sponsorship');
+        console.log('                for it — so every address would need its own native gas,');
+        console.log('                on every chain, which is the problem we started with.');
+        console.log();
+        console.log('  Each CLIENT still chooses independently afterwards; enabling it at the');
+        console.log('  account only makes the choice available.');
+        line();
+        return;
+    }
+
+    const abstracted = !NO_AA;
+    if (ENABLE_AA) {
+        console.log('  PUT  /v4/wallets/enable-account-abstraction   (account-level)');
+    }
+    console.log(`  POST /v4/wallets/clients   { isAccountAbstracted: ${abstracted} }`);
     console.log();
     console.log('  Creates ONE client. Account abstraction on, because that is what');
     console.log('  enables gas sponsorship on EVM — and it also makes every EVM address');
@@ -182,10 +227,28 @@ async function main() {
         return;
     }
 
+    if (ENABLE_AA) {
+        console.log('  enabling account abstraction…');
+        try {
+            const api = await rawApi();
+            await api.put('/v4/wallets/enable-account-abstraction');
+            console.log('  ✓ account abstraction enabled');
+        } catch (err) {
+            console.log();
+            report(err);
+            console.log();
+            console.log('  The endpoint came from Tatum\'s own 400, so if this refuses too');
+            console.log('  the path or the plan is the issue — one for support@tatum.io.');
+            console.log('  Nothing was created; --no-aa still activates without it.');
+            nodeProcess.exit(1);
+        }
+        console.log();
+    }
+
     console.log('  creating…');
     let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean };
     try {
-        created = await list.createClient({ body: { isAccountAbstracted: true } });
+        created = await list.createClient({ body: { isAccountAbstracted: abstracted } });
     } catch (err) {
         console.log();
         report(err);

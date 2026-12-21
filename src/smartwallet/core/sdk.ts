@@ -121,6 +121,28 @@ export async function sdk(): Promise<TatumWalletsSdkType> {
     return sdkInstance;
 }
 
+/**
+ * The generic authenticated HTTP client, for endpoints the typed surface
+ * does not cover.
+ *
+ * `PUT /v4/wallets/enable-account-abstraction` is one: MEASURED 21 Dec
+ * 2026, the SDK has no method for it and no mention of account
+ * abstraction anywhere in its declarations beyond the
+ * `isAccountAbstracted` flag on createClient. Tatum's own 400 names the
+ * endpoint, so it exists and is simply unwrapped.
+ *
+ * Used sparingly and only where the typed surface has a hole. Anything
+ * reachable through `custodian()` goes through `custodian()`.
+ */
+export async function rawApi(): Promise<{
+    get<T = unknown>(path: string): Promise<T>;
+    post<T = unknown>(path: string, body?: unknown): Promise<T>;
+    put<T = unknown>(path: string, body?: unknown): Promise<T>;
+}> {
+    const instance = await sdk();
+    return (instance as unknown as { api: never }).api;
+}
+
 /** Shorthand for the custodian surface. */
 export async function custodian(): Promise<CustodianApiType> {
     return (await sdk()).custodian;
