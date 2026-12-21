@@ -41,6 +41,7 @@
  * the project ever does move to ESM, this file is the only one to change.
  */
 
+import { envAny } from './env';
 import type {
     TatumWalletsSdk as TatumWalletsSdkType,
     WalletsClient as WalletsClientType,
@@ -84,7 +85,10 @@ export function loadSdk(): Promise<typeof import('@tatumio/wallet-sdk')> {
  * Tatum.
  */
 function apiKey(): string {
-    const key = process.env.TATUM_API_KEY ?? process.env.TATUM_LIVE_KEY;
+    // Via core/env.ts, not a bare `process.env`: see that file — ts-node
+    // on TS 6.0.3 with @types/node 24 cannot resolve the node globals for
+    // a single-file compile, and this exact line was the failure.
+    const key = envAny('TATUM_API_KEY', 'TATUM_LIVE_KEY');
     if (!key) {
         throw new Error(
             'TATUM_API_KEY is not set. Smart Wallets custodian operations need it; ' +

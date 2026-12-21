@@ -9,7 +9,30 @@
         "esModuleInterop": true,
         "strict": true,
         "skipLibCheck": true,
-        "jsx": "react-jsx"
+        "jsx": "react-jsx",
+
+        // Without this, ts-node cannot resolve the node globals and ANY
+        // file reading process.env, Buffer or a node builtin fails with
+        //
+        //   TS2591: Cannot find name 'process'. Do you need to install
+        //           type definitions for node?
+        //
+        // even though @types/node is installed. The cause is the version
+        // pair: TypeScript 6.0.3 against @types/node 24.1.0, whose
+        // typesVersions map stops at "<=5.7", so TS 6 falls through to the
+        // root declarations and they do not load for a single-file compile.
+        // `tsc --noEmit` over the whole project was unaffected, which is
+        // why this went unnoticed — the suites were being run with
+        // --transpile-only, and only an explicitly named entry file hit it.
+        //
+        // Naming "node" explicitly restores it. Measured: tsc stays at the
+        // same 125 errors, and every suite now runs under plain `ts-node`
+        // with full type checking rather than --transpile-only.
+        //
+        // Several scripts carry their own `declare const process` as a
+        // local workaround (kora-payout-probe.ts:70 among them). Those are
+        // now redundant and can go whenever someone is in the file.
+        "types": ["node"]
     },
     "exclude": [
         "node_modules",
