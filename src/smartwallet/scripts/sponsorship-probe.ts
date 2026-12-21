@@ -41,12 +41,76 @@ import 'dotenv/config';
 import { allChains, chainEntry } from '../config/chains';
 import { custodian, tatumApiKey } from '../core/sdk';
 import { sponsorship, tatumSponsorshipApi } from '../tx/sponsorship';
-import { classify, redact } from '../core/errors';
+import { classify, redact, SmartWalletError } from '../core/errors';
 
 declare const console: { log(...a: unknown[]): void };
 declare const process: { argv: string[]; exit(c?: number): never; env: Record<string, string | undefined> };
 
 const line = (c = '─') => console.log(c.repeat(72));
+
+/** What actually came back, for someone reading a terminal. */
+function report(err: unknown): void {
+    const code = classify(err);
+    console.log(`  \u2717 ${code}`);
+    if (err instanceof SmartWalletError) {
+        const status = err.meta.providerStatus;
+        const detail = err.meta.detail;
+        if (status !== undefined) console.log(`    providerStatus  ${String(status)}`);
+        if (detail) console.log(`    detail          ${String(detail)}`);
+        if (status === undefined && !detail) {
+            console.log('    (the provider named no status and no detail)');
+        }
+    } else {
+        console.log(`    ${redact((err as Error).message).slice(0, 220)}`);
+    }
+}
+
+/**
+ * Narrow down an auth failure.
+ *
+ * getGasSponsorshipChains failing tells us little on its own: the key
+ * could be wrong, or fine but without custodian scope, or fine and
+ * scoped but on an account where Smart Wallets was never switched on.
+ * listClients is the lightest custodian call there is, so if THAT works
+ * the key and scope are good and the problem is narrower.
+ */
+async function isolate(): Promise<void> {
+    line();
+    console.log('NARROWING IT DOWN');
+    line();
+    try {
+        const c = await custodian();
+        const page = await (c as unknown as {
+            listClients(o: { query: { take: number } }): Promise<{ metadata?: { total?: number } }>;
+        }).listClients({ query: { take: 1 } });
+
+        console.log('  listClients SUCCEEDED, so the API key and its custodian scope are fine.');
+        console.log(`  clients on this account: ${page?.metadata?.total ?? 'unknown'}`);
+        console.log();
+        console.log('  So the failure is specific to gas sponsorship. Most likely it is');
+        console.log('  not configured on this account at all \u2014 which, if so, is itself the');
+        console.log('  answer about Tron, and about whose money pays the gas.');
+        console.log('  Worth confirming with Tatum rather than inferring it from a 401.');
+    } catch (err2) {
+        console.log('  listClients ALSO failed:');
+        report(err2);
+        console.log();
+        const code = classify(err2);
+        if (code === 'PROVIDER_UNAUTHORIZED') {
+            console.log('  Both custodian calls refused, so this is the key itself, not');
+            console.log('  one endpoint. Three things to check, cheapest first:');
+            console.log();
+            console.log('   1. Is TATUM_API_KEY a SMART WALLETS key? An existing v3/v4 key');
+            console.log('      for RPC or Data does not necessarily carry custodian scope.');
+            console.log('      Smart Wallets is self-service: a key can be made for it in');
+            console.log('      the Tatum dashboard.');
+            console.log('   2. Mainnet or testnet? Tatum keys are environment-scoped, and a');
+            console.log('      testnet key cannot read a mainnet configuration.');
+            console.log('   3. Is the key the one the dashboard currently shows? The value');
+            console.log('      in .env may predate a rotation.');
+        }
+    }
+}
 
 async function main() {
     line();
@@ -77,10 +141,14 @@ async function main() {
     try {
         rows = await sp.status();
     } catch (err) {
-        console.log(`  ✗ ${classify(err)}`);
-        console.log(`    ${redact((err as Error).message).slice(0, 200)}`);
-        console.log('\n  Could not read the configuration, so nothing is settled.');
-        console.log('  A 401 means the API key is wrong; 403 means it lacks custodian scope.');
+        // ⚠️ Print meta.detail, NOT err.message. wrap() replaces the message
+        // with the customer-facing sentence and moves the provider's own
+        // words to meta.detail — so reading .message here showed an
+        // operator "this network is temporarily unavailable", which is
+        // both useless and untrue. The first version of this probe did
+        // exactly that.
+        report(err);
+        await isolate();
         process.exit(1);
     }
 

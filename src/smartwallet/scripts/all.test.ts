@@ -35,7 +35,7 @@ for (const suite of SUITES) {
     // which this runner would have reported as four silent failures.
     const run = spawnSync(
         process.execPath,
-        [path.join(process.cwd(), 'node_modules', 'ts-node', 'dist', 'bin.js'), '--transpile-only', file],
+        [path.join(process.cwd(), 'node_modules', 'ts-node', 'dist', 'bin.js'), file],
         { encoding: 'utf8', cwd: process.cwd() },
     );
 
