@@ -1,0 +1,220 @@
+import 'dotenv/config';
+/* eslint-disable no-console */
+/**
+ * ═══════════════════════════════════════════════════════════════════════
+ *  Activate Smart Wallets on this account
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *     npx ts-node src/smartwallet/scripts/activate-probe.ts            (dry run)
+ *     npx ts-node src/smartwallet/scripts/activate-probe.ts --activate (writes)
+ *
+ * ⚠️ WRITES. The first write of this migration. Dry run by default, in the
+ * same shape as kora-disburse-probe.ts, because a flag is cheaper than an
+ * undo.
+ *
+ * ── Why this exists ──────────────────────────────────────────────────
+ *
+ * MEASURED 21 Dec 2026. getGasSponsorshipChains returned 403:
+ *
+ *   "Smart Wallets are not activated for this account yet. Activate them
+ *    by creating your first client with POST /v4/wallets/clients;
+ *    activation is automatic and available on every plan."
+ *
+ * while listClients succeeded and reported 0 clients. So the API key and
+ * its custodian scope are fine and nothing is misconfigured — the product
+ * is simply off, and creating a client turns it on.
+ *
+ * ── What it deliberately does NOT do ─────────────────────────────────
+ *
+ * It creates a client and stops. It does NOT call generateWallet().
+ *
+ * generateWallet() returns the client shares ONCE and Tatum never stores
+ * them. With the Prisma layer still unwritten there is nowhere to put
+ * them, so generating here would mint a wallet whose share is lost the
+ * moment this process exits. A client with no wallet holds no keys and
+ * can lose nothing.
+ *
+ * It also does not print the clientApiKey. That key authorises every
+ * operation on its client's wallet, and terminal scrollback is not a
+ * secret store — a lesson this project has already paid for once.
+ */
+
+import { allChains, chainEntry } from '../config/chains';
+import { custodian, tatumApiKey } from '../core/sdk';
+import { sponsorship, tatumSponsorshipApi } from '../tx/sponsorship';
+import { classify, redact, SmartWalletError } from '../core/errors';
+import { nodeProcess } from '../core/env';
+
+declare const console: { log(...a: unknown[]): void };
+
+const line = (c = '─') => console.log(c.repeat(72));
+const argv = nodeProcess.argv.slice(2);
+const DO_IT = argv.includes('--activate');
+
+function report(err: unknown): void {
+    console.log(`  ✗ ${classify(err)}`);
+    if (err instanceof SmartWalletError) {
+        if (err.meta.providerStatus !== undefined) console.log(`    providerStatus  ${String(err.meta.providerStatus)}`);
+        if (err.meta.detail) console.log(`    detail          ${String(err.meta.detail)}`);
+    } else {
+        console.log(`    ${redact((err as Error).message).slice(0, 220)}`);
+    }
+}
+
+async function readSponsorship(label: string): Promise<boolean> {
+    line();
+    console.log(label);
+    line();
+    const sp = sponsorship({ api: tatumSponsorshipApi(custodian as never) });
+    try {
+        const rows = await sp.status();
+        if (!rows.length) {
+            console.log('  (empty — no chain is configured for sponsorship)');
+            return true;
+        }
+        for (const r of rows) {
+            const mark = r.configured ? '✓' : '·';
+            console.log(`  ${mark} ${String(r.chain).padEnd(22)} limit=${String(r.allowanceLimit ?? '—').padEnd(12)} used=${String(r.used ?? '—').padEnd(12)} txs=${r.transactionCount ?? '—'}`);
+            if (r.sponsorAddress) console.log(`      solana sponsor ${r.sponsorAddress}  balance=${r.sponsorBalance ?? '—'}`);
+        }
+
+        // The question this whole probe chain exists to answer.
+        const tronId = chainEntry('TRON').walletChain;
+        const tron = rows.find((r) => r.chain === 'TRON' || r.chain === tronId);
+        console.log();
+        if (!tron) {
+            console.log('  TRON: absent from the configuration.');
+            console.log('  → chains.ts sponsored:false is correct. The sending wallet pays TRX,');
+            console.log('    so a fund-then-sweep step stays for Tron and only Tron.');
+        } else if (tron.configured) {
+            console.log('  ⚠️  TRON: configured, WITH an allowance.');
+            console.log('  → chains.ts sponsored:false is WRONG. Flip it, let the assertion in');
+            console.log('    chains.test.ts fail, update it, and drop the Tron step from the plan.');
+        } else {
+            console.log('  TRON: listed but with no allowance and no sponsor account.');
+            console.log('  → Listed is not sponsoring. Treat as unsponsored until a transfer says otherwise.');
+        }
+
+        const funded = rows.filter((r) => r.allowanceLimit);
+        console.log();
+        if (funded.length) {
+            console.log(`  ${funded.length} chain(s) report a gasAllowanceLimit in native units — a budget on`);
+            console.log('  THIS account, spent per period. So the gas is our credit, and an');
+            console.log('  exhausted period will present as a signing failure, not a bill.');
+        } else {
+            console.log('  No chain reports an allowance limit yet. Either sponsorship still needs');
+            console.log('  configuring, or the cost sits outside this API — worth asking Tatum');
+            console.log('  which, since it decides whether it can run out mid-sweep.');
+        }
+        return true;
+    } catch (err) {
+        report(err);
+        return false;
+    }
+}
+
+async function main() {
+    line();
+    console.log(`SMART WALLET ACTIVATION — ${DO_IT ? '⚠️  WRITES' : 'DRY RUN'}`);
+    line();
+
+    let key: string;
+    try {
+        key = tatumApiKey();
+    } catch (err) {
+        console.log(`  ✗ ${(err as Error).message}`);
+        nodeProcess.exit(1);
+    }
+    console.log(`  api key    ${key.slice(0, 6)}… (${key.length} chars)`);
+    console.log(`  chains     ${allChains().length} in chains.ts`);
+    console.log();
+
+    // ── where we stand ───────────────────────────────────────────────
+    const c = await custodian();
+    const list = c as unknown as {
+        listClients(o: { query: { take: number } }): Promise<{ metadata?: { total?: number } }>;
+        createClient(o: { body: { isAccountAbstracted: boolean } }): Promise<{
+            id?: string; clientApiKey?: string; isAccountAbstracted?: boolean;
+        }>;
+    };
+
+    let before: number | undefined;
+    try {
+        before = (await list.listClients({ query: { take: 1 } }))?.metadata?.total;
+        console.log(`  clients on this account: ${before ?? 'unknown'}`);
+    } catch (err) {
+        console.log('  could not list clients:');
+        report(err);
+        nodeProcess.exit(1);
+    }
+
+    if ((before ?? 0) > 0) {
+        console.log('  Smart Wallets already has at least one client, so it is activated.');
+        console.log('  Nothing to do here — reading the sponsorship configuration instead.');
+        console.log();
+        await readSponsorship('SPONSORSHIP CONFIGURATION');
+        line();
+        return;
+    }
+
+    // ── the write ────────────────────────────────────────────────────
+    line();
+    console.log('WHAT --activate WOULD DO');
+    line();
+    console.log('  POST /v4/wallets/clients   { isAccountAbstracted: true }');
+    console.log();
+    console.log('  Creates ONE client. Account abstraction on, because that is what');
+    console.log('  enables gas sponsorship on EVM — and it also makes every EVM address');
+    console.log('  an ERC-4337 contract account rather than a plain EOA.');
+    console.log();
+    console.log('  It does NOT generate a wallet. generateWallet() shows the shares once');
+    console.log('  and Tatum never stores them; with no Prisma layer yet there is nowhere');
+    console.log('  to put them, so a wallet made here would lose its share on exit.');
+    console.log('  A client with no wallet holds no keys and can lose nothing.');
+    console.log();
+    console.log('  The clientApiKey will NOT be printed. Terminal scrollback is not a');
+    console.log('  secret store.');
+    console.log();
+
+    if (!DO_IT) {
+        console.log('  Dry run. Re-run with --activate to create it.');
+        line();
+        return;
+    }
+
+    console.log('  creating…');
+    let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean };
+    try {
+        created = await list.createClient({ body: { isAccountAbstracted: true } });
+    } catch (err) {
+        console.log();
+        report(err);
+        console.log();
+        console.log('  Activation failed, so nothing is settled. If this is still a 403');
+        console.log('  saying Smart Wallets are not activated, the activation path itself');
+        console.log('  is refusing and that is one for support@tatum.io.');
+        nodeProcess.exit(1);
+    }
+
+    console.log();
+    console.log(`  ✓ client created   id=${created.id ?? '(none returned)'}`);
+    console.log(`    accountAbstracted=${String(created.isAccountAbstracted)}`);
+    console.log(`    clientApiKey      ${created.clientApiKey ? `withheld (${created.clientApiKey.length} chars)` : '(none returned)'}`);
+    console.log();
+    console.log('  ⚠️  This client is NOT in our database — the Prisma layer is not built.');
+    console.log('      It is an activation artifact. Note the id above; when the store');
+    console.log('      exists, either adopt it for a test user or leave it unused. It holds');
+    console.log('      no wallet and no funds either way.');
+    console.log();
+
+    // ── and now the answer ───────────────────────────────────────────
+    await readSponsorship('SPONSORSHIP CONFIGURATION, NOW THAT IT IS ACTIVE');
+    line();
+    console.log('Everything above came from the API, not from a document.');
+    line();
+}
+
+void main().catch((err) => {
+    console.log(`\nunexpected: ${classify(err)} — ${redact((err as Error).message).slice(0, 200)}`);
+    nodeProcess.exit(1);
+});
