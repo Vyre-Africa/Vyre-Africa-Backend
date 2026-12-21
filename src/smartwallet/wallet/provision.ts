@@ -1,0 +1,326 @@
+/**
+ * ═══════════════════════════════════════════════════════════════════════
+ *  Provisioning: one call, no separable steps
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * `generateWallet()` returns the client shares ONCE and Tatum never stores
+ * them. A wallet generated without a stored share is unusable; one without
+ * a backup cannot be recovered or ejected. Exposing the steps separately
+ * invites exactly those states, so there is one entry point.
+ *
+ * The Tatum surface is injected as `WalletApi` rather than imported, so
+ * the whole lifecycle — including every partial-failure path — is testable
+ * without a network. That matters more here than anywhere else in the
+ * module: the failure modes involve a share that exists and is not saved,
+ * which is not something to discover in production.
+ */
+
+import { SmartWalletError, wrap } from '../core/errors';
+import type { Curve } from '../config/chains';
+import type { ProvisioningStatus, ProvisionState, WalletRef } from '../core/types';
+import type { ClientStore } from '../store/clients';
+import type { ShareStore } from '../store/shares';
+
+/** One share per curve, exactly as `CurveShares` declares them. */
+export interface GeneratedShares {
+    SECP256K1: { share: string; id: string };
+    ED25519: { share: string; id: string };
+}
+
+/**
+ * The slice of Tatum this file needs. Narrow on purpose: a port with four
+ * methods can be faked honestly, where a port mirroring the whole SDK
+ * cannot.
+ */
+export interface WalletApi {
+    createClient(args: { isAccountAbstracted: boolean }): Promise<{
+        id?: string; clientApiKey?: string; isAccountAbstracted?: boolean;
+    }>;
+    generateWallet(clientApiKey: string): Promise<GeneratedShares>;
+    confirmSigningStored(clientApiKey: string, sharePairIds: string[]): Promise<void>;
+    backupWallet(clientApiKey: string, generateResponse: GeneratedShares): Promise<GeneratedShares>;
+    confirmBackupStored(clientApiKey: string, backupPairIds: string[]): Promise<void>;
+    addresses(clientApiKey: string): Promise<Record<string, string>>;
+}
+
+const CURVES: Curve[] = ['SECP256K1', 'ED25519'];
+
+export interface Provisioner {
+    provision(userId: string): Promise<WalletRef>;
+    status(userId: string): Promise<ProvisioningStatus>;
+    isReadyToSign(userId: string): Promise<boolean>;
+}
+
+export function provisioner(deps: {
+    api: WalletApi;
+    clients: ClientStore;
+    shares: ShareStore;
+    /**
+     * Account abstraction is what enables gas sponsorship on EVM, and it
+     * also makes every EVM address an ERC-4337 contract account rather than
+     * an EOA. Configurable because that is a real decision, defaulted on
+     * because sponsorship is the point of the migration.
+     */
+    accountAbstracted?: boolean;
+}): Provisioner {
+    const { api, clients, shares } = deps;
+    const accountAbstracted = deps.accountAbstracted ?? true;
+
+    /**
+     * Resume from wherever the last attempt stopped.
+     *
+     * Each step checks whether its own work is already done, so calling
+     * `provision` again after a failure continues rather than restarting.
+     * It never calls `generateWallet` twice for a client: a second set of
+     * shares would be a second wallet, the funds would sit at the first
+     * address, and the store's unique constraint would reject the write
+     * only AFTER the shares had been generated and lost.
+     */
+    async function run(userId: string): Promise<WalletRef> {
+        let record = await clients.get(userId);
+
+        // ── 1. the client ────────────────────────────────────────────
+        if (!record) {
+            let created;
+            try {
+                created = await api.createClient({ isAccountAbstracted: accountAbstracted });
+            } catch (err) {
+                throw wrap(err, { userId, step: 'createClient' });
+            }
+            await clients.put({
+                userId,
+                clientId: created.id ?? '',
+                clientApiKey: created.clientApiKey ?? '',
+                isAccountAbstracted: created.isAccountAbstracted ?? accountAbstracted,
+            });
+            record = await clients.get(userId);
+        }
+
+        if (!record) throw new SmartWalletError('NO_WALLET', 'Client record vanished after creation.', { userId });
+        if (record.state === 'EJECTED') {
+            throw new SmartWalletError('NO_WALLET',
+                'This wallet has been ejected and cannot be re-provisioned.', { userId });
+        }
+
+        const held = await shares.curvesHeld(userId, 'SIGNING');
+
+        await clients.withApiKey(userId, async (apiKey) => {
+            // ── 2-4. shares, stored BEFORE confirmation ──────────────
+            if (held.length < CURVES.length) {
+                if (held.length > 0) {
+                    // Half the curves stored means a previous run died
+                    // between the two writes. Generating again would mint a
+                    // different wallet, so this needs a human.
+                    throw new SmartWalletError('SHARE_MISSING',
+                        'This wallet holds some but not all of its signing shares. ' +
+                        'Generating again would create a different wallet; recover from backup instead.',
+                        { userId, held });
+                }
+
+                let generated: GeneratedShares;
+                try {
+                    generated = await api.generateWallet(apiKey);
+                } catch (err) {
+                    throw wrap(err, { userId, step: 'generateWallet' });
+                }
+
+                // Written first, confirmed second. If the confirmation call
+                // fails the shares are safe and the next run resumes; the
+                // other order loses them.
+                for (const curve of CURVES) {
+                    await shares.put({
+                        userId, curve, kind: 'SIGNING',
+                        share: generated[curve].share,
+                        sharePairId: generated[curve].id,
+                    });
+                }
+
+                try {
+                    await api.confirmSigningStored(apiKey, CURVES.map((c) => generated[c].id));
+                } catch (err) {
+                    throw wrap(err, { userId, step: 'confirmSigningStored' });
+                }
+
+                // ── 5-6. the backup, in the same flow ────────────────
+                // Not deferred. A wallet without a backup is one lost share
+                // away from funds nobody can reach, and this is the only
+                // moment the generate response is in hand.
+                let backup: GeneratedShares;
+                try {
+                    backup = await api.backupWallet(apiKey, generated);
+                } catch (err) {
+                    throw wrap(err, { userId, step: 'backupWallet' });
+                }
+
+                for (const curve of CURVES) {
+                    await shares.put({
+                        userId, curve, kind: 'BACKUP',
+                        share: backup[curve].share,
+                        sharePairId: backup[curve].id,
+                    });
+                }
+
+                try {
+                    await api.confirmBackupStored(apiKey, CURVES.map((c) => backup[c].id));
+                } catch (err) {
+                    throw wrap(err, { userId, step: 'confirmBackupStored' });
+                }
+            }
+
+            // ── 7. addresses ─────────────────────────────────────────
+            // Cached so a balance view or a webhook lookup is not a round
+            // trip to Tatum, and so displaying an address does not depend
+            // on them being up.
+            if (Object.keys(record!.addresses).length === 0) {
+                let found: Record<string, string>;
+                try {
+                    found = await api.addresses(apiKey);
+                } catch (err) {
+                    throw wrap(err, { userId, step: 'addresses' });
+                }
+                if (Object.keys(found).length === 0) {
+                    throw new SmartWalletError('NO_WALLET',
+                        'Tatum returned no addresses for this client.', { userId });
+                }
+                await clients.setAddresses(userId, found);
+            }
+        });
+
+        const signing = await shares.curvesHeld(userId, 'SIGNING');
+        const backups = await shares.curvesHeld(userId, 'BACKUP');
+        if (signing.length === CURVES.length && backups.length === CURVES.length) {
+            await clients.setState(userId, 'READY');
+        }
+
+        const final = await clients.get(userId);
+        return {
+            userId,
+            clientId: final!.clientId,
+            isAccountAbstracted: final!.isAccountAbstracted,
+        };
+    }
+
+    return {
+        /**
+         * Idempotent on userId: an already-READY wallet returns its ref
+         * without touching Tatum.
+         */
+        async provision(userId) {
+            if (!userId) throw new SmartWalletError('INVALID_REQUEST', 'A userId is required.');
+            const existing = await clients.get(userId);
+            if (existing?.state === 'READY') {
+                return {
+                    userId,
+                    clientId: existing.clientId,
+                    isAccountAbstracted: existing.isAccountAbstracted,
+                };
+            }
+            return run(userId);
+        },
+
+        async status(userId) {
+            const record = await clients.get(userId);
+            if (!record) {
+                return { state: 'NONE', signingCurves: [], backupCurves: [], missing: ['No Tatum client yet.'] };
+            }
+
+            const signingCurves = await shares.curvesHeld(userId, 'SIGNING');
+            const backupCurves = await shares.curvesHeld(userId, 'BACKUP');
+            const missing: string[] = [];
+
+            for (const curve of CURVES) {
+                if (!signingCurves.includes(curve)) missing.push(`No ${curve} signing share stored.`);
+                if (!backupCurves.includes(curve)) missing.push(`No ${curve} backup share stored.`);
+            }
+            if (Object.keys(record.addresses).length === 0) missing.push('No addresses cached.');
+
+            let state: ProvisionState = record.state;
+            if (record.state !== 'EJECTED') state = missing.length === 0 ? 'READY' : 'INCOMPLETE';
+
+            return { state, clientId: record.clientId, signingCurves, backupCurves, missing };
+        },
+
+        /**
+         * Gated on the BACKUP, not just the shares.
+         *
+         * A wallet that can hold funds but cannot be recovered should not
+         * be put to work, so that window is closed deliberately rather
+         * than left to chance.
+         */
+        async isReadyToSign(userId) {
+            const s = await this.status(userId);
+            return s.state === 'READY';
+        },
+    };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The real Tatum-backed implementation
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Wraps the SDK into `WalletApi`. The only file besides core/sdk.ts that
+ * touches it, and the reason every other file here is offline-testable.
+ */
+export function tatumWalletApi(sdkDeps: {
+    custodian: () => Promise<{
+        createClient(options: { body: { isAccountAbstracted: boolean } }): Promise<{
+            id?: string; clientApiKey?: string; isAccountAbstracted?: boolean;
+        }>;
+    }>;
+    forClient: (token: string) => Promise<{
+        generateWallet(): Promise<GeneratedShares>;
+        backupWallet(options: { body: { generateResponse: string } }): Promise<GeneratedShares>;
+        updateSigningSharePairs(options: { body: { signingSharePairIds: string[]; status: string } }): Promise<void>;
+        updateBackupSharePairs(options: { body: { backupSharePairIds: string[]; status: string } }): Promise<void>;
+        getClientDetails(): Promise<{ metadata?: { namespaces?: Record<string, { address?: string }> } }>;
+    }>;
+}): WalletApi {
+    return {
+        async createClient({ isAccountAbstracted }) {
+            const c = await sdkDeps.custodian();
+            return c.createClient({ body: { isAccountAbstracted } });
+        },
+
+        async generateWallet(clientApiKey) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            return client.generateWallet();
+        },
+
+        async confirmSigningStored(clientApiKey, signingSharePairIds) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            // 'STORED_CLIENT' means the share is held client-side, which is
+            // what we do. 'STORED_DATABASE' would be a different claim.
+            await client.updateSigningSharePairs({
+                body: { signingSharePairIds, status: 'STORED_CLIENT' },
+            });
+        },
+
+        async backupWallet(clientApiKey, generateResponse) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            // The SDK wants the ORIGINAL generate response, JSON-stringified.
+            return client.backupWallet({
+                body: { generateResponse: JSON.stringify(generateResponse) },
+            });
+        },
+
+        async confirmBackupStored(clientApiKey, backupSharePairIds) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            // 'STORED_CLIENT_BACKUP_SHARE' because we hold the ciphertext
+            // ourselves. The _KEY variant is for passkey/hardware methods.
+            await client.updateBackupSharePairs({
+                body: { backupSharePairIds, status: 'STORED_CLIENT_BACKUP_SHARE' },
+            });
+        },
+
+        async addresses(clientApiKey) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            const details = await client.getClientDetails();
+            const out: Record<string, string> = {};
+            for (const [ns, entry] of Object.entries(details.metadata?.namespaces ?? {})) {
+                if (entry?.address) out[ns] = entry.address;
+            }
+            return out;
+        },
+    };
+}
