@@ -39,7 +39,7 @@ import 'dotenv/config';
  * secret store — a lesson this project has already paid for once.
  */
 
-import { allChains, chainEntry } from '../config/chains';
+import { allChains, chainEntry, isSmartWalletChain } from '../config/chains';
 import { custodian, rawApi, tatumApiKey } from '../core/sdk';
 import { sponsorship, tatumSponsorshipApi } from '../tx/sponsorship';
 import { classify, redact, SmartWalletError } from '../core/errors';
@@ -87,11 +87,22 @@ async function readSponsorship(label: string): Promise<boolean> {
             console.log('  (empty — no chain is configured for sponsorship)');
             return true;
         }
-        for (const r of rows) {
-            const mark = r.configured ? '✓' : '·';
+        // Only the chains we actually run are listed one by one. Tatum
+        // returns 40-odd including testnets and chains we do not touch, and
+        // a wall of those buries the ones that matter.
+        const ours = rows.filter((r) => isSmartWalletChain(String(r.chain)));
+        const others = rows.filter((r) => !isSmartWalletChain(String(r.chain)));
+
+        for (const r of ours) {
+            const mark = r.configured ? '✓' : (r.listed ? '○' : '·');
             console.log(`  ${mark} ${String(r.chain).padEnd(22)} limit=${String(r.allowanceLimit ?? '—').padEnd(12)} used=${String(r.used ?? '—').padEnd(12)} txs=${r.transactionCount ?? '—'}`);
             if (r.sponsorAddress) console.log(`      solana sponsor ${r.sponsorAddress}  balance=${r.sponsorBalance ?? '—'}`);
         }
+        if (others.length) {
+            console.log(`  … and ${others.length} other chains we do not run (testnets and chains outside our set)`);
+        }
+        console.log();
+        console.log('  ✓ funded   ○ listed, zero allowance — sponsors nothing   · absent');
 
         // The question this whole probe chain exists to answer.
         const tronId = chainEntry('TRON').walletChain;
@@ -110,16 +121,28 @@ async function readSponsorship(label: string): Promise<boolean> {
             console.log('  → Listed is not sponsoring. Treat as unsponsored until a transfer says otherwise.');
         }
 
-        const funded = rows.filter((r) => r.allowanceLimit);
+        const funded = rows.filter((r) => r.configured);
+        const unfunded = rows.filter((r) => r.listed && !r.configured);
         console.log();
         if (funded.length) {
-            console.log(`  ${funded.length} chain(s) report a gasAllowanceLimit in native units — a budget on`);
-            console.log('  THIS account, spent per period. So the gas is our credit, and an');
-            console.log('  exhausted period will present as a signing failure, not a bill.');
-        } else {
-            console.log('  No chain reports an allowance limit yet. Either sponsorship still needs');
-            console.log('  configuring, or the cost sits outside this API — worth asking Tatum');
-            console.log('  which, since it decides whether it can run out mid-sweep.');
+            console.log(`  ${funded.length} chain(s) carry a NON-ZERO allowance, in native units — a budget on`);
+            console.log('  this account, spent per period. The gas is our credit, and an exhausted');
+            console.log('  period presents as a signing failure, not a bill.');
+        }
+        if (unfunded.length) {
+            console.log(`  ${unfunded.length} chain(s) are listed with a ZERO allowance. Available, sponsoring`);
+            console.log('  nothing. This is the default on a fresh account, and it looks exactly');
+            console.log('  like "ready" unless you read the number — an earlier version of this');
+            console.log('  probe marked all of them ✓ because Boolean("0") is true in JavaScript.');
+            console.log();
+            console.log('  Nothing is sponsored until an allowance is set:');
+            console.log('    updateGasSponsorship({ path: { chain }, body: { value: "50" } })');
+            console.log('  So a sponsored send today would still be charged to the wallet, or');
+            console.log('  refused for want of gas. Worth setting one small allowance on a');
+            console.log('  testnet chain and watching gasUsage move before trusting any of it.');
+        }
+        if (!funded.length && !unfunded.length) {
+            console.log('  No chain is listed for sponsorship at all.');
         }
         return true;
     } catch (err) {
@@ -166,6 +189,11 @@ async function main() {
     if ((before ?? 0) > 0) {
         console.log('  Smart Wallets already has at least one client, so it is activated.');
         console.log('  Nothing to do here — reading the sponsorship configuration instead.');
+        console.log();
+        console.log('  ⚠️  Whether that client is account-abstracted is NOT shown here, and it');
+        console.log('      decides whether sponsorship applies to it at all. getClient on its');
+        console.log('      id reports isAccountAbstracted; the probe cannot, because the');
+        console.log('      clientApiKey was never stored (no Prisma layer yet).');
         console.log();
         await readSponsorship('SPONSORSHIP CONFIGURATION');
         line();
