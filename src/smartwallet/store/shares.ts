@@ -31,6 +31,7 @@
  */
 
 import { createCipheriv, createDecipheriv, randomBytes, timingSafeEqual } from 'crypto';
+import { env } from '../core/env';
 import { SmartWalletError } from '../core/errors';
 import type { Curve } from '../config/chains';
 
@@ -87,7 +88,7 @@ export interface KeyProvider {
  * first. One entry is the normal case; two exist only during a rotation.
  */
 export function envKeyProvider(raw?: string): KeyProvider {
-    const source = raw ?? process.env.SMARTWALLET_KEYS ?? '';
+    const source = raw ?? env('SMARTWALLET_KEYS') ?? '';
     const parsed: Array<{ keyId: string; key: Buffer }> = [];
 
     for (const entry of source.split(',').map((s) => s.trim()).filter(Boolean)) {

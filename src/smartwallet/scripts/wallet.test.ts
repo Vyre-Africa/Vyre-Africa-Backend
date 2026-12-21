@@ -61,7 +61,7 @@ function fakeApi(opts: { failAt?: keyof WalletApi; noAddresses?: boolean; noId?:
         async confirmSigningStored() { calls.push('confirmSigningStored'); boom('confirmSigningStored'); },
         async backupWallet() { calls.push('backupWallet'); boom('backupWallet'); return SHARES(); },
         async confirmBackupStored() { calls.push('confirmBackupStored'); boom('confirmBackupStored'); },
-        async addresses() {
+        async addresses(): Promise<Record<string, string>> {
             calls.push('addresses'); boom('addresses');
             return opts.noAddresses ? {} : {
                 eip155: '0xEVMADDRESS', solana: 'SoLaNa1', tron: 'TRxAddr1', bip122: 'bc1qaddr',
