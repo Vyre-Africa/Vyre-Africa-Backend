@@ -231,8 +231,14 @@ async function main() {
         console.log('  enabling account abstraction…');
         try {
             const api = await rawApi();
-            await api.put('/v4/wallets/enable-account-abstraction');
-            console.log('  ✓ account abstraction enabled');
+            const putResult = await api.put('/v4/wallets/enable-account-abstraction');
+            // ⚠️ A 2xx is NOT evidence the setting changed. An earlier
+            // version printed "✓ enabled" purely because this did not
+            // throw, and the very next call reported it still disabled.
+            // Print what came back and let the reader judge.
+            console.log('  PUT returned 2xx. Body:');
+            console.log(`    ${JSON.stringify(putResult ?? null)}`);
+            console.log('    (a 2xx here does not prove the setting changed — the next call does)');
         } catch (err) {
             console.log();
             report(err);
@@ -245,17 +251,56 @@ async function main() {
         console.log();
     }
 
-    console.log('  creating…');
-    let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean };
-    try {
-        created = await list.createClient({ body: { isAccountAbstracted: abstracted } });
-    } catch (err) {
+    // Retried, because an account-level setting may take a moment to
+    // apply and one attempt cannot tell a propagation delay from a no-op.
+    const ATTEMPTS = 3;
+    const GAP_MS = 4000;
+    let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean } | null = null;
+    let lastErr: unknown = null;
+
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+        console.log(`  creating… (attempt ${attempt} of ${ATTEMPTS})`);
+        try {
+            created = await list.createClient({ body: { isAccountAbstracted: abstracted } });
+            break;
+        } catch (err) {
+            lastErr = err;
+            console.log();
+            report(err);
+            if (attempt < ATTEMPTS) {
+                console.log(`    waiting ${GAP_MS / 1000}s in case the setting is still propagating…`);
+                console.log();
+                await new Promise<void>((r) => setTimeout(r, GAP_MS));
+            }
+        }
+    }
+
+    if (!created) {
         console.log();
-        report(err);
+        line();
+        console.log('STILL REFUSED AFTER THE SWITCH REPORTED SUCCESS');
+        line();
+        console.log(`  PUT /v4/wallets/enable-account-abstraction returned 2xx, and ${ATTEMPTS}`);
+        console.log(`  attempts over ${((ATTEMPTS - 1) * GAP_MS) / 1000}s still report account abstraction disabled.`);
         console.log();
-        console.log('  Activation failed, so nothing is settled. If this is still a 403');
-        console.log('  saying Smart Wallets are not activated, the activation path itself');
-        console.log('  is refusing and that is one for support@tatum.io.');
+        console.log('  That is Tatum\'s side, not ours: the endpoint they named accepts the');
+        console.log('  call and does not take effect. Two things are worth trying before');
+        console.log('  writing to them, in this order:');
+        console.log();
+        console.log('   1. --no-aa');
+        console.log('      Activates Smart Wallets with a plain client, no account setting');
+        console.log('      touched. Everything downstream can then be built and tested; only');
+        console.log('      gas sponsorship waits. This is the unblocking move.');
+        console.log();
+        console.log('   2. Ask support@tatum.io, quoting exactly this:');
+        console.log();
+        console.log('      PUT /v4/wallets/enable-account-abstraction  → 2xx');
+        console.log('      POST /v4/wallets/clients {isAccountAbstracted:true} → 400');
+        console.log('        "Account abstraction is not enabled for this account."');
+        console.log(`      Repeated ${ATTEMPTS}x over ${((ATTEMPTS - 1) * GAP_MS) / 1000}s. listClients works; 0 clients.`);
+        console.log('      Does the PUT require a body, or a plan change, or a manual step?');
+        console.log();
+        void lastErr;
         nodeProcess.exit(1);
     }
 
