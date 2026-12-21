@@ -71,7 +71,8 @@ if (failed.length) console.log(`  failing: ${failed.join(', ')}`);
 console.log('─'.repeat(72));
 console.log();
 console.log('  Needs the live account (not run here):');
-console.log('    sponsorship-probe.ts   read-only; settles whether Tron is sponsored');
+console.log('    sponsorship-probe.ts   read-only; reads the sponsorship configuration');
+console.log('    activate-probe.ts      dry run by default; --activate WRITES one client');
 console.log();
 
 if (totalFail > 0 || failed.length) process.exit(1);
