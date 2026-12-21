@@ -66,7 +66,25 @@ export function envRequired(name: string, why: string): string {
     return value;
 }
 
-export const nodeProcess = {
+/**
+ * Explicitly typed, not inferred.
+ *
+ * For a call to end control-flow analysis — so TypeScript knows nothing
+ * after `nodeProcess.exit(1)` runs — the target must be a dotted name
+ * whose CONTAINING declaration carries an explicit type annotation. With
+ * the type merely inferred from the object literal, `exit` is still
+ * `(code?: number) => never` but calls to it do not narrow, and every
+ * variable assigned after an early exit reads as "used before assigned".
+ * Six such errors, all from the missing annotation below.
+ */
+interface NodeProcessShim {
+    readonly argv: string[];
+    readonly execPath: string;
+    exit(code?: number): never;
+    cwd(): string;
+}
+
+export const nodeProcess: NodeProcessShim = {
     get argv(): string[] { return process.argv; },
     get execPath(): string { return process.execPath; },
     exit: (code?: number): never => process.exit(code),
