@@ -9,7 +9,7 @@
     "scripts": {
         "gcp-build": "rm -rf build && tsc",
         "clean": "rm -rf build",
-    "start:build": "NODE_ENV=production rm -rf build && tsc",
+        "start:build": "NODE_ENV=production rm -rf build && tsc",
         "start:run": "cross-env NODE_ENV=production nodemon -r dotenv/config build/server.js",
         "dev": "concurrently \"tsc --watch\" \"nodemon -q ./build/server.js\" ",
         "test": "jest --detectOpenHandles --runInBand",
@@ -39,7 +39,6 @@
     "author": "harvey ana",
     "license": "ISC",
     "dependencies": {
-        "@tatumio/wallet-sdk": "^0.8.0",
         "@casl/ability": "^6.7.1",
         "@casl/prisma": "^1.4.1",
         "@clerk/express": "^1.7.60",
@@ -48,6 +47,7 @@
         "@prisma/adapter-pg": "^7.8.0",
         "@prisma/client": "^7.8.0",
         "@supabase/supabase-js": "^2.43.4",
+        "@tatumio/wallet-sdk": "^0.8.0",
         "@types/winston": "^2.4.4",
         "@upstash/redis": "^1.35.7",
         "@use-voltra/ios": "^2.4.0",
@@ -112,7 +112,7 @@
         "@types/express-rate-limit": "^5.1.3",
         "@types/jsrsasign": "^10.5.15",
         "@types/morgan": "^1.9.10",
-        "@types/node": "^24.1.0",
+        "@types/node": "^24.19.5",
         "@types/node-cron": "^3.0.11",
         "@types/otplib": "^10.0.0",
         "@types/pg": "^8.20.0",

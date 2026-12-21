@@ -47,6 +47,8 @@ import type {
     CustodianApi as CustodianApiType,
 } from '@tatumio/wallet-sdk';
 
+import config from '../../config/env.config';
+
 /**
  * A dynamic import the compiler leaves alone. See the note above — this is
  * not a style preference, it is the only form that survives the build.
@@ -84,7 +86,7 @@ export function loadSdk(): Promise<typeof import('@tatumio/wallet-sdk')> {
  * Tatum.
  */
 function apiKey(): string {
-    const key = process.env.TATUM_API_KEY ?? process.env.TATUM_LIVE_KEY;
+    const key = config.TATUM_LIVE_KEY?.trim() || config.TATUM_TEST_KEY?.trim();
     if (!key) {
         throw new Error(
             'TATUM_API_KEY is not set. Smart Wallets custodian operations need it; ' +
