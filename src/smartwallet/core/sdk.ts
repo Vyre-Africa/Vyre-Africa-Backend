@@ -48,6 +48,8 @@ import type {
     CustodianApi as CustodianApiType,
 } from '@tatumio/wallet-sdk';
 
+import config from '../../config/env.config';
+
 /**
  * A dynamic import the compiler leaves alone. See the note above — this is
  * not a style preference, it is the only form that survives the build.
