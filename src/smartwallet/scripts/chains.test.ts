@@ -14,6 +14,7 @@ import {
     curveFor,
     isSmartWalletChain,
     namespaceFor,
+    hasVerifiedAddress,
     needsNativeForFees,
     rpcUrl,
     type ChainKey,
@@ -71,7 +72,16 @@ t('exactly one ed25519 chain', allChains().filter((c) => c.curve === 'ED25519').
 // the migration, so it is asserted rather than left as a comment.
 const EVM: ChainKey[] = ['ETHEREUM', 'POLYGON', 'BSC', 'BASE', 'ARBITRUM', 'OPTIMISM'];
 t('all EVM share eip155', EVM.map((c) => namespaceFor(c)), EVM.map(() => 'eip155'));
-t('btc and ltc share bip122', [namespaceFor('BTC'), namespaceFor('LTC')], ['bip122', 'bip122']);
+// BTC and LTC share the NAMESPACE but are different networks with
+// incompatible address formats. Sharing a namespace is fine for the six
+// EVM chains — genuinely one account — and is a fund-loss path here.
+t('btc and ltc share the namespace', [namespaceFor('BTC'), namespaceFor('LTC')], ['bip122', 'bip122']);
+t('but their chain references differ',
+  chainEntry('BTC').walletChain === chainEntry('LTC').walletChain, false);
+t('btc address key is verified', hasVerifiedAddress('BTC'), true);
+t('ltc address key is NOT', hasVerifiedAddress('LTC'), false);
+t('only LTC is unverified',
+  allChains().filter((c) => !c.addressVerified).map((c) => c.key), ['LTC']);
 t('tron has its own', namespaceFor('TRON'), 'tron');
 t('solana has its own', namespaceFor('SOLANA'), 'solana');
 t('four namespaces in all', new Set(allChains().map((c) => c.namespace)).size, 4);

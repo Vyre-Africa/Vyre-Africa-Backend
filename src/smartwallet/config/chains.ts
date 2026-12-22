@@ -98,6 +98,24 @@ export interface ChainEntry {
 
     nativeToken: string;
     decimals: number;
+
+    /**
+     * Whether we have VERIFIED which `metadata.namespaces` key holds this
+     * chain's address.
+     *
+     * Addresses come back keyed by CAIP-2 NAMESPACE, not by chain. Six EVM
+     * chains sharing one `eip155` address is fine — it is genuinely the
+     * same account on every one of them. Bitcoin and Litecoin sharing
+     * `bip122` is NOT fine: `bc1q…` and `ltc1q…` are different formats on
+     * different networks, and Litecoin sent to a Bitcoin address is gone.
+     *
+     * The SDK documentation only ever shows `namespaces["bip122"]` as the
+     * Bitcoin address. Litecoin is never shown, so we do not know whether
+     * it appears at all, under that key, or under another. Until a real
+     * `getClientDetails()` says, `addressFor` REFUSES rather than handing
+     * back a plausible wrong address.
+     */
+    addressVerified: boolean;
 }
 
 const TABLE: Record<ChainKey, ChainEntry> = {
@@ -111,6 +129,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://ethereum-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
+        addressVerified: true,
     },
     POLYGON: {
         key: 'POLYGON',
@@ -125,6 +144,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         // on a different (v3) API and is correct there.
         nativeToken: 'POL',
         decimals: 18,
+        addressVerified: true,
     },
     BSC: {
         key: 'BSC',
@@ -136,6 +156,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://bsc-mainnet.gateway.tatum.io',
         nativeToken: 'BNB',
         decimals: 18,
+        addressVerified: true,
     },
     BASE: {
         key: 'BASE',
@@ -147,6 +168,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://base-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
+        addressVerified: true,
     },
     ARBITRUM: {
         key: 'ARBITRUM',
@@ -162,6 +184,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://arbitrum-one-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
+        addressVerified: true,
     },
     OPTIMISM: {
         key: 'OPTIMISM',
@@ -173,6 +196,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://optimism-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
+        addressVerified: true,
     },
     SOLANA: {
         key: 'SOLANA',
@@ -187,6 +211,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://solana-mainnet.gateway.tatum.io',
         nativeToken: 'SOL',
         decimals: 9,
+        addressVerified: true,
     },
     TRON: {
         key: 'TRON',
@@ -198,6 +223,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: null,
         nativeToken: 'TRX',
         decimals: 6,
+        addressVerified: true,
     },
     BTC: {
         key: 'BTC',
@@ -211,6 +237,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://bitcoin-mainnet.gateway.tatum.io',
         nativeToken: 'BTC',
         decimals: 8,
+        addressVerified: true,
     },
     LTC: {
         key: 'LTC',
@@ -226,6 +253,7 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         rpcHost: 'https://litecoin-mainnet.gateway.tatum.io',
         nativeToken: 'LTC',
         decimals: 8,
+        addressVerified: false,
     },
 };
 
@@ -294,6 +322,15 @@ export function curveFor(chain: string, network?: 'mainnet' | 'testnet'): Curve 
  */
 export function namespaceFor(chain: string, network?: 'mainnet' | 'testnet'): Namespace {
     return chainEntry(chain, network).namespace;
+}
+
+/**
+ * Whether this chain's address can be read out of `metadata.namespaces`
+ * safely. False means the key is unverified and handing one back could
+ * give a user an address on the wrong network.
+ */
+export function hasVerifiedAddress(chain: string, network?: 'mainnet' | 'testnet'): boolean {
+    return chainEntry(chain, network).addressVerified;
 }
 
 /**
