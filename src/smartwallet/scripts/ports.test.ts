@@ -191,9 +191,8 @@ async function main() {
         console.log('      development database to check the claim.');
         console.log();
         console.log('      First:  npx prisma generate');
-        console.log('              npx tsc --noEmit    (prisma-conformance.check.ts is excluded');
-        console.log('                                   from the build; check it deliberately:');
-        console.log('               npx tsc --noEmit --skipLibCheck src/smartwallet/store/prisma-conformance.check.ts)');
+        console.log('              npx tsc --noEmit         must stay at the 125 baseline');
+        console.log('              npm run check:types      the conformance assertion');
         console.log('              npx prisma migrate dev --name smart_wallets');
     } else {
         console.log();
