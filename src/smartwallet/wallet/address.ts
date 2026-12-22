@@ -8,7 +8,7 @@
  * same string.
  */
 
-import { hasVerifiedAddress, namespaceFor, type ChainKey } from '../config/chains';
+import { allChains, hasVerifiedAddress, namespaceFor, type ChainKey, type Namespace } from '../config/chains';
 import { SmartWalletError } from '../core/errors';
 import type { ClientStore } from '../store/clients';
 
@@ -32,7 +32,14 @@ export interface SubscriptionApi {
 
 export interface AddressBook {
     addressFor(userId: string, chain: ChainKey): Promise<string>;
+    /** Only namespaces we can actually send from. Safe to show a user. */
     allAddresses(userId: string): Promise<Record<string, string>>;
+    /**
+     * Addresses Tatum derived for namespaces we do NOT serve. Never show
+     * these — see the note on allAddresses. Here so they can be looked at
+     * deliberately, for recovery, rather than discovered in a UI.
+     */
+    unservedAddresses(userId: string): Promise<Record<string, string>>;
     registerAddress(args: {
         userId: string; chain: ChainKey; contractAddress?: string;
     }): Promise<{ subscriptionId: string }>;
@@ -90,12 +97,54 @@ export function addressBook(deps: {
          */
         addressFor: lookup,
 
+        /**
+         * FILTERED to the namespaces we serve, deliberately.
+         *
+         * MEASURED 22 Dec 2026: a real getClientDetails() returned FIVE
+         * namespaces, not three —
+         *
+         *   eip155   ✓ served
+         *   solana   ✓ served
+         *   tron     ✓ served
+         *   stellar    Tatum can send it; we do not serve Stellar
+         *   xrpl       Tatum CANNOT send it — XRP is not in WalletChain
+         *
+         * Returning the raw map would put both in front of anything that
+         * iterates it. A user who deposits XRP to that `r…` address has
+         * sent funds we have NO send path for: there is no WalletChain
+         * entry for XRP, so sendAssets cannot target it at all, and the
+         * only way back is key eject reconstructing the private key.
+         *
+         * Stellar is the milder case — Tatum could send it, we have simply
+         * chosen not to serve it — but an address nobody sweeps is the
+         * same problem from the user's side.
+         *
+         * So the filter is by what we can SEND from, not by what exists.
+         */
         async allAddresses(userId) {
             const record = await clients.get(userId);
             if (!record) {
                 throw new SmartWalletError('NO_WALLET', 'This wallet is not set up yet.', { userId });
             }
-            return { ...record.addresses };
+            const served = new Set<string>(allChains().map((c) => String(c.namespace)));
+            const out: Record<string, string> = {};
+            for (const [ns, address] of Object.entries(record.addresses)) {
+                if (served.has(ns)) out[ns] = address;
+            }
+            return out;
+        },
+
+        async unservedAddresses(userId) {
+            const record = await clients.get(userId);
+            if (!record) {
+                throw new SmartWalletError('NO_WALLET', 'This wallet is not set up yet.', { userId });
+            }
+            const served = new Set<string>(allChains().map((c) => String(c.namespace)));
+            const out: Record<string, string> = {};
+            for (const [ns, address] of Object.entries(record.addresses)) {
+                if (!served.has(ns)) out[ns] = address;
+            }
+            return out;
         },
 
         /**
