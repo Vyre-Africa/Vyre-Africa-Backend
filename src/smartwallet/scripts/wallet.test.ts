@@ -17,6 +17,7 @@ import { idempotency, memoryIdempotencyPort } from '../tx/idempotency';
 import { sender, type SendApi } from '../tx/send';
 import { confirmer, isDroppedCompat, type ChainReader } from '../tx/confirm';
 import { SmartWalletError } from '../core/errors';
+import { healthCheck } from '../ops/health';
 
 declare const console: { log(...a: unknown[]): void };
 
@@ -571,6 +572,86 @@ async function main() {
         await clients.markEjected('k1');
         await throwsWith('an ejected wallet cannot sign',
             () => clients.withApiKey('k1', async () => null), 'NO_WALLET');
+    }
+
+    /* ── health ─────────────────────────────────────────────────────── */
+    {
+        const b = build();
+        await b.prov.provision('h1');
+        const sp = {
+            async status() { return []; },
+            async setAllowance() { /* unused */ },
+            async configuredChains() { return []; },
+            async unfundedChains() { return ['BASE', 'eip155:9999'] as string[]; },
+            async lowChains() { return [{ chain: 'BASE', used: '9', limit: '10' }]; },
+        };
+        const ok = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp,
+            clients: b.clients,
+            sponsorship: sp as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 3,
+        }).run();
+
+        t('healthy when everything resolves', ok.ok, true);
+        t('reports the key id', ok.keyProvider.keyId, 'k1');
+        t('reports client count', ok.custodian.clients, 3);
+        t('counts the wallet', ok.wallets.total, 1);
+        t('no wallet without a backup', ok.wallets.withoutCompleteBackup, 0);
+        // Only OUR chains. Tatum lists forty; a wall of them buries the few
+        // that matter.
+        t('unfunded filtered to chains we serve', ok.sponsorship.unfunded, ['BASE']);
+        t('low allowances surfaced', ok.sponsorship.low[0].chain, 'BASE');
+        // ⚠️ An unfunded allowance is the NORMAL state before one is set.
+        // Making it red would train people to ignore the field.
+        t('an unfunded allowance alone is not unhealthy', ok.ok, true);
+    }
+    {
+        // The deployment trap: KMS configured in one place, shares read in
+        // another. This is what a VM without the env vars looks like.
+        const b = build();
+        await b.prov.provision('h2');
+        const broken = await healthCheck({
+            keys: async () => { throw new Error('SMARTWALLET_KEYS is not set'); },
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('a missing key provider is unhealthy', broken.ok, false);
+        t('and says so', /SMARTWALLET_KEYS/.test(broken.keyProvider.reason ?? ''), true);
+    }
+    {
+        // A wallet holding signing shares with no complete backup: the one
+        // state where funds may already be unreachable.
+        const b = build({ failAt: 'backupWallet' });
+        try { await b.prov.provision('h3'); } catch { /* expected */ }
+        const r = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('a wallet with no backup is counted', r.wallets.withoutCompleteBackup, 1);
+        t('and named', r.wallets.withoutCompleteBackupUserIds, ['h3']);
+        t('and that alone makes it unhealthy', r.ok, false);
+    }
+    {
+        // An SDK that will not load is a per-runtime failure, which is why
+        // it is checked live rather than assumed from boot.
+        const b = build();
+        await b.prov.provision('h4');
+        const r = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => { throw new Error('ERR_PACKAGE_PATH_NOT_EXPORTED'); },
+            listClients: async () => 1,
+        }).run();
+        t('an unloadable sdk is unhealthy', r.ok, false);
+        t('with the reason', /NOT_EXPORTED/.test(r.sdk.reason ?? ''), true);
     }
 
     console.log(`\n${pass} passed, ${fail} failed`);

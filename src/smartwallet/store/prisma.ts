@@ -121,6 +121,26 @@ export function prismaSharePort(prisma: SmartWalletPrisma): SharePort {
             return rows.map((r: { curve: string }) => r.curve as Curve);
         },
 
+        async countByUser(kind: ShareKind) {
+            // findMany then count in JS, not a groupBy. The structural
+            // shape covers only what is used, and adding groupBy would mean
+            // hand-writing a signature this file cannot check against the
+            // generated client. Fine at current volumes; past a few
+            // thousand wallets this wants a groupBy with a having clause.
+            //
+            // `select` NAMES userId. An earlier version selected only
+            // `curve` and read `userId` off the rows — which passes through
+            // a cast and is undefined at runtime, so every wallet would
+            // have looked like one user with no backups.
+            const rows = await table.findMany({
+                where: { kind },
+                select: { userId: true, curve: true },
+            });
+            const counts = new Map<string, number>();
+            for (const r of rows) counts.set(r.userId, (counts.get(r.userId) ?? 0) + 1);
+            return [...counts.entries()].map(([userId, curves]) => ({ userId, curves }));
+        },
+
         async replaceBlob(userId: string, curve: Curve, kind: ShareKind, blob: string, keyId: string) {
             const result = await table.updateMany({
                 where: { userId, curve, kind },

@@ -211,6 +211,20 @@ export interface SharePort {
     listCurves(userId: string, kind: ShareKind): Promise<Curve[]>;
     /** Rotation only: replace the blob for a record that already exists. */
     replaceBlob(userId: string, curve: Curve, kind: ShareKind, blob: string, keyId: string): Promise<void>;
+
+    /**
+     * Every userId holding at least one share of this kind, with how many.
+     *
+     * For the health check, which needs to find wallets whose BACKUP is
+     * incomplete — the one state where funds can arrive at a wallet nobody
+     * can recover.
+     *
+     * Returns rows rather than a count because the interesting answer is
+     * WHICH wallets, not how many. At current volumes that is a short
+     * list; past a few thousand wallets it wants a groupBy with a having
+     * clause instead.
+     */
+    countByUser(kind: ShareKind): Promise<Array<{ userId: string; curves: number }>>;
 }
 
 /** In-memory port, for tests. Not for production: it forgets everything. */
@@ -240,6 +254,14 @@ export function memoryPort(): SharePort & { size(): number } {
             const existing = rows.get(key);
             if (!existing) throw new SmartWalletError('SHARE_MISSING', 'Nothing to rotate.', { curve, kind });
             rows.set(key, { ...existing, blob, keyId });
+        },
+        async countByUser(kind) {
+            const counts = new Map<string, number>();
+            for (const r of rows.values()) {
+                if (r.kind !== kind) continue;
+                counts.set(r.userId, (counts.get(r.userId) ?? 0) + 1);
+            }
+            return [...counts.entries()].map(([userId, curves]) => ({ userId, curves }));
         },
         size: () => rows.size,
     };
