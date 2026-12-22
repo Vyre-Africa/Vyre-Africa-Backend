@@ -21,7 +21,22 @@
  * translate twice.
  */
 
-/** Our internal chain names. XRP is deliberately absent — see above. */
+/**
+ * Our internal chain names.
+ *
+ * EVM, Solana and Tron only, decided 22 December 2026. Bitcoin, Litecoin
+ * and XRP are deliberately absent.
+ *
+ * XRP has no Smart Wallets path at all. Bitcoin and Litecoin do, but were
+ * dropped from the product: the goal was as few deposit addresses per user
+ * as the chains allow, and dropping the bip122 family takes it from four
+ * to three. It also removes the one case where two chains shared a
+ * namespace with INCOMPATIBLE address formats — Litecoin reading
+ * Bitcoin's bip122 entry would have sent funds to the wrong network.
+ *
+ * A closed union, so a dropped chain is a compile error rather than a
+ * runtime surprise inside a payout.
+ */
 export type ChainKey =
     | 'ETHEREUM'
     | 'POLYGON'
@@ -30,8 +45,6 @@ export type ChainKey =
     | 'ARBITRUM'
     | 'OPTIMISM'
     | 'TRON'
-    | 'BTC'
-    | 'LTC'
     | 'SOLANA';
 
 export type Curve = 'SECP256K1' | 'ED25519';
@@ -41,7 +54,7 @@ export type Curve = 'SECP256K1' | 'ED25519';
  * `getClientDetails().metadata.namespaces` — NOT the full chain id. All six
  * EVM chains share `eip155`, and therefore share one address.
  */
-export type Namespace = 'eip155' | 'solana' | 'tron' | 'bip122';
+export type Namespace = 'eip155' | 'solana' | 'tron';
 
 export interface ChainEntry {
     key: ChainKey;
@@ -79,14 +92,6 @@ export interface ChainEntry {
      */
     sponsored: boolean;
 
-    /**
-     * UTXO chains have no gas to sponsor: the fee comes out of the inputs
-     * being spent, so a 1 BTC sweep lands slightly under 1 BTC. That is
-     * arithmetic, not policy, and no third party can pay it. Separate from
-     * `sponsored` so a caller can tell "nobody sponsors this" from "the
-     * wallet must hold native tokens".
-     */
-    feeFromInputs: boolean;
 
     /**
      * Tatum RPC Gateway host, WITHOUT the API key. `rpcUrl()` appends it.
@@ -125,7 +130,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://ethereum-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
@@ -137,7 +141,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://polygon-mainnet.gateway.tatum.io',
         // POL, not MATIC. The rebrand landed; gaspump.service.ts:17 still
         // sends 'MATIC' as Tatum's chain param, which is a different field
@@ -152,7 +155,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://bsc-mainnet.gateway.tatum.io',
         nativeToken: 'BNB',
         decimals: 18,
@@ -164,7 +166,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://base-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
@@ -176,7 +177,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         // Arbitrum One. The gateway host says "arbitrum-one-mainnet" while
         // the testnet host says "arbitrum-one-sepolia" — neither matches
         // the enum name, so both are copied verbatim from the docs rather
@@ -192,7 +192,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'eip155',
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://optimism-mainnet.gateway.tatum.io',
         nativeToken: 'ETH',
         decimals: 18,
@@ -207,7 +206,6 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         // are part of the chain's sponsorship config — a balance to keep
         // funded, not an allowance. `gasSponsor` is non-null on Solana only.
         sponsored: true,
-        feeFromInputs: false,
         rpcHost: 'https://solana-mainnet.gateway.tatum.io',
         nativeToken: 'SOL',
         decimals: 9,
@@ -219,41 +217,10 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'tron',
         sponsored: false,
-        feeFromInputs: false,
         rpcHost: null,
         nativeToken: 'TRX',
         decimals: 6,
         addressVerified: true,
-    },
-    BTC: {
-        key: 'BTC',
-        // Bitcoin's enum value adds a `-p2wpkh` suffix the standard CAIP-2
-        // id does not have. Pass the enum value, not the standard id.
-        walletChain: 'bip122:000000000019d6689c085ae165831e93-p2wpkh',
-        curve: 'SECP256K1',
-        namespace: 'bip122',
-        sponsored: false,
-        feeFromInputs: true,
-        rpcHost: 'https://bitcoin-mainnet.gateway.tatum.io',
-        nativeToken: 'BTC',
-        decimals: 8,
-        addressVerified: true,
-    },
-    LTC: {
-        key: 'LTC',
-        // 31 characters, not 32: the enum uses a truncated genesis hash
-        // prefix. The standard CAIP-2 id ends `...6e98`. Copied verbatim
-        // from the docs; chains.test.ts pins the length so a "helpful"
-        // correction to 32 gets caught.
-        walletChain: 'bip122:12a765e31ffd4059bada1e25190f6e9',
-        curve: 'SECP256K1',
-        namespace: 'bip122',
-        sponsored: false,
-        feeFromInputs: true,
-        rpcHost: 'https://litecoin-mainnet.gateway.tatum.io',
-        nativeToken: 'LTC',
-        decimals: 8,
-        addressVerified: false,
     },
 };
 
@@ -267,9 +234,6 @@ const TESTNET: Partial<Record<ChainKey, { walletChain: string; rpcHost: string |
     OPTIMISM: { walletChain: 'eip155:11155420', rpcHost: 'https://optimism-testnet.gateway.tatum.io' },
     SOLANA: { walletChain: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1', rpcHost: 'https://solana-devnet.gateway.tatum.io' },
     TRON: { walletChain: 'tron:nile', rpcHost: null },
-    BTC: { walletChain: 'bip122:000000000933ea01ad0ee984209779ba-p2wpkh', rpcHost: 'https://bitcoin-testnet.gateway.tatum.io' },
-    // Litecoin testnet is not in the documented table. Absent rather than
-    // guessed: a wrong enum value fails at send time, after a wallet exists.
 };
 
 const KEYS = Object.keys(TABLE) as ChainKey[];
@@ -357,7 +321,13 @@ export function rpcUrl(
 }
 
 /** Does this chain need the sending wallet to hold native tokens for fees? */
+/**
+ * Does the sending wallet need to hold native tokens for fees?
+ *
+ * True for Tron alone, measured 21 Dec: it is absent from the account's
+ * sponsorship configuration. The UTXO case this also used to cover left
+ * with Bitcoin and Litecoin.
+ */
 export function needsNativeForFees(chain: string, network?: 'mainnet' | 'testnet'): boolean {
-    const entry = chainEntry(chain, network);
-    return !entry.sponsored && !entry.feeFromInputs;
+    return !chainEntry(chain, network).sponsored;
 }

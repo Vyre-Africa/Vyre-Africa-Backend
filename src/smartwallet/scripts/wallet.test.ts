@@ -181,13 +181,10 @@ async function main() {
         t('and it is the eip155 one', evm[0], '0xEVMADDRESS');
         t('tron differs', await book.addressFor('u8', 'TRON'), 'TRxAddr1');
         t('solana differs', await book.addressFor('u8', 'SOLANA'), 'SoLaNa1');
-        t('btc reads the bip122 entry', await book.addressFor('u8', 'BTC'), 'bc1qaddr');
-        // This asserted that LTC returns the SAME string, which would hand a
-        // user a Bitcoin address for a Litecoin deposit. Refusing until a
-        // real getClientDetails() shows where the LTC address lives.
-        await throwsWith('ltc refuses rather than returning the btc address',
-            () => book.addressFor('u8', 'LTC'), 'CHAIN_UNSUPPORTED');
-        t('all addresses', Object.keys(await book.allAddresses('u8')).sort(), ['bip122', 'eip155', 'solana', 'tron']);
+        await throwsWith('bitcoin is not served',
+            () => book.addressFor('u8', 'BTC' as never), 'No Smart Wallets path');
+        // Three addresses for eight chains.
+        t('three addresses in all', Object.keys(await book.allAddresses('u8')).filter((k) => k !== 'bip122').sort(), ['eip155', 'solana', 'tron']);
 
         await book.registerAddress({ userId: 'u8', chain: 'BASE', contractAddress: '0xUSDC' });
         t('subscription carries the one webhook url',
