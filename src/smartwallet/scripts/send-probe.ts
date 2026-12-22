@@ -58,6 +58,43 @@ const SEND = argv.includes('--send');
 const MAINNET = argv.includes('--mainnet');
 const BALANCE = argv.includes('--balance') ? argv[argv.indexOf('--balance') + 1] : null;
 const positional = argv.filter((a) => !a.startsWith('--'));
+const TOKEN = argv.includes('--token') ? argv[argv.indexOf('--token') + 1] : null;
+const TOKEN_ADDRESS = argv.includes('--token-address') ? argv[argv.indexOf('--token-address') + 1] : null;
+
+/**
+ * Resolve a stablecoin symbol to its contract, from the app's OWN config.
+ *
+ * Reading blockchain.config.ts rather than taking a pasted address is the
+ * point: these are the contracts this codebase already credits deposits
+ * for, so a send goes to the same token the ledger thinks it is. A pasted
+ * address has nothing checking it, and a wrong one on mainnet is tokens
+ * gone to something worthless.
+ *
+ * The probe reaches into the app here; the smartwallet MODULE still does
+ * not. A script is allowed to know about the service it probes.
+ */
+async function resolveToken(symbol: string, chainKey: string): Promise<{
+    address: string; decimals: number; configKey: string;
+} | null> {
+    const mod = (await import('../../config/blockchain.config')) as unknown as {
+        default?: Record<string, { blockchain?: string; currency?: string; tokenMint?: string; decimals?: number }>;
+    } & Record<string, unknown>;
+    const table = (mod.default ?? mod) as Record<string, {
+        blockchain?: string; currency?: string; tokenMint?: string; decimals?: number;
+    }>;
+
+    for (const [key, entry] of Object.entries(table)) {
+        if (!entry || typeof entry !== 'object') continue;
+        if (!entry.tokenMint) continue;
+        const sameChain = entry.blockchain === chainKey;
+        const sameSymbol = (entry.currency ?? '').toUpperCase() === symbol.toUpperCase()
+            || key.toUpperCase().startsWith(symbol.toUpperCase() + '_');
+        if (sameChain && sameSymbol) {
+            return { address: entry.tokenMint, decimals: entry.decimals ?? 6, configKey: key };
+        }
+    }
+    return null;
+}
 
 function report(err: unknown): void {
     console.log(`  ✗ ${classify(err)}`);
@@ -82,10 +119,17 @@ async function main() {
     // with no DATABASE_URL read a Prisma error instead of the usage line.
     const [userId, chainArg, to, amount] = positional;
     if (!BALANCE && (!userId || !chainArg || !to || !amount)) {
-        console.log('  usage: send-probe.ts <userId> <CHAIN> <to> <amount> [--send] [--mainnet]');
+        console.log('  usage: send-probe.ts <userId> <CHAIN> <to> <amount> [options]');
         console.log('         send-probe.ts --balance <userId>');
         console.log();
+        console.log('  options:');
+        console.log('    --token <SYMBOL>        USDT, USDC — resolved from blockchain.config');
+        console.log('    --token-address <addr>  an explicit contract, unchecked');
+        console.log('    --send                  actually send');
+        console.log('    --mainnet               real money');
+        console.log();
         console.log('  e.g.   send-probe.ts swprobe-123 BASE 0xRecipient 0.001');
+        console.log('         send-probe.ts swprobe-123 TRON TRecipient 1 --token USDT');
         console.log();
         console.log('  Testnet unless --mainnet. --send and --mainnet are separate flags on');
         console.log('  purpose: one of them moving real money by itself is one too many.');
@@ -170,6 +214,40 @@ async function main() {
     console.log(`  abstracted  ${record.isAccountAbstracted}`);
     console.log();
 
+    // ── what is being sent ───────────────────────────────────────────
+    let token = 'NATIVE';
+    let tokenLabel = `${entry.nativeToken} (native)`;
+
+    if (TOKEN_ADDRESS) {
+        token = TOKEN_ADDRESS;
+        tokenLabel = `${TOKEN_ADDRESS} (given directly — NOT checked against config)`;
+    } else if (TOKEN) {
+        const resolved = await resolveToken(TOKEN, entry.key);
+        if (!resolved) {
+            console.log(`  ✗ no ${TOKEN.toUpperCase()} contract configured for ${entry.key}.`);
+            console.log('    blockchain.config.ts has the tokens this codebase credits deposits');
+            console.log('    for. If it is not there, sending it would credit nothing.');
+            console.log('    Use --token-address to override, knowingly.');
+            nodeProcess.exit(1);
+        }
+        token = resolved.address;
+        tokenLabel = `${TOKEN.toUpperCase()} — ${resolved.address}`;
+        console.log(`  token       ${tokenLabel}`);
+        console.log(`              from config key ${resolved.configKey}, ${resolved.decimals} decimals`);
+        if (network === 'testnet') {
+            console.log('  ⚠️  These contracts are MAINNET addresses. On a testnet that address');
+            console.log('      holds a different token or nothing at all, so a token send here');
+            console.log('      will fail or do something meaningless. Token tests belong on');
+            console.log('      mainnet with a tiny amount.');
+        }
+        console.log();
+    }
+
+    if (token === 'NATIVE') {
+        console.log(`  token       ${tokenLabel}`);
+        console.log();
+    }
+
     // ── who pays the gas, read live ──────────────────────────────────
     console.log('  gas:');
     if (needsNativeForFees(entry.key)) {
@@ -205,6 +283,20 @@ async function main() {
     if (MAINNET) {
         console.log('  🔴 MAINNET. This moves real funds and cannot be undone.');
         console.log();
+        if (willBeUserOp) {
+            console.log('  ⚠️  FIRST SEND FROM THIS ADDRESS COSTS MORE GAS THAN LATER ONES.');
+            console.log('      An ERC-4337 account contract is DEPLOYED by its first outgoing');
+            console.log('      operation, and that deployment is paid for out of the same gas.');
+            console.log('      An allowance sized for an ordinary transfer can be enough for');
+            console.log('      every send except the one that matters here.');
+            console.log();
+            console.log('      If this fails for gas, raise the allowance rather than assuming');
+            console.log('      the wallet or the token is wrong.');
+            console.log();
+        }
+        console.log('  Check the token address above against a block explorer before');
+        console.log('  continuing. A wrong contract sends real value to the wrong asset.');
+        console.log();
     }
 
     // ── send ─────────────────────────────────────────────────────────
@@ -221,7 +313,7 @@ async function main() {
     console.log('  sending…');
     try {
         const result = await send.sendAsset({
-            userId, chain: entry.key, to, token: 'NATIVE', amount, reference,
+            userId, chain: entry.key, to, token, amount, reference,
         });
         console.log();
         console.log(`  ✓ submitted`);
