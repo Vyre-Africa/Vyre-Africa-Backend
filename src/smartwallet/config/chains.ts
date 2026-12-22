@@ -331,3 +331,54 @@ export function rpcUrl(
 export function needsNativeForFees(chain: string, network?: 'mainnet' | 'testnet'): boolean {
     return !chainEntry(chain, network).sponsored;
 }
+
+
+/**
+ * Does this address look like it belongs to this chain?
+ *
+ * Shape only — length, alphabet, prefix. It is NOT a checksum check and
+ * NOT proof the address exists or is spendable.
+ *
+ * What it does catch is the mistake worth catching: an address for the
+ * WRONG CHAIN. A `0x…` pasted into a Tron send, or a Tron `T…` into an EVM
+ * one. Those are easy to do when a user holds three addresses and two of
+ * them are ours, and the funds are gone either way.
+ *
+ * What it does NOT catch is a valid address that is simply the wrong
+ * recipient. Nothing can. Which is why the probe prints the destination
+ * for a human to read rather than relying on this.
+ */
+export function looksLikeAddressFor(chain: string, address: string): boolean {
+    if (!address) return false;
+    const namespace = namespaceFor(chain);
+
+    switch (namespace) {
+        case 'eip155':
+            // 20 bytes, hex, 0x-prefixed. Case is not checked: EIP-55
+            // checksummed and all-lowercase are both valid.
+            return /^0x[0-9a-fA-F]{40}$/.test(address);
+
+        case 'tron':
+            // Base58check, 34 characters, always starting T. The base58
+            // alphabet excludes 0, O, I and l.
+            return /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(address);
+
+        case 'solana':
+            // Base58 of a 32-byte key: 32 to 44 characters in practice.
+            return /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address);
+
+        default:
+            // An unknown namespace is not waved through. A chain added
+            // without a rule here should fail loudly rather than accept
+            // anything that happens to be a string.
+            return false;
+    }
+}
+
+/** Which chain, if any, an address plausibly belongs to. For error messages. */
+export function guessChainFamily(address: string): Namespace | null {
+    for (const entry of allChains()) {
+        if (looksLikeAddressFor(entry.key, address)) return entry.namespace;
+    }
+    return null;
+}

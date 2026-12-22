@@ -12,7 +12,7 @@
  * send is how the same money goes out twice.
  */
 
-import { chainEntry, curveFor, type ChainKey } from '../config/chains';
+import { chainEntry, curveFor, guessChainFamily, looksLikeAddressFor, type ChainKey } from '../config/chains';
 import { classify, mayHaveExecuted, SmartWalletError, wrap } from '../core/errors';
 import type { SendRequest, SendResult } from '../core/types';
 import type { ClientStore } from '../store/clients';
@@ -71,6 +71,20 @@ export function sender(deps: {
 
             // Throws CHAIN_UNSUPPORTED for XRP or a typo, before anything else.
             const entry = chainEntry(chain, network);
+
+            // Shape-checked before the reference is claimed, so a
+            // wrong-chain address costs nothing. The common version of this
+            // is an EVM address pasted into a Tron send: a user holds three
+            // addresses and the formats are not interchangeable.
+            if (!looksLikeAddressFor(chain, to)) {
+                const family = guessChainFamily(to);
+                throw new SmartWalletError('INVALID_REQUEST',
+                    family
+                        ? `That address looks like a ${family} address, not a ${entry.namespace} one. ` +
+                          `Sending ${entry.key} to it would lose the funds.`
+                        : `That is not a valid ${entry.key} address.`,
+                    { chain, namespace: entry.namespace, looksLike: family ?? 'nothing recognised' });
+            }
             const curve = curveFor(chain, network);
 
             const record = await clients.get(userId);
