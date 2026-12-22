@@ -63,8 +63,11 @@ function fakeApi(opts: { failAt?: keyof WalletApi; noAddresses?: boolean; noId?:
         async confirmBackupStored() { calls.push('confirmBackupStored'); boom('confirmBackupStored'); },
         async addresses(): Promise<Record<string, string>> {
             calls.push('addresses'); boom('addresses');
+            // Five namespaces, as a real getClientDetails() returned on
+            // 22 Dec — including two we cannot send from.
             return opts.noAddresses ? {} : {
-                eip155: '0xEVMADDRESS', solana: 'SoLaNa1', tron: 'TRxAddr1', bip122: 'bc1qaddr',
+                eip155: '0xEVMADDRESS', solana: 'SoLaNa1', tron: 'TRxAddr1',
+                xrpl: 'rXRPADDRESS', stellar: 'GSTELLARADDRESS',
             };
         },
     };
@@ -183,8 +186,16 @@ async function main() {
         t('solana differs', await book.addressFor('u8', 'SOLANA'), 'SoLaNa1');
         await throwsWith('bitcoin is not served',
             () => book.addressFor('u8', 'BTC' as never), 'No Smart Wallets path');
-        // Three addresses for eight chains.
-        t('three addresses in all', Object.keys(await book.allAddresses('u8')).filter((k) => k !== 'bip122').sort(), ['eip155', 'solana', 'tron']);
+        // Three addresses for eight chains, and the two we cannot send
+        // from are FILTERED OUT rather than shown. An XRP deposit to that
+        // address is funds with no send path.
+        t('only served namespaces are returned',
+          Object.keys(await book.allAddresses('u8')).sort(), ['eip155', 'solana', 'tron']);
+        t('xrpl is not in the user-facing map', 'xrpl' in await book.allAddresses('u8'), false);
+        t('stellar is not either', 'stellar' in await book.allAddresses('u8'), false);
+        // Still reachable deliberately, for recovery.
+        t('but they are available on purpose',
+          Object.keys(await book.unservedAddresses('u8')).sort(), ['stellar', 'xrpl']);
 
         await book.registerAddress({ userId: 'u8', chain: 'BASE', contractAddress: '0xUSDC' });
         t('subscription carries the one webhook url',
