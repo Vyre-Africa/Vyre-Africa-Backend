@@ -47,7 +47,13 @@ const SHARES = (): GeneratedShares => ({
 });
 
 /** A fake Tatum, with every step independently breakable. */
-function fakeApi(opts: { failAt?: keyof WalletApi; noAddresses?: boolean; noId?: boolean } = {}) {
+function fakeApi(opts: {
+    failAt?: keyof WalletApi; noAddresses?: boolean; noId?: boolean;
+    /** Recovery returns a share for this curve only, to test a partial. */
+    recoverOnly?: 'SECP256K1' | 'ED25519';
+    /** What recoverWallet was handed, so a test can check it got the BACKUP shares. */
+    recoveredFrom?: { secp?: string; ed?: string };
+} = {}) {
     const calls: string[] = [];
     const boom = (step: keyof WalletApi) => {
         if (opts.failAt === step) throw Object.assign(new Error('upstream'), { name: 'WalletsApiError', status: 500 });
@@ -61,6 +67,18 @@ function fakeApi(opts: { failAt?: keyof WalletApi; noAddresses?: boolean; noId?:
         async confirmSigningStored() { calls.push('confirmSigningStored'); boom('confirmSigningStored'); },
         async backupWallet() { calls.push('backupWallet'); boom('backupWallet'); return SHARES(); },
         async confirmBackupStored() { calls.push('confirmBackupStored'); boom('confirmBackupStored'); },
+        async recoverWallet(_k, backupResponse) {
+            calls.push('recoverWallet'); boom('recoverWallet');
+            if (opts.recoveredFrom) {
+                opts.recoveredFrom.secp = backupResponse.SECP256K1.share;
+                opts.recoveredFrom.ed = backupResponse.ED25519.share;
+            }
+            const full = SHARES();
+            if (opts.recoverOnly === 'SECP256K1') return { ...full, ED25519: { share: '', id: '' } };
+            if (opts.recoverOnly === 'ED25519') return { ...full, SECP256K1: { share: '', id: '' } };
+            return full;
+        },
+
         async addresses(): Promise<Record<string, string>> {
             calls.push('addresses'); boom('addresses');
             // Five namespaces, as a real getClientDetails() returned on
@@ -430,6 +448,64 @@ async function main() {
             () => c.confirm({ chain: 'XRP' as never, hash: '0xa', hashKind: 'transaction' }), 'No Smart Wallets path');
         await throwsWith('a hash is required',
             () => c.confirm({ chain: 'BASE', hash: '', hashKind: 'transaction' }), 'INVALID_REQUEST');
+    }
+
+    /* ── proving the backup ──────────────────────────────────────────── */
+    {
+        const recoveredFrom: { secp?: string; ed?: string } = {};
+        const sp = memoryPort();
+        const cp = memoryClientPort();
+        const shares = shareStore(sp, KEYS);
+        const clients = clientStore(cp, KEYS);
+        const { api, calls } = fakeApi({ recoveredFrom });
+        const prov = provisioner({ api, clients, shares });
+        await prov.provision('vb');
+
+        // What the signing shares are, so we can prove they do not change.
+        const signingBefore = await shares.withShare({ userId: 'vb', curve: 'SECP256K1' }, async (x) => x);
+        const backupSecp = await shares.withShare({ userId: 'vb', curve: 'SECP256K1', kind: 'BACKUP' }, async (x) => x);
+
+        const before = calls.length;
+        const ok = await prov.verifyBackup('vb');
+        t('backup verifies', ok.ok, true);
+        t('both curves recovered', ok.curves.sort(), ['ED25519', 'SECP256K1']);
+        t('it called recoverWallet', calls.slice(before), ['recoverWallet']);
+        // It must pass the BACKUP shares, not the signing ones. Handing
+        // over the signing shares would "verify" a backup that is empty.
+        t('recovery was given the BACKUP share', recoveredFrom.secp, backupSecp);
+        t('and not the signing one', recoveredFrom.secp === signingBefore, false);
+        // ⚠️ The recovered shares must NOT be stored. Storing them would
+        // replace working signing shares to prove a point.
+        t('signing shares untouched',
+          await shares.withShare({ userId: 'vb', curve: 'SECP256K1' }, async (x) => x), signingBefore);
+        t('still exactly four shares', sp.size(), 4);
+        t('and still ready to sign', await prov.isReadyToSign('vb'), true);
+    }
+    {
+        // A backup that only half exists cannot rebuild a wallet, and
+        // saying "ok" there would be the worst possible answer.
+        const b = build({ failAt: 'backupWallet' });
+        try { await b.prov.provision('nb2'); } catch { /* expected */ }
+        const r = await b.prov.verifyBackup('nb2');
+        t('no backup shares, no verification', r.ok, false);
+        t('and it says why', /backup shares are stored/.test(r.reason ?? ''), true);
+    }
+    {
+        const b = build({ recoverOnly: 'SECP256K1' });
+        await b.prov.provision('vb3');
+        const r = await b.prov.verifyBackup('vb3');
+        t('a half-recovered wallet is not ok', r.ok, false);
+        t('and names the missing curve', /ED25519/.test(r.reason ?? ''), true);
+    }
+    {
+        const b = build({ failAt: 'recoverWallet' });
+        await b.prov.provision('vb4');
+        const r = await b.prov.verifyBackup('vb4');
+        t('a provider failure is reported, not thrown', r.ok, false);
+        t('with its code', /PROVIDER_UNAVAILABLE/.test(r.reason ?? ''), true);
+        // It returns rather than throwing, so a caller checking many
+        // wallets is not stopped by one.
+        t('shares still intact after a failed verify', await b.prov.isReadyToSign('vb4'), true);
     }
 
     /* ── the client api key never escapes ───────────────────────────── */

@@ -51,6 +51,15 @@ const line = (c = '─') => console.log(c.repeat(72));
 const argv = nodeProcess.argv.slice(2);
 const DO_IT = argv.includes('--provision');
 const INSPECT = argv.includes('--inspect') ? argv[argv.indexOf('--inspect') + 1] : null;
+/**
+ * Proves the backup rebuilds the signing shares, and keeps nothing.
+ *
+ * Reads the stored backup shares and asks Tatum to recover from them, then
+ * discards the result. Non-destructive on purpose: a real recovery
+ * replaces the stored signing shares, and doing that to prove a point
+ * risks breaking a working wallet.
+ */
+const VERIFY_BACKUP = argv.includes('--verify-backup') ? argv[argv.indexOf('--verify-backup') + 1] : null;
 
 function report(err: unknown): void {
     console.log(`  ✗ ${classify(err)}`);
@@ -65,7 +74,7 @@ function report(err: unknown): void {
 
 async function main() {
     line();
-    console.log(`SMART WALLET PROVISIONING — ${DO_IT ? '⚠️  WRITES' : INSPECT ? 'INSPECT' : 'DRY RUN'}`);
+    console.log(`SMART WALLET PROVISIONING — ${DO_IT ? '⚠️  WRITES' : INSPECT ? 'INSPECT' : VERIFY_BACKUP ? 'VERIFY BACKUP' : 'DRY RUN'}`);
     line();
 
     // ── pre-flight, before anything is created ───────────────────────
@@ -74,7 +83,7 @@ async function main() {
     const hasKms = Boolean(env('SMARTWALLET_KMS_KEY') && env('SMARTWALLET_WRAPPED_DEK'));
     const hasEnvKeys = Boolean(env('SMARTWALLET_KEYS'));
 
-    if (!hasKms && !hasEnvKeys && (DO_IT || INSPECT)) {
+    if (!hasKms && !hasEnvKeys && (DO_IT || INSPECT || VERIFY_BACKUP)) {
         problems.push(
             'Neither SMARTWALLET_KMS_KEY + SMARTWALLET_WRAPPED_DEK nor SMARTWALLET_KEYS ' +
             'is set. Shares cannot be stored without one of them, and a wallet generated ' +
@@ -86,7 +95,7 @@ async function main() {
     // Only when something is going to be written. A dry run reads nothing
     // and should be runnable anywhere, including by someone deciding
     // whether to run it at all.
-    if ((DO_IT || INSPECT) && !env('DATABASE_URL')) problems.push('DATABASE_URL is not set.');
+    if ((DO_IT || INSPECT || VERIFY_BACKUP) && !env('DATABASE_URL')) problems.push('DATABASE_URL is not set.');
 
     /**
      * Whichever is configured, KMS preferred — NOT envKeyProvider directly.
@@ -155,10 +164,57 @@ async function main() {
         const record = await clients.get(INSPECT);
         if (record) {
             console.log(`  accountAbstracted ${record.isAccountAbstracted}`);
+            // Marked, not just listed. An operator copying an address out of
+            // this output needs to know which ones we can sweep: the raw
+            // map includes namespaces Tatum derived but we cannot send
+            // from, and XRP has no send path at all.
+            const served = new Set<string>(allChains().map((c) => String(c.namespace)));
             console.log('  addresses:');
             for (const [ns, addr] of Object.entries(record.addresses)) {
-                console.log(`    ${ns.padEnd(8)} ${addr}`);
+                const mark = served.has(ns) ? '✓' : '✗';
+                console.log(`    ${mark} ${ns.padEnd(8)} ${addr}`);
             }
+            const unserved = Object.keys(record.addresses).filter((ns) => !served.has(ns));
+            if (unserved.length) {
+                console.log();
+                console.log(`  ✗ = NOT served: ${unserved.join(', ')}. Do not give these to a user.`);
+                console.log('    Tatum derived them; we have no send path. Funds arriving there');
+                console.log('    come back only through key eject.');
+            }
+        }
+        line();
+        return;
+    }
+
+    // ── prove the backup, keep nothing ───────────────────────────────
+    if (VERIFY_BACKUP) {
+        const { prov } = await wire();
+        console.log(`  userId  ${VERIFY_BACKUP}`);
+        console.log();
+        console.log('  Reading the stored BACKUP shares and asking Tatum to rebuild the');
+        console.log('  signing shares from them. The result is discarded — the stored');
+        console.log('  signing shares are not touched.');
+        console.log();
+        console.log('  verifying…');
+
+        const result = await prov.verifyBackup(VERIFY_BACKUP);
+        console.log();
+        if (result.ok) {
+            console.log(`  ✓ the backup rebuilds both curves: ${result.curves.join(', ')}`);
+            console.log('    The recovered shares were not stored. Recovery works.');
+            console.log();
+            console.log('    Worth re-running after any change to backup handling. A backup');
+            console.log('    that worked once is not a backup that works.');
+        } else {
+            console.log('  ✗ the backup did NOT rebuild a usable wallet');
+            console.log(`    curves recovered: ${result.curves.join(', ') || 'none'}`);
+            console.log(`    ${result.reason ?? ''}`);
+            console.log();
+            console.log('    ⚠️  This wallet cannot be recovered if its signing shares are');
+            console.log('        lost, and cannot be ejected either. Do not let a real user');
+            console.log('        onto a wallet in this state.');
+            line();
+            nodeProcess.exit(1);
         }
         line();
         return;
