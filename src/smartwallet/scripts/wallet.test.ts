@@ -606,6 +606,26 @@ async function main() {
         // ⚠️ An unfunded allowance is the NORMAL state before one is set.
         // Making it red would train people to ignore the field.
         t('an unfunded allowance alone is not unhealthy', ok.ok, true);
+        // 3 at Tatum, 1 tracked: the shape of a createClient that was not
+        // recorded, which is how one user ends up with two wallets.
+        t('orphaned clients are counted', ok.orphanedClients.difference, 2);
+        t('and explained', /no row here/.test(ok.orphanedClients.note ?? ''), true);
+        // Informational, not red. The activation client is a known stray
+        // and a permanently red field is a field nobody reads.
+        t('but do not turn the report red', ok.ok, true);
+    }
+    {
+        const b = build();
+        await b.prov.provision('h5');
+        const matched = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('matching counts report no difference', matched.orphanedClients.difference, 0);
+        t('and carry no note', matched.orphanedClients.note, undefined);
     }
     {
         // The deployment trap: KMS configured in one place, shares read in

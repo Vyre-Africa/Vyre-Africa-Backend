@@ -78,6 +78,11 @@ async function main() {
         console.log('      provision-probe --provision on each: it resumes rather than');
         console.log('      regenerating, so the backup completes without a new wallet.');
     }
+    if (r.orphanedClients.difference !== 0) {
+        console.log();
+        console.log(`  clients: ${r.orphanedClients.tatum} at Tatum, ${r.orphanedClients.tracked} tracked here`);
+        console.log(`    ${r.orphanedClients.note}`);
+    }
     console.log();
     console.log('  sponsorship:');
     if (!r.sponsorship.ok) {
