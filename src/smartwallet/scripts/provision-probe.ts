@@ -1,0 +1,258 @@
+import 'dotenv/config';
+/* eslint-disable no-console */
+/**
+ * ═══════════════════════════════════════════════════════════════════════
+ *  Provision one real wallet, end to end
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ *     npx ts-node src/smartwallet/scripts/provision-probe.ts              (dry run)
+ *     npx ts-node src/smartwallet/scripts/provision-probe.ts --provision  (writes)
+ *     npx ts-node src/smartwallet/scripts/provision-probe.ts --inspect <userId>
+ *
+ * ⚠️ --provision WRITES to Tatum AND to the database. It creates a client,
+ * generates MPC shares, backs them up, and stores all four encrypted. The
+ * userId is prefixed `swprobe-` so it is obviously not a real user.
+ *
+ * This is the first time shares are stored for real, and the first run of
+ * the sequence that must not be interrupted: generate, store, confirm,
+ * back up, store, confirm. provision() resumes rather than restarting, and
+ * refuses to regenerate when only some curves are held — regenerating
+ * there would mint a different wallet and strand anything at the first
+ * address.
+ *
+ * ── What it settles ──────────────────────────────────────────────────
+ *
+ * Which keys `getClientDetails().metadata.namespaces` actually carries.
+ * config/chains.ts expects eip155, solana and tron. The documentation
+ * shows only eip155, solana, tron and bip122, and bip122 was the one that
+ * would have handed a Litecoin deposit a Bitcoin address. Bitcoin and
+ * Litecoin are out of scope now, but the same reasoning applies to
+ * whatever comes back here: a namespace we did not expect, or an expected
+ * one that is missing, is a deposit address we would get wrong.
+ *
+ * It also reports whether the existing activation client is
+ * account-abstracted, which decides whether sponsorship applies at all
+ * and which no earlier probe could read.
+ */
+
+import { allChains, namespaceFor, type ChainKey } from '../config/chains';
+import { custodian, forClient, tatumApiKey } from '../core/sdk';
+import { classify, redact, SmartWalletError } from '../core/errors';
+import { env, nodeProcess } from '../core/env';
+import { envKeyProvider, shareStore } from '../store/shares';
+import { clientStore } from '../store/clients';
+import { provisioner, tatumWalletApi } from '../wallet/provision';
+import { prismaPorts } from '../store/prisma';
+
+declare const console: { log(...a: unknown[]): void };
+
+const line = (c = '─') => console.log(c.repeat(72));
+const argv = nodeProcess.argv.slice(2);
+const DO_IT = argv.includes('--provision');
+const INSPECT = argv.includes('--inspect') ? argv[argv.indexOf('--inspect') + 1] : null;
+
+function report(err: unknown): void {
+    console.log(`  ✗ ${classify(err)}`);
+    if (err instanceof SmartWalletError) {
+        if (err.meta.providerStatus !== undefined) console.log(`    providerStatus  ${String(err.meta.providerStatus)}`);
+        if (err.meta.detail) console.log(`    detail          ${String(err.meta.detail)}`);
+        if (err.meta.step) console.log(`    step            ${String(err.meta.step)}`);
+    } else {
+        console.log(`    ${redact((err as Error).message).slice(0, 240)}`);
+    }
+}
+
+async function main() {
+    line();
+    console.log(`SMART WALLET PROVISIONING — ${DO_IT ? '⚠️  WRITES' : INSPECT ? 'INSPECT' : 'DRY RUN'}`);
+    line();
+
+    // ── pre-flight, before anything is created ───────────────────────
+    const problems: string[] = [];
+    try { tatumApiKey(); } catch (e) { problems.push((e as Error).message); }
+    if (!env('SMARTWALLET_KEYS') && (DO_IT || INSPECT)) {
+        problems.push(
+            'SMARTWALLET_KEYS is not set. Shares cannot be stored without it, and a ' +
+            'wallet generated with nowhere to put its share is lost on exit.',
+        );
+    } else if (env('SMARTWALLET_KEYS')) {
+        try { envKeyProvider().current(); } catch (e) { problems.push((e as Error).message); }
+    }
+    // Only when something is going to be written. A dry run reads nothing
+    // and should be runnable anywhere, including by someone deciding
+    // whether to run it at all.
+    if ((DO_IT || INSPECT) && !env('DATABASE_URL')) problems.push('DATABASE_URL is not set.');
+
+    if (problems.length) {
+        for (const p of problems) console.log(`  ✗ ${p}`);
+        console.log();
+        console.log('  Generate an encryption key with:');
+        console.log('    node -e "console.log(\'k1:\' + require(\'crypto\').randomBytes(32).toString(\'base64\'))"');
+        console.log('  and put it in SMARTWALLET_KEYS. In production this should come from');
+        console.log('  KMS instead: these shares replace the master mnemonics, and a 32-byte');
+        console.log('  string in an env var is exactly how those are held today.');
+        nodeProcess.exit(1);
+    }
+
+    const keys = envKeyProvider();
+    console.log(`  encryption key   ${env('SMARTWALLET_KEYS') ? keys.current().keyId + ' (32 bytes, AES-256-GCM)' : '— not set (needed only to write)'}`);
+    console.log(`  chains           ${allChains().length}, in ${new Set(allChains().map((c) => c.namespace)).size} namespaces`);
+    console.log();
+
+    /**
+     * Wired only when something is actually going to touch the database.
+     *
+     * A dry run prints what it WOULD do and needs no database and no
+     * generated Prisma client — which is the whole value of being able to
+     * read it before running it. Importing at the top made the dry run
+     * fail wherever Prisma was ungenerated, for no reason at all.
+     */
+    async function wire() {
+        const prismaMod = (await import('../../config/prisma.client')) as unknown as { default: unknown };
+        const ports = prismaPorts(prismaMod.default as never);
+        const shares = shareStore(ports.shares, keys);
+        const clients = clientStore(ports.clients, keys);
+        const api = tatumWalletApi({ custodian: custodian as never, forClient: forClient as never });
+        return { shares, clients, prov: provisioner({ api, clients, shares }) };
+    }
+
+    // ── inspect an existing one ──────────────────────────────────────
+    if (INSPECT) {
+        const { clients, prov } = await wire();
+        const status = await prov.status(INSPECT);
+        console.log(`  userId        ${INSPECT}`);
+        console.log(`  state         ${status.state}`);
+        console.log(`  clientId      ${status.clientId ?? '—'}`);
+        console.log(`  signing       ${status.signingCurves.join(', ') || 'none'}`);
+        console.log(`  backup        ${status.backupCurves.join(', ') || 'none'}`);
+        console.log(`  ready to sign ${await prov.isReadyToSign(INSPECT)}`);
+        if (status.missing.length) {
+            console.log('  missing:');
+            for (const m of status.missing) console.log(`    - ${m}`);
+        }
+        const record = await clients.get(INSPECT);
+        if (record) {
+            console.log(`  accountAbstracted ${record.isAccountAbstracted}`);
+            console.log('  addresses:');
+            for (const [ns, addr] of Object.entries(record.addresses)) {
+                console.log(`    ${ns.padEnd(8)} ${addr}`);
+            }
+        }
+        line();
+        return;
+    }
+
+    const userId = `swprobe-${Date.now()}`;
+
+    if (!DO_IT) {
+        line();
+        console.log('WHAT --provision WOULD DO');
+        line();
+        console.log(`  userId  ${userId}  (prefixed so it is obviously not a real user)`);
+        console.log();
+        console.log('   1. POST /v4/wallets/clients          { isAccountAbstracted: true }');
+        console.log('   2. generateWallet()                  → SECP256K1 + ED25519 shares');
+        console.log('   3. STORE both, encrypted             ← before confirming, so a failed');
+        console.log('                                          confirm does not lose them');
+        console.log('   4. updateSigningSharePairs           STORED_CLIENT');
+        console.log('   5. backupWallet()                    → two more shares');
+        console.log('   6. STORE both, encrypted');
+        console.log('   7. updateBackupSharePairs            STORED_CLIENT_BACKUP_SHARE');
+        console.log('   8. getClientDetails()                → cache the addresses');
+        console.log();
+        console.log('  Four encrypted shares written to SmartWalletShare, one row to');
+        console.log('  SmartWalletClient. No funds anywhere near this.');
+        console.log();
+        console.log('  Nothing is printed in plaintext: not a share, not the clientApiKey.');
+        console.log();
+        console.log('  Re-run with --provision to do it.');
+        line();
+        return;
+    }
+
+    // ── the real thing ───────────────────────────────────────────────
+    const { clients, prov } = await wire();
+    console.log(`  provisioning ${userId}…`);
+    console.log();
+    const started = Date.now();
+    try {
+        const ref = await prov.provision(userId);
+        console.log(`  ✓ provisioned in ${((Date.now() - started) / 1000).toFixed(1)}s`);
+        console.log(`    clientId          ${ref.clientId}`);
+        console.log(`    accountAbstracted ${ref.isAccountAbstracted}`);
+    } catch (err) {
+        console.log();
+        report(err);
+        console.log();
+        const status = await prov.status(userId);
+        console.log(`  state after the failure: ${status.state}`);
+        if (status.signingCurves.length) {
+            console.log(`  shares ALREADY STORED: ${status.signingCurves.join(', ')}`);
+            console.log('  Those are safe. Re-running --provision resumes from here rather');
+            console.log('  than regenerating, so nothing is lost — but do NOT delete the rows:');
+            console.log('  a share deleted is a wallet that cannot be recovered.');
+        }
+        for (const m of status.missing) console.log(`    - ${m}`);
+        nodeProcess.exit(1);
+    }
+
+    // ── what came back ───────────────────────────────────────────────
+    console.log();
+    line();
+    console.log('THE NAMESPACES, WHICH IS WHAT THIS SETTLES');
+    line();
+
+    const record = await clients.get(userId);
+    const got = Object.keys(record?.addresses ?? {}).sort();
+    // string[], not Namespace[]: it is compared against keys that came back
+    // from Tatum, and the whole point is to notice one we did not expect.
+    // Typed as Namespace[] the comparison would not compile, and forcing it
+    // would assert the answer we are trying to check.
+    const want: string[] = [...new Set(allChains().map((c) => String(c.namespace)))].sort();
+
+    for (const [ns, addr] of Object.entries(record?.addresses ?? {})) {
+        const expected = want.includes(ns);
+        console.log(`  ${expected ? '✓' : '?'} ${ns.padEnd(8)} ${addr}`);
+    }
+    console.log();
+    const missing = want.filter((w) => !got.includes(w));
+    const extra = got.filter((g) => !want.includes(g));
+
+    if (!missing.length && !extra.length) {
+        console.log('  Exactly the three namespaces chains.ts expects. Nothing to change.');
+    }
+    if (missing.length) {
+        console.log(`  ⚠️  EXPECTED BUT ABSENT: ${missing.join(', ')}`);
+        console.log('      A chain mapped to a missing namespace has no deposit address, and');
+        console.log('      addressFor() will throw NO_WALLET for it. Those chains cannot be');
+        console.log('      served until this is understood.');
+    }
+    if (extra.length) {
+        console.log(`  ?   UNEXPECTED: ${extra.join(', ')}`);
+        console.log('      Harmless, but worth knowing what they are before assuming.');
+    }
+
+    console.log();
+    console.log('  Which address each chain resolves to:');
+    for (const c of allChains()) {
+        const addr = record?.addresses[namespaceFor(c.key as ChainKey)];
+        console.log(`    ${c.key.padEnd(10)} ${namespaceFor(c.key as ChainKey).padEnd(8)} ${addr ?? '— NONE'}`);
+    }
+
+    console.log();
+    line();
+    console.log('NEXT');
+    line();
+    console.log('  The backup exists but has NOT been proven. Tatum\'s own guidance is to');
+    console.log('  test recovery rather than assume it, and a backup nobody has restored is');
+    console.log('  a backup nobody should trust. recoverWallet() against this wallet is the');
+    console.log('  check, and it is worth doing on this throwaway before any real user.');
+    console.log();
+    console.log(`  Inspect it any time:  --inspect ${userId}`);
+    line();
+}
+
+void main().catch((err) => {
+    console.log(`\nunexpected: ${classify(err)} — ${redact((err as Error).message).slice(0, 200)}`);
+    nodeProcess.exit(1);
+});
