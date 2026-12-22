@@ -7,6 +7,7 @@
         "node": "18.x"
     },
     "scripts": {
+        "check:types": "tsc -p tsconfig.check.json",
         "gcp-build": "rm -rf build && tsc",
         "clean": "rm -rf build",
         "start:build": "NODE_ENV=production rm -rf build && tsc",
