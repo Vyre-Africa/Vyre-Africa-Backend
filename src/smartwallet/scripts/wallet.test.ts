@@ -17,8 +17,17 @@ import { idempotency, memoryIdempotencyPort } from '../tx/idempotency';
 import { sender, type SendApi } from '../tx/send';
 import { confirmer, isDroppedCompat, type ChainReader } from '../tx/confirm';
 import { SmartWalletError } from '../core/errors';
+import { healthCheck } from '../ops/health';
 
 declare const console: { log(...a: unknown[]): void };
+
+// Correctly SHAPED addresses. The fixtures used to be '0xdest' and
+// 'TRxDest', which the destination shape check now rejects — rightly. It
+// found them the moment it was added, which is the check earning its keep
+// before it ever saw production.
+const EVM_TO = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045';
+const TRON_TO = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t';
+const SOL_TO = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 declare const process: { exit(c?: number): never };
 
 let pass = 0, fail = 0;
@@ -268,7 +277,7 @@ async function main() {
 
     {
         const { s, sent } = await sendSetup();
-        const r = await s.sendAsset({ userId: 'su', chain: 'BASE', to: '0xdest', token: 'NATIVE', amount: '0.01', reference: 'ref-1' });
+        const r = await s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '0.01', reference: 'ref-1' });
         t('sends', r.hash, '0xHASH');
         // Account-abstracted + EVM = a user operation hash, not a tx hash.
         t('EVM AA returns a userOperation hash', r.hashKind, 'userOperation');
@@ -284,7 +293,7 @@ async function main() {
         // Tron is not sponsored, so the request says so explicitly rather
         // than letting the API default to true and surprising us.
         const { s, sent } = await sendSetup();
-        const r = await s.sendAsset({ userId: 'su', chain: 'TRON', to: 'TRxDest', token: 'NATIVE', amount: '1', reference: 'ref-tron' });
+        const r = await s.sendAsset({ userId: 'su', chain: 'TRON', to: TRON_TO, token: 'NATIVE', amount: '1', reference: 'ref-tron' });
         t('tron sends sponsorGas false', (sent[0] as Record<string, unknown>).sponsorGas, false);
         t('tron is not a userOp', r.hashKind, 'transaction');
         t('tron not reported sponsored', r.sponsored, false);
@@ -294,26 +303,26 @@ async function main() {
     {
         // Solana is ED25519: the other share must be used, or it is a 422.
         const { s } = await sendSetup();
-        const r = await s.sendAsset({ userId: 'su', chain: 'SOLANA', to: 'SoLdest', token: 'NATIVE', amount: '0.5', reference: 'ref-sol' });
+        const r = await s.sendAsset({ userId: 'su', chain: 'SOLANA', to: SOL_TO, token: 'NATIVE', amount: '0.5', reference: 'ref-sol' });
         t('solana sends', r.hash, '0xHASH');
         t('solana is not a userOp', r.hashKind, 'transaction');
     }
     {
         const { s } = await sendSetup();
         await throwsWith('XRP cannot be sent',
-            () => s.sendAsset({ userId: 'su', chain: 'XRP' as never, to: 'r1', token: 'NATIVE', amount: '1', reference: 'x' }),
+            () => s.sendAsset({ userId: 'su', chain: 'XRP' as never, to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'x' }),
             'No Smart Wallets path');
         await throwsWith('zero amount refused',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '0', reference: 'z' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '0', reference: 'z' }),
             'INVALID_REQUEST');
         await throwsWith('negative amount refused',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '-1', reference: 'n' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '-1', reference: 'n' }),
             'INVALID_REQUEST');
         await throwsWith('wei-style amount refused',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1e18', reference: 'e' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1e18', reference: 'e' }),
             'INVALID_REQUEST');
         await throwsWith('unprovisioned user refused',
-            () => s.sendAsset({ userId: 'ghost', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'g' }),
+            () => s.sendAsset({ userId: 'ghost', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'g' }),
             'NO_WALLET');
     }
     {
@@ -326,8 +335,49 @@ async function main() {
             clients: b.clients, shares: b.shares, ids, apiKey: () => 'K',
         });
         await throwsWith('no backup, no send',
-            () => s.sendAsset({ userId: 'nb', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'nb1' }),
+            () => s.sendAsset({ userId: 'nb', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'nb1' }),
             'BACKUP_MISSING');
+    }
+
+    /* ── the destination shape check ────────────────────────────────── */
+    {
+        const { s, ids } = await sendSetup();
+        // The mistake worth catching: a user holds three addresses and the
+        // formats are not interchangeable.
+        await throwsWith('an EVM address on TRON is refused',
+            () => s.sendAsset({ userId: 'su', chain: 'TRON', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'x1' }),
+            'INVALID_REQUEST');
+        await throwsWith('a TRON address on an EVM chain is refused',
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: TRON_TO, token: 'NATIVE', amount: '1', reference: 'x2' }),
+            'INVALID_REQUEST');
+        await throwsWith('a Solana address on an EVM chain is refused',
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: SOL_TO, token: 'NATIVE', amount: '1', reference: 'x3' }),
+            'INVALID_REQUEST');
+        await throwsWith('a truncated EVM address is refused',
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO.slice(0, -1), token: 'NATIVE', amount: '1', reference: 'x4' }),
+            'INVALID_REQUEST');
+        await throwsWith('empty is refused',
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '', token: 'NATIVE', amount: '1', reference: 'x5' }),
+            'INVALID_REQUEST');
+        // Checked BEFORE the reference is claimed, so a wrong-chain paste
+        // costs nothing and the reference stays usable.
+        t('a refused address claims no reference', await ids.lookup('x1'), null);
+
+        // The message names what the address looks like, because "invalid
+        // address" sends someone checking the address rather than the chain.
+        try {
+            await s.sendAsset({ userId: 'su', chain: 'TRON', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'x6' });
+        } catch (e) {
+            t('and says which family it looks like',
+              /eip155/.test((e as SmartWalletError).message), true);
+        }
+
+        // Lowercase EVM is valid — EIP-55 checksumming is optional.
+        const lower = await s.sendAsset({
+            userId: 'su', chain: 'BASE', to: EVM_TO.toLowerCase(),
+            token: 'NATIVE', amount: '0.01', reference: 'x7',
+        });
+        t('a lowercase EVM address is accepted', lower.hash, '0xHASH');
     }
 
     /* ── the reference rule ─────────────────────────────────────────── */
@@ -337,7 +387,7 @@ async function main() {
         const { s, ids } = await sendSetup({
             async sendAssets() { throw Object.assign(new Error('bad'), { name: 'WalletsApiError', status: 422, body: { message: 'Unsupported chain' } }); },
         });
-        await throwsWith('422 surfaces', () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'rel-1' }), 'CHAIN_UNSUPPORTED');
+        await throwsWith('422 surfaces', () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'rel-1' }), 'CHAIN_UNSUPPORTED');
         t('reference released after a pre-flight refusal', await ids.lookup('rel-1'), null);
     }
     {
@@ -348,13 +398,13 @@ async function main() {
             async sendAssets() { throw new TypeError('fetch failed'); },
         });
         await throwsWith('network failure surfaces',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'hold-1' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'hold-1' }),
             'PROVIDER_UNAVAILABLE');
         const held = await ids.lookup('hold-1');
         t('reference HELD after a network failure', held?.state, 'in_flight');
         // And a retry is refused rather than sending again.
         await throwsWith('retry refused while held',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'hold-1' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'hold-1' }),
             'DUPLICATE_REFERENCE');
     }
     {
@@ -362,15 +412,15 @@ async function main() {
             async sendAssets() { return { transactionHash: '', metadata: { amount: '1', rawAmount: '1', tokenAddress: 'x', tokenDecimals: 18 } }; },
         });
         await throwsWith('a 2xx with no hash is not success',
-            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'nohash' }),
+            () => s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'nohash' }),
             'PROVIDER_UNAVAILABLE');
         t('and the reference is held', (await ids.lookup('nohash'))?.state, 'in_flight');
     }
     {
         // A repeat of a settled reference returns the first result.
         const { s } = await sendSetup();
-        const a = await s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'same' });
-        const b2 = await s.sendAsset({ userId: 'su', chain: 'BASE', to: '0x', token: 'NATIVE', amount: '1', reference: 'same' });
+        const a = await s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'same' });
+        const b2 = await s.sendAsset({ userId: 'su', chain: 'BASE', to: EVM_TO, token: 'NATIVE', amount: '1', reference: 'same' });
         t('same reference returns the same result', b2.hash, a.hash);
         t('and does not send twice', b2.submittedAt.getTime(), a.submittedAt.getTime());
     }
@@ -522,6 +572,86 @@ async function main() {
         await clients.markEjected('k1');
         await throwsWith('an ejected wallet cannot sign',
             () => clients.withApiKey('k1', async () => null), 'NO_WALLET');
+    }
+
+    /* ── health ─────────────────────────────────────────────────────── */
+    {
+        const b = build();
+        await b.prov.provision('h1');
+        const sp = {
+            async status() { return []; },
+            async setAllowance() { /* unused */ },
+            async configuredChains() { return []; },
+            async unfundedChains() { return ['BASE', 'eip155:9999'] as string[]; },
+            async lowChains() { return [{ chain: 'BASE', used: '9', limit: '10' }]; },
+        };
+        const ok = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp,
+            clients: b.clients,
+            sponsorship: sp as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 3,
+        }).run();
+
+        t('healthy when everything resolves', ok.ok, true);
+        t('reports the key id', ok.keyProvider.keyId, 'k1');
+        t('reports client count', ok.custodian.clients, 3);
+        t('counts the wallet', ok.wallets.total, 1);
+        t('no wallet without a backup', ok.wallets.withoutCompleteBackup, 0);
+        // Only OUR chains. Tatum lists forty; a wall of them buries the few
+        // that matter.
+        t('unfunded filtered to chains we serve', ok.sponsorship.unfunded, ['BASE']);
+        t('low allowances surfaced', ok.sponsorship.low[0].chain, 'BASE');
+        // ⚠️ An unfunded allowance is the NORMAL state before one is set.
+        // Making it red would train people to ignore the field.
+        t('an unfunded allowance alone is not unhealthy', ok.ok, true);
+    }
+    {
+        // The deployment trap: KMS configured in one place, shares read in
+        // another. This is what a VM without the env vars looks like.
+        const b = build();
+        await b.prov.provision('h2');
+        const broken = await healthCheck({
+            keys: async () => { throw new Error('SMARTWALLET_KEYS is not set'); },
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('a missing key provider is unhealthy', broken.ok, false);
+        t('and says so', /SMARTWALLET_KEYS/.test(broken.keyProvider.reason ?? ''), true);
+    }
+    {
+        // A wallet holding signing shares with no complete backup: the one
+        // state where funds may already be unreachable.
+        const b = build({ failAt: 'backupWallet' });
+        try { await b.prov.provision('h3'); } catch { /* expected */ }
+        const r = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('a wallet with no backup is counted', r.wallets.withoutCompleteBackup, 1);
+        t('and named', r.wallets.withoutCompleteBackupUserIds, ['h3']);
+        t('and that alone makes it unhealthy', r.ok, false);
+    }
+    {
+        // An SDK that will not load is a per-runtime failure, which is why
+        // it is checked live rather than assumed from boot.
+        const b = build();
+        await b.prov.provision('h4');
+        const r = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => { throw new Error('ERR_PACKAGE_PATH_NOT_EXPORTED'); },
+            listClients: async () => 1,
+        }).run();
+        t('an unloadable sdk is unhealthy', r.ok, false);
+        t('with the reason', /NOT_EXPORTED/.test(r.sdk.reason ?? ''), true);
     }
 
     console.log(`\n${pass} passed, ${fail} failed`);

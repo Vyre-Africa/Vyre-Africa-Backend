@@ -56,6 +56,18 @@ export interface SmartWalletPrisma {
             where: { userId: string; kind: string };
             select: { curve: true };
         }): Promise<Array<{ curve: string }>>;
+        /**
+         * Overload for the health check, which needs userId across ALL
+         * users of one kind. Spelled separately rather than loosening the
+         * one above: a `select` that does not name a field does not return
+         * it, and an earlier version selected only `curve` and then read
+         * `userId` off the result — which type-checks through a cast and
+         * returns undefined at runtime.
+         */
+        findMany(args: {
+            where: { kind: string };
+            select: { userId: true; curve: true };
+        }): Promise<Array<{ userId: string; curve: string }>>;
         updateMany(args: {
             where: Record<string, unknown>;
             data: Record<string, unknown>;
