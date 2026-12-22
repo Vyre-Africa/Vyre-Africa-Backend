@@ -18,7 +18,7 @@ import * as path from 'path';
 declare const console: { log(...a: unknown[]): void };
 declare const process: { exit(c?: number): never; cwd(): string; execPath: string };
 
-const SUITES = ['chains', 'errors', 'shares', 'wallet'] as const;
+const SUITES = ['chains', 'errors', 'shares', 'wallet', 'ports'] as const;
 
 const here = __dirname;
 let totalPass = 0, totalFail = 0;
@@ -73,6 +73,9 @@ console.log();
 console.log('  Needs the live account (not run here):');
 console.log('    sponsorship-probe.ts   read-only; reads the sponsorship configuration');
 console.log('    activate-probe.ts      dry run by default; --activate WRITES one client');
+console.log();
+console.log('  Needs a database (not run here):');
+console.log('    ports.test.ts --db     the same contract against the Prisma adapters');
 console.log();
 
 if (totalFail > 0 || failed.length) process.exit(1);

@@ -8,7 +8,7 @@
  * same string.
  */
 
-import { namespaceFor, type ChainKey } from '../config/chains';
+import { hasVerifiedAddress, namespaceFor, type ChainKey } from '../config/chains';
 import { SmartWalletError } from '../core/errors';
 import type { ClientStore } from '../store/clients';
 
@@ -57,6 +57,16 @@ export function addressBook(deps: {
     const { clients, subscriptions, webhookUrl, networkFor } = deps;
 
     async function lookup(userId: string, chain: ChainKey): Promise<string> {
+        // Refuse before reading. A chain whose namespace key is unverified
+        // would return a neighbour's address — Litecoin reading Bitcoin's
+        // bip122 entry — and a deposit to the wrong network is gone.
+        if (!hasVerifiedAddress(chain)) {
+            throw new SmartWalletError('CHAIN_UNSUPPORTED',
+                `Which namespaces key holds the ${chain} address is unverified. ` +
+                'Refusing rather than returning a possibly wrong-network address. ' +
+                'Provision a wallet and read getClientDetails() to settle it.',
+                { chain, namespace: namespaceFor(chain) });
+        }
         const record = await clients.get(userId);
         if (!record) {
             throw new SmartWalletError('NO_WALLET', 'This wallet is not set up yet.', { userId, chain });

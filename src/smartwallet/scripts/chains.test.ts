@@ -14,6 +14,7 @@ import {
     curveFor,
     isSmartWalletChain,
     namespaceFor,
+    hasVerifiedAddress,
     needsNativeForFees,
     rpcUrl,
     type ChainKey,
@@ -43,7 +44,7 @@ const throws = (name: string, fn: () => unknown, match?: RegExp) => {
 };
 
 // ── the table is complete and closed ─────────────────────────────────
-t('ten chains', allChains().length, 10);
+t('eight chains', allChains().length, 8);
 t('keys match their entries', allChains().every((c) => chainEntry(c.key) === c), true);
 
 // ── XRP: the whole reason ChainKey is closed ─────────────────────────
@@ -61,8 +62,6 @@ t('guard rejects constructor', isSmartWalletChain('constructor'), false);
 // alone for us. Passing the wrong curve's share is a 422.
 t('ethereum secp', curveFor('ETHEREUM'), 'SECP256K1');
 t('tron secp', curveFor('TRON'), 'SECP256K1');
-t('btc secp', curveFor('BTC'), 'SECP256K1');
-t('ltc secp', curveFor('LTC'), 'SECP256K1');
 t('solana ed25519', curveFor('SOLANA'), 'ED25519');
 t('exactly one ed25519 chain', allChains().filter((c) => c.curve === 'ED25519').length, 1);
 
@@ -71,10 +70,24 @@ t('exactly one ed25519 chain', allChains().filter((c) => c.curve === 'ED25519').
 // the migration, so it is asserted rather than left as a comment.
 const EVM: ChainKey[] = ['ETHEREUM', 'POLYGON', 'BSC', 'BASE', 'ARBITRUM', 'OPTIMISM'];
 t('all EVM share eip155', EVM.map((c) => namespaceFor(c)), EVM.map(() => 'eip155'));
-t('btc and ltc share bip122', [namespaceFor('BTC'), namespaceFor('LTC')], ['bip122', 'bip122']);
+// The bip122 family is gone with Bitcoin and Litecoin, which is what
+// removes the one case where two chains shared a namespace with
+// INCOMPATIBLE address formats. Three namespaces, three addresses.
+t('bitcoin is no longer a chain we serve', isSmartWalletChain('BTC'), false);
+t('litecoin likewise', isSmartWalletChain('LTC'), false);
+t('no bip122 namespace remains',
+  allChains().some((c) => String(c.namespace) === 'bip122'), false);
+// The guard stays even with nothing failing it, so the next chain added
+// without checking its namespace key is caught rather than assumed.
+t('every address key is verified now',
+  allChains().filter((c) => !c.addressVerified).map((c) => c.key), []);
+t('and the guard still answers', hasVerifiedAddress('TRON'), true);
 t('tron has its own', namespaceFor('TRON'), 'tron');
 t('solana has its own', namespaceFor('SOLANA'), 'solana');
-t('four namespaces in all', new Set(allChains().map((c) => c.namespace)).size, 4);
+t('three namespaces in all', new Set(allChains().map((c) => c.namespace)).size, 3);
+// Eight chains, three addresses. The point of the whole reduction.
+t('eight chains collapse to three addresses',
+  [allChains().length, new Set(allChains().map((c) => c.namespace)).size], [8, 3]);
 
 // ── who pays the fee ─────────────────────────────────────────────────
 // From the Gas Sponsorship doc, 27 Nov 2026, not measured. Settle with
@@ -84,11 +97,6 @@ t('tron is not sponsored', chainEntry('TRON').sponsored, false);
 t('tron needs native for fees', needsNativeForFees('TRON'), true);
 t('EVM does not need native', EVM.map((c) => needsNativeForFees(c)), EVM.map(() => false));
 t('solana does not need native', needsNativeForFees('SOLANA'), false);
-// UTXO fees come out of the inputs: nobody sponsors them, but the wallet
-// does not need a separate balance either. Distinct from Tron.
-t('btc fee from inputs', chainEntry('BTC').feeFromInputs, true);
-t('btc needs no native balance', needsNativeForFees('BTC'), false);
-t('ltc needs no native balance', needsNativeForFees('LTC'), false);
 t('only tron needs a native balance',
   allChains().filter((c) => needsNativeForFees(c.key)).map((c) => c.key), ['TRON']);
 
@@ -111,15 +119,16 @@ t('testnet keeps the curve', chainEntry('SOLANA', 'testnet').curve, 'ED25519');
 t('tron nile', chainEntry('TRON', 'testnet').walletChain, 'tron:nile');
 // Litecoin testnet is not in the documented table and is absent rather
 // than guessed. A wrong enum value would fail at send time.
-throws('no litecoin testnet', () => chainEntry('LTC', 'testnet'), /No documented testnet/);
+t('every chain we serve has a documented testnet',
+  allChains().every((c) => {
+      try { chainEntry(c.key, 'testnet'); return true; } catch { return false; }
+  }), true);
 
 // ── transcription, pinned ────────────────────────────────────────────
-// Two values differ from the standard CAIP-2 ids and look like typos.
-// Both are correct and verified against the installed enum below; these
-// assertions stop someone "fixing" them from memory.
-t('bitcoin keeps its -p2wpkh suffix', chainEntry('BTC').walletChain.endsWith('-p2wpkh'), true);
-t('litecoin hash is 31 chars, not 32',
-  chainEntry('LTC').walletChain.replace('bip122:', '').length, 31);
+// Arbitrum's gateway host does not match its enum name, and Polygon's
+// native token is not what most of the codebase still calls it. Both
+// verified against the installed SDK below; pinned so neither gets
+// "fixed" from memory.
 t('arbitrum host says arbitrum-one',
   chainEntry('ARBITRUM').rpcHost, 'https://arbitrum-one-mainnet.gateway.tatum.io');
 t('polygon native is POL, not MATIC', chainEntry('POLYGON').nativeToken, 'POL');

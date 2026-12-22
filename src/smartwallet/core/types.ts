@@ -114,6 +114,12 @@ export interface SponsorshipChain {
     /** Solana only; null elsewhere. */
     sponsorAddress?: string;
     sponsorBalance?: string | null;
-    /** Our own read: is this chain configured for sponsorship at all? */
+    /** Present in the account's sponsorship response at all. */
+    listed: boolean;
+    /**
+     * Listed AND carrying a non-zero allowance, so actually able to pay.
+     * Listed with a zero allowance is the default on a fresh account and
+     * sponsors nothing.
+     */
     configured: boolean;
 }

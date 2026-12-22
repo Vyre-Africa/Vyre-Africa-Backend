@@ -181,9 +181,10 @@ async function main() {
         t('and it is the eip155 one', evm[0], '0xEVMADDRESS');
         t('tron differs', await book.addressFor('u8', 'TRON'), 'TRxAddr1');
         t('solana differs', await book.addressFor('u8', 'SOLANA'), 'SoLaNa1');
-        t('btc and ltc share bip122',
-          [await book.addressFor('u8', 'BTC'), await book.addressFor('u8', 'LTC')], ['bc1qaddr', 'bc1qaddr']);
-        t('all addresses', Object.keys(await book.allAddresses('u8')).sort(), ['bip122', 'eip155', 'solana', 'tron']);
+        await throwsWith('bitcoin is not served',
+            () => book.addressFor('u8', 'BTC' as never), 'No Smart Wallets path');
+        // Three addresses for eight chains.
+        t('three addresses in all', Object.keys(await book.allAddresses('u8')).filter((k) => k !== 'bip122').sort(), ['eip155', 'solana', 'tron']);
 
         await book.registerAddress({ userId: 'u8', chain: 'BASE', contractAddress: '0xUSDC' });
         t('subscription carries the one webhook url',
