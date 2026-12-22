@@ -40,8 +40,6 @@
     "author": "harvey ana",
     "license": "ISC",
     "dependencies": {
-        "@google-cloud/kms": "^4.5.0",
-        "@tatumio/wallet-sdk": "^0.8.0",
         "@casl/ability": "^6.7.1",
         "@casl/prisma": "^1.4.1",
         "@clerk/express": "^1.7.60",
