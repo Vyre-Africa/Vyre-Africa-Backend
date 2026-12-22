@@ -199,15 +199,22 @@ async function main() {
         label = 'prisma';
         let cleanup: (() => Promise<void>) | null = null;
         try {
-            // Imported lazily AND untyped, so the memory run above works
-            // with no generated client. Typing it here would make this
-            // whole file uncompilable wherever Prisma is ungenerated —
-            // which is most places that would want to run the memory half.
-            const mod = (await import('@prisma/client')) as unknown as {
-                PrismaClient: new () => unknown;
+            // The APP'S client, not a fresh one.
+            //
+            // `new PrismaClient()` is refused under Prisma 7: it needs a
+            // driver adapter, and config/prisma.client.ts is where this
+            // repo builds one (@prisma/adapter-pg over DATABASE_URL). A
+            // second client here would also open a second pool and read a
+            // different configuration than the app does — so the contract
+            // would be checked against something production never uses.
+            //
+            // Imported lazily and untyped so the memory run above needs no
+            // generated client at all.
+            const mod = (await import('../../config/prisma.client')) as unknown as {
+                default: unknown;
             };
             const { prismaPorts } = await import('../store/prisma');
-            const prisma = new mod.PrismaClient();
+            const prisma = mod.default;
             const ports = prismaPorts(prisma as never);
             const used = await contract({
                 shares: ports.shares, clients: ports.clients, ids: ports.idempotency,
@@ -228,8 +235,11 @@ async function main() {
         } catch (err) {
             fail += 1;
             console.log(`FAIL [prisma] could not run: ${(err as Error).message.slice(0, 200)}`);
-            console.log('      If this is "has no exported member", run npx prisma generate.');
-            console.log('      If it is a connection error, check DATABASE_URL.');
+            console.log('      "needs to be constructed with..."  → a Prisma 7 adapter problem');
+            console.log('                                             in config/prisma.client.ts');
+            console.log('      "has no exported member"           → npx prisma generate');
+            console.log('      "does not exist in the current database" → run the migration');
+            console.log('      a connection error                 → check DATABASE_URL');
         }
         if (cleanup) {
             try { await cleanup(); } catch (err) {
