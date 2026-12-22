@@ -76,12 +76,15 @@ const TOKEN_ADDRESS = argv.includes('--token-address') ? argv[argv.indexOf('--to
 async function resolveToken(symbol: string, chainKey: string): Promise<{
     address: string; decimals: number; configKey: string;
 } | null> {
-    const mod = (await import('../../config/blockchain.config')) as unknown as {
-        default?: Record<string, { blockchain?: string; currency?: string; tokenMint?: string; decimals?: number }>;
-    } & Record<string, unknown>;
-    const table = (mod.default ?? mod) as Record<string, {
-        blockchain?: string; currency?: string; tokenMint?: string; decimals?: number;
-    }>;
+    type Entry = { blockchain?: string; currency?: string; tokenMint?: string; decimals?: number };
+    const mod = (await import('../../config/blockchain.config')) as unknown as Record<string, unknown>;
+
+    // CHAIN_CONFIG is the ONLY export, and every coin and token lives
+    // inside it. An earlier version did `mod.default ?? mod`, which with no
+    // default export iterated { CHAIN_CONFIG: {…} } — one entry, no
+    // tokenMint on it, so every lookup reported "no contract configured"
+    // for tokens that are plainly there.
+    const table = (mod.CHAIN_CONFIG ?? mod.default ?? mod) as Record<string, Entry>;
 
     for (const [key, entry] of Object.entries(table)) {
         if (!entry || typeof entry !== 'object') continue;
@@ -209,7 +212,11 @@ async function main() {
     console.log(`  chain       ${entry.key}  (${entry.walletChain})`);
     console.log(`  from        ${from ?? '— NONE'}`);
     console.log(`  to          ${to}`);
-    console.log(`  amount      ${amount} ${entry.nativeToken}`);
+    // Deliberately NOT entry.nativeToken: a token send printed "1 TRX"
+    // while sending USDT, which is exactly the line someone reads to
+    // sanity-check before a mainnet transfer.
+    const unitLabel = TOKEN ? TOKEN.toUpperCase() : TOKEN_ADDRESS ? 'token units' : entry.nativeToken;
+    console.log(`  amount      ${amount} ${unitLabel}`);
     console.log(`  curve       ${entry.curve}`);
     console.log(`  abstracted  ${record.isAccountAbstracted}`);
     console.log();
