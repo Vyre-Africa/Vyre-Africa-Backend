@@ -116,12 +116,45 @@ export function provisioner(deps: {
             try {
                 created = await api.createClient({ isAccountAbstracted: accountAbstracted });
             } catch (err) {
+                // Nothing was created, so nothing is stranded.
                 throw wrap(err, { userId, step: 'createClient' });
             }
+
+            /**
+             * Past this line a client EXISTS at Tatum and cannot be undone.
+             *
+             * `clientApiKey` is returned ONLY by this call — getClient
+             * returns id, createdAt, isAccountAbstracted and wallets, never
+             * the key. And the custodian API has no delete. So a client we
+             * fail to record is permanently unusable: visible in
+             * listClients, impossible to adopt, impossible to remove.
+             *
+             * It holds nothing. generateWallet has not run, so there are no
+             * shares, no addresses, and nothing can be sent to it. The cost
+             * is a dead record, not funds.
+             *
+             * This check used to live inside clients.put, which made it a
+             * GUARANTEED stranding path: put refused a client with no id,
+             * and by then the client existed. Same refusal, but the error
+             * now says what happened instead of reading like a request that
+             * never went out.
+             */
+            if (!created.id || !created.clientApiKey) {
+                throw new SmartWalletError('PROVIDER_UNAVAILABLE',
+                    `Tatum created a client but returned no ${!created.id ? 'id' : 'API key'}. ` +
+                    'That client is stranded: its key is returned only once and there is no ' +
+                    'delete, so it can never be recorded or reused. It holds no keys and no ' +
+                    'funds. Retrying is safe and creates a new one.',
+                    { userId, step: 'createClient', stranded: true });
+            }
+
             await clients.put({
                 userId,
-                clientId: created.id ?? '',
-                clientApiKey: created.clientApiKey ?? '',
+                // No `?? ''` — checked above. The fallback was what let an
+                // empty id reach put() and turn a bad response into a
+                // refusal that hid a remote write.
+                clientId: created.id,
+                clientApiKey: created.clientApiKey,
                 isAccountAbstracted: created.isAccountAbstracted ?? accountAbstracted,
             });
             record = await clients.get(userId);

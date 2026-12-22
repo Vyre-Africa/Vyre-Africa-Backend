@@ -163,9 +163,26 @@ async function main() {
         await throwsWith('no addresses is an error', () => prov.provision('u4'), 'NO_WALLET');
     }
     {
-        // CreateClientResponse.id is optional in the SDK types.
-        const { prov } = build({ noId: true });
-        await throwsWith('a client with no id is refused', () => prov.provision('u5'), 'INVALID_REQUEST');
+        // CreateClientResponse.id is optional in the SDK types, and a
+        // response without one means a client exists at Tatum that can
+        // never be recorded — its API key is returned only once and there
+        // is no delete. The error has to say that rather than reading like
+        // a request that never went out.
+        const { prov, calls } = build({ noId: true });
+        await throwsWith('a client with no id is refused', () => prov.provision('u5'), 'PROVIDER_UNAVAILABLE');
+        t('and the remote call did happen', calls.includes('createClient'), true);
+        try {
+            await prov.provision('u5b');
+        } catch (e) {
+            t('the error says the client is stranded',
+              (e as SmartWalletError).meta.stranded, true);
+            t('and that no funds are at risk',
+              /holds no keys and no funds/.test((e as Error).message), true);
+            t('and that retrying is safe',
+              /Retrying is safe/.test((e as Error).message), true);
+        }
+        // It never reaches the store, so nothing half-written is left.
+        t('nothing was recorded', await prov.status('u5'), { state: 'NONE', signingCurves: [], backupCurves: [], missing: ['No Tatum client yet.'] });
     }
     {
         const { prov } = build({ failAt: 'createClient' });
