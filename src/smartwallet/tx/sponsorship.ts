@@ -38,6 +38,19 @@ export interface Sponsorship {
     configuredChains(): Promise<ChainKey[]>;
     /** Allowance spent past this fraction, or a dry Solana sponsor. */
     lowChains(threshold?: number): Promise<Array<{ chain: ChainKey | string; used: string; limit: string }>>;
+    /**
+     * Listed for sponsorship but with a zero allowance — available and
+     * paying for nothing. The default state of a fresh account, and
+     * indistinguishable from "ready" unless you read the number.
+     */
+    unfundedChains(): Promise<Array<ChainKey | string>>;
+}
+
+/** A decimal string greater than zero. Guards against Boolean("0"). */
+function positive(value: string | null | undefined): boolean {
+    if (value === null || value === undefined || value === '') return false;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0;
 }
 
 export function sponsorship(deps: { api: GasSponsorshipApi }): Sponsorship {
@@ -70,9 +83,13 @@ export function sponsorship(deps: { api: GasSponsorshipApi }): Sponsorship {
                 periodEndsAt: r.currentPeriod?.endsAt,
                 sponsorAddress: r.gasSponsor?.address,
                 sponsorBalance: r.gasSponsor?.balance ?? undefined,
-                // A chain listed with no allowance at all is present in the
-                // response but not actually sponsoring anything.
-                configured: Boolean(r.currentPeriod?.gasAllowanceLimit) || Boolean(r.gasSponsor?.address),
+                // ⚠️ Numeric, not Boolean(). `Boolean("0")` is TRUE, so an
+                // earlier version marked 40 chains "configured" while every
+                // allowance was zero — listed and funding nothing, reported
+                // as ready. A string of "0" is the normal state for a fresh
+                // account, so this was not a corner case.
+                listed: true,
+                configured: positive(r.currentPeriod?.gasAllowanceLimit) || positive(r.gasSponsor?.balance),
             }));
         },
 
@@ -103,6 +120,11 @@ export function sponsorship(deps: { api: GasSponsorshipApi }): Sponsorship {
                 .map((r) => r.chain as ChainKey);
         },
 
+        async unfundedChains() {
+            const rows = await this.status();
+            return rows.filter((r) => r.listed && !r.configured).map((r) => r.chain);
+        },
+
         async lowChains(threshold = 0.8) {
             const rows = await this.status();
             const low: Array<{ chain: ChainKey | string; used: string; limit: string }> = [];
@@ -110,6 +132,8 @@ export function sponsorship(deps: { api: GasSponsorshipApi }): Sponsorship {
                 if (!r.allowanceLimit || !r.used) continue;
                 const limit = Number(r.allowanceLimit);
                 const used = Number(r.used);
+                // A zero limit is not "99% used", it is unfunded. Reported
+                // by unfundedChains(), not here.
                 if (!Number.isFinite(limit) || limit <= 0) continue;
                 if (used / limit >= threshold) {
                     low.push({ chain: r.chain, used: r.used, limit: r.allowanceLimit });

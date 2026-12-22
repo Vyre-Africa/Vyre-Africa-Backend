@@ -2615,3 +2615,132 @@ model KoraWebhookEvent {
   @@index([reference])
   @@index([status, receivedAt])
 }
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Smart Wallets
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Tatum Smart Wallets are 2-of-2 MPC: Tatum holds one share, we hold the
+// other. generateWallet() returns ours ONCE and Tatum never stores it, so
+// these two tables hold the replacement for the per-chain master
+// mnemonics. They deserve the handling the mnemonics never got.
+//
+// No relation to User is declared. Deliberate: a cascade delete that
+// removes a share destroys the only copy we hold, and a wallet whose
+// share is gone is funds nobody can reach. userId is a plain column and
+// deletion is a decision someone makes on purpose.
+
+enum SmartWalletState {
+  // A client exists but generation or backup did not finish. Recoverable,
+  // and must not be allowed to sign.
+  INCOMPLETE
+  // Shares stored and confirmed, backup stored and confirmed.
+  READY
+  // Keys ejected. MPC signing through Tatum is permanently over.
+  EJECTED
+}
+
+enum SmartWalletCurve {
+  SECP256K1 // EVM, Tron, Bitcoin, Litecoin
+  ED25519 // Solana
+}
+
+enum SmartWalletShareKind {
+  SIGNING
+  BACKUP
+}
+
+/// One Tatum client per user. Holds the client API key, encrypted.
+model SmartWalletClient {
+  id       String @id @default(cuid())
+  userId   String @unique
+  clientId String @unique
+
+  /// AES-256-GCM, format v1.<keyId>.<iv>.<tag>.<ct>. Never plaintext.
+  /// Cannot sign by itself, but anything holding it can ask Tatum to.
+  apiKeyBlob String
+  keyId      String
+
+  /// ERC-4337 on EVM, and the prerequisite for gas sponsorship. Set per
+  /// client at creation and not changeable afterwards.
+  isAccountAbstracted Boolean @default(true)
+
+  state SmartWalletState @default(INCOMPLETE)
+
+  /// CAIP-2 namespace to address: eip155, solana, tron, bip122. Cached so
+  /// showing a deposit address is not a round trip to Tatum. All six EVM
+  /// chains share the one eip155 entry.
+  addresses Json @default("{}")
+
+  ejectedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([state])
+}
+
+/// Our half of the key. One row per user, curve and kind.
+model SmartWalletShare {
+  id     String @id @default(cuid())
+  userId String
+
+  curve SmartWalletCurve
+  kind  SmartWalletShareKind
+
+  /// Tatum's id for the share pair, needed to confirm storage and to
+  /// recover or eject later.
+  sharePairId String
+
+  /// AES-256-GCM, same envelope as apiKeyBlob. There is no plaintext
+  /// column and there must never be one.
+  blob  String
+  keyId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// UNIQUE, and the reason this table is safe. A second generateWallet()
+  /// quietly shadowing the first is how a wallet becomes unrecoverable
+  /// while looking healthy, with the funds left at the first address. An
+  /// upsert here would be a bug; the insert must fail.
+  @@unique([userId, curve, kind])
+  @@index([userId])
+}
+
+/// Idempotency for sends. Tatum's sendAssets takes no reference and no
+/// idempotency key — verified against the SDK types — so a retry would
+/// send a second transfer. This table is what makes a retry safe.
+model SmartWalletTransfer {
+  id String @id @default(cuid())
+
+  /// Ours, claimed BEFORE the send and held through an unanswered one.
+  /// An unanswered request is not a failed one.
+  reference String @unique
+
+  chain  String
+  userId String?
+
+  /// IN_FLIGHT until settled. A claim that stays IN_FLIGHT means a
+  /// transfer may be on chain and must be reconciled, never re-sent.
+  status String @default("IN_FLIGHT")
+
+  /// The provider's hash, and what kind it is. For an account-abstracted
+  /// client on EVM this is the USER OPERATION hash, which is not on chain
+  /// under that name — looking it up as a transaction finds nothing.
+  hash     String?
+  hashKind String?
+
+  /// Resolved from a userOperation hash once the bundler includes it.
+  txHash String?
+
+  amount      String?
+  rawAmount   String?
+  tokenAddress String?
+  sponsored   Boolean @default(false)
+
+  claimedAt DateTime  @default(now())
+  settledAt DateTime?
+
+  @@index([status, claimedAt])
+  @@index([userId])
+}

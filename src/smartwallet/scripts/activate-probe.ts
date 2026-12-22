@@ -39,7 +39,7 @@ import 'dotenv/config';
  * secret store — a lesson this project has already paid for once.
  */
 
-import { allChains, chainEntry } from '../config/chains';
+import { allChains, chainEntry, isSmartWalletChain } from '../config/chains';
 import { custodian, rawApi, tatumApiKey } from '../core/sdk';
 import { sponsorship, tatumSponsorshipApi } from '../tx/sponsorship';
 import { classify, redact, SmartWalletError } from '../core/errors';
@@ -87,11 +87,22 @@ async function readSponsorship(label: string): Promise<boolean> {
             console.log('  (empty — no chain is configured for sponsorship)');
             return true;
         }
-        for (const r of rows) {
-            const mark = r.configured ? '✓' : '·';
+        // Only the chains we actually run are listed one by one. Tatum
+        // returns 40-odd including testnets and chains we do not touch, and
+        // a wall of those buries the ones that matter.
+        const ours = rows.filter((r) => isSmartWalletChain(String(r.chain)));
+        const others = rows.filter((r) => !isSmartWalletChain(String(r.chain)));
+
+        for (const r of ours) {
+            const mark = r.configured ? '✓' : (r.listed ? '○' : '·');
             console.log(`  ${mark} ${String(r.chain).padEnd(22)} limit=${String(r.allowanceLimit ?? '—').padEnd(12)} used=${String(r.used ?? '—').padEnd(12)} txs=${r.transactionCount ?? '—'}`);
             if (r.sponsorAddress) console.log(`      solana sponsor ${r.sponsorAddress}  balance=${r.sponsorBalance ?? '—'}`);
         }
+        if (others.length) {
+            console.log(`  … and ${others.length} other chains we do not run (testnets and chains outside our set)`);
+        }
+        console.log();
+        console.log('  ✓ funded   ○ listed, zero allowance — sponsors nothing   · absent');
 
         // The question this whole probe chain exists to answer.
         const tronId = chainEntry('TRON').walletChain;
@@ -110,16 +121,28 @@ async function readSponsorship(label: string): Promise<boolean> {
             console.log('  → Listed is not sponsoring. Treat as unsponsored until a transfer says otherwise.');
         }
 
-        const funded = rows.filter((r) => r.allowanceLimit);
+        const funded = rows.filter((r) => r.configured);
+        const unfunded = rows.filter((r) => r.listed && !r.configured);
         console.log();
         if (funded.length) {
-            console.log(`  ${funded.length} chain(s) report a gasAllowanceLimit in native units — a budget on`);
-            console.log('  THIS account, spent per period. So the gas is our credit, and an');
-            console.log('  exhausted period will present as a signing failure, not a bill.');
-        } else {
-            console.log('  No chain reports an allowance limit yet. Either sponsorship still needs');
-            console.log('  configuring, or the cost sits outside this API — worth asking Tatum');
-            console.log('  which, since it decides whether it can run out mid-sweep.');
+            console.log(`  ${funded.length} chain(s) carry a NON-ZERO allowance, in native units — a budget on`);
+            console.log('  this account, spent per period. The gas is our credit, and an exhausted');
+            console.log('  period presents as a signing failure, not a bill.');
+        }
+        if (unfunded.length) {
+            console.log(`  ${unfunded.length} chain(s) are listed with a ZERO allowance. Available, sponsoring`);
+            console.log('  nothing. This is the default on a fresh account, and it looks exactly');
+            console.log('  like "ready" unless you read the number — an earlier version of this');
+            console.log('  probe marked all of them ✓ because Boolean("0") is true in JavaScript.');
+            console.log();
+            console.log('  Nothing is sponsored until an allowance is set:');
+            console.log('    updateGasSponsorship({ path: { chain }, body: { value: "50" } })');
+            console.log('  So a sponsored send today would still be charged to the wallet, or');
+            console.log('  refused for want of gas. Worth setting one small allowance on a');
+            console.log('  testnet chain and watching gasUsage move before trusting any of it.');
+        }
+        if (!funded.length && !unfunded.length) {
+            console.log('  No chain is listed for sponsorship at all.');
         }
         return true;
     } catch (err) {
@@ -166,6 +189,11 @@ async function main() {
     if ((before ?? 0) > 0) {
         console.log('  Smart Wallets already has at least one client, so it is activated.');
         console.log('  Nothing to do here — reading the sponsorship configuration instead.');
+        console.log();
+        console.log('  ⚠️  Whether that client is account-abstracted is NOT shown here, and it');
+        console.log('      decides whether sponsorship applies to it at all. getClient on its');
+        console.log('      id reports isAccountAbstracted; the probe cannot, because the');
+        console.log('      clientApiKey was never stored (no Prisma layer yet).');
         console.log();
         await readSponsorship('SPONSORSHIP CONFIGURATION');
         line();
@@ -231,8 +259,14 @@ async function main() {
         console.log('  enabling account abstraction…');
         try {
             const api = await rawApi();
-            await api.put('/v4/wallets/enable-account-abstraction');
-            console.log('  ✓ account abstraction enabled');
+            const putResult = await api.put('/v4/wallets/enable-account-abstraction');
+            // ⚠️ A 2xx is NOT evidence the setting changed. An earlier
+            // version printed "✓ enabled" purely because this did not
+            // throw, and the very next call reported it still disabled.
+            // Print what came back and let the reader judge.
+            console.log('  PUT returned 2xx. Body:');
+            console.log(`    ${JSON.stringify(putResult ?? null)}`);
+            console.log('    (a 2xx here does not prove the setting changed — the next call does)');
         } catch (err) {
             console.log();
             report(err);
@@ -245,17 +279,56 @@ async function main() {
         console.log();
     }
 
-    console.log('  creating…');
-    let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean };
-    try {
-        created = await list.createClient({ body: { isAccountAbstracted: abstracted } });
-    } catch (err) {
+    // Retried, because an account-level setting may take a moment to
+    // apply and one attempt cannot tell a propagation delay from a no-op.
+    const ATTEMPTS = 3;
+    const GAP_MS = 4000;
+    let created: { id?: string; clientApiKey?: string; isAccountAbstracted?: boolean } | null = null;
+    let lastErr: unknown = null;
+
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt += 1) {
+        console.log(`  creating… (attempt ${attempt} of ${ATTEMPTS})`);
+        try {
+            created = await list.createClient({ body: { isAccountAbstracted: abstracted } });
+            break;
+        } catch (err) {
+            lastErr = err;
+            console.log();
+            report(err);
+            if (attempt < ATTEMPTS) {
+                console.log(`    waiting ${GAP_MS / 1000}s in case the setting is still propagating…`);
+                console.log();
+                await new Promise<void>((r) => setTimeout(r, GAP_MS));
+            }
+        }
+    }
+
+    if (!created) {
         console.log();
-        report(err);
+        line();
+        console.log('STILL REFUSED AFTER THE SWITCH REPORTED SUCCESS');
+        line();
+        console.log(`  PUT /v4/wallets/enable-account-abstraction returned 2xx, and ${ATTEMPTS}`);
+        console.log(`  attempts over ${((ATTEMPTS - 1) * GAP_MS) / 1000}s still report account abstraction disabled.`);
         console.log();
-        console.log('  Activation failed, so nothing is settled. If this is still a 403');
-        console.log('  saying Smart Wallets are not activated, the activation path itself');
-        console.log('  is refusing and that is one for support@tatum.io.');
+        console.log('  That is Tatum\'s side, not ours: the endpoint they named accepts the');
+        console.log('  call and does not take effect. Two things are worth trying before');
+        console.log('  writing to them, in this order:');
+        console.log();
+        console.log('   1. --no-aa');
+        console.log('      Activates Smart Wallets with a plain client, no account setting');
+        console.log('      touched. Everything downstream can then be built and tested; only');
+        console.log('      gas sponsorship waits. This is the unblocking move.');
+        console.log();
+        console.log('   2. Ask support@tatum.io, quoting exactly this:');
+        console.log();
+        console.log('      PUT /v4/wallets/enable-account-abstraction  → 2xx');
+        console.log('      POST /v4/wallets/clients {isAccountAbstracted:true} → 400');
+        console.log('        "Account abstraction is not enabled for this account."');
+        console.log(`      Repeated ${ATTEMPTS}x over ${((ATTEMPTS - 1) * GAP_MS) / 1000}s. listClients works; 0 clients.`);
+        console.log('      Does the PUT require a body, or a plan change, or a manual step?');
+        console.log();
+        void lastErr;
         nodeProcess.exit(1);
     }
 
