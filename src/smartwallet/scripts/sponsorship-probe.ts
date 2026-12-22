@@ -46,6 +46,23 @@ import { classify, redact, SmartWalletError } from '../core/errors';
 declare const console: { log(...a: unknown[]): void };
 declare const process: { argv: string[]; exit(c?: number): never; env: Record<string, string | undefined> };
 
+/**
+ * --set-allowance <CHAIN> <VALUE>
+ *
+ * ⚠️ WRITES an account-level setting. VALUE is in the chain's NATIVE units
+ * (POL on Polygon, ETH on Base), not a token amount and not USD.
+ *
+ * Needed because every allowance came back as 0, which means sponsorship
+ * is available and pays for nothing. A sponsored send against a zero
+ * allowance is charged to the wallet or refused for want of gas.
+ */
+const SET = process.argv.includes('--set-allowance')
+    ? {
+        chain: process.argv[process.argv.indexOf('--set-allowance') + 1],
+        value: process.argv[process.argv.indexOf('--set-allowance') + 2],
+    }
+    : null;
+
 const line = (c = '─') => console.log(c.repeat(72));
 
 /** What actually came back, for someone reading a terminal. */
@@ -132,6 +149,43 @@ async function main() {
 
     const api = tatumSponsorshipApi(custodian as never);
     const sp = sponsorship({ api });
+
+    if (SET) {
+        if (!SET.chain || !SET.value) {
+            console.log('  usage: --set-allowance <CHAIN> <VALUE>');
+            console.log('         e.g. --set-allowance BASE 0.05');
+            console.log();
+            console.log('  VALUE is in the chain NATIVE units — ETH on Base, POL on Polygon.');
+            process.exit(1);
+        }
+        line();
+        console.log(`SETTING THE GAS ALLOWANCE — ⚠️  WRITES`);
+        line();
+        console.log(`  chain  ${SET.chain}`);
+        console.log(`  value  ${SET.value} (native units)`);
+        console.log();
+        try {
+            await sp.setAllowance(SET.chain as never, SET.value);
+            console.log('  ✓ set. Reading it back:');
+            const after = await sp.status([SET.chain as never]);
+            for (const r of after) {
+                console.log(`    ${String(r.chain)}  limit=${r.allowanceLimit ?? '—'}  used=${r.used ?? '—'}`);
+                console.log(`    actually funded: ${r.configured}`);
+            }
+            console.log();
+            console.log('  A read-back of 0 means it did not take. Anything non-zero means');
+            console.log('  sponsored sends will now draw on it — and that gasUsage moving is');
+            console.log('  the proof that the gas is OUR credit rather than Tatum absorbing it.');
+        } catch (err) {
+            console.log(`  ✗ ${classify(err)}`);
+            if (err instanceof SmartWalletError && err.meta.detail) {
+                console.log(`    ${String(err.meta.detail)}`);
+            }
+            process.exit(1);
+        }
+        line();
+        return;
+    }
 
     line();
     console.log('EVERY CHAIN IN THE ACCOUNT SPONSORSHIP CONFIGURATION');

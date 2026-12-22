@@ -186,3 +186,42 @@ function rpcFor(entry: { rpcHost: string | null }, apiKey: string): string {
     if (entry.rpcHost === null) return 'https://managed-gateway.invalid/tron';
     return `${entry.rpcHost}/${apiKey}`;
 }
+
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The real Tatum-backed implementation
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Wraps the SDK's sendAssets into `SendApi`.
+ *
+ * Thin on purpose. Everything that decides anything — the idempotency
+ * claim, the share read, the sponsorGas choice, the hashKind — lives in
+ * sender() above, which has tests. This only translates shapes.
+ *
+ * ⚠️ The body carries BOTH the share and an rpcUrl with the API key in its
+ * path. It must never be logged, and nothing here does: the one summary
+ * line names fields and lengths, never values.
+ */
+export function tatumSendApi(forClient: (token: string) => Promise<{
+    sendAssets(options: { body: Record<string, unknown> }): Promise<{
+        transactionHash?: string;
+        metadata?: { amount?: string; rawAmount?: string; tokenAddress?: string; tokenDecimals?: number };
+    }>;
+}>): SendApi {
+    return {
+        async sendAssets(clientApiKey, body) {
+            const client = await forClient(clientApiKey);
+            const response = await client.sendAssets({ body });
+            return {
+                transactionHash: response.transactionHash ?? '',
+                metadata: {
+                    amount: response.metadata?.amount ?? body.amount,
+                    rawAmount: response.metadata?.rawAmount ?? '',
+                    tokenAddress: response.metadata?.tokenAddress ?? body.token,
+                    tokenDecimals: response.metadata?.tokenDecimals ?? 0,
+                },
+            };
+        },
+    };
+}
