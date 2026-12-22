@@ -39,7 +39,8 @@ import { allChains, namespaceFor, type ChainKey } from '../config/chains';
 import { custodian, forClient, tatumApiKey } from '../core/sdk';
 import { classify, redact, SmartWalletError } from '../core/errors';
 import { env, nodeProcess } from '../core/env';
-import { envKeyProvider, shareStore } from '../store/shares';
+import { envKeyProvider, shareStore, type KeyProvider } from '../store/shares';
+import { keyProviderFromEnv } from '../store/kms';
 import { clientStore } from '../store/clients';
 import { provisioner, tatumWalletApi } from '../wallet/provision';
 import { prismaPorts } from '../store/prisma';
@@ -70,12 +71,16 @@ async function main() {
     // ── pre-flight, before anything is created ───────────────────────
     const problems: string[] = [];
     try { tatumApiKey(); } catch (e) { problems.push((e as Error).message); }
-    if (!env('SMARTWALLET_KEYS') && (DO_IT || INSPECT)) {
+    const hasKms = Boolean(env('SMARTWALLET_KMS_KEY') && env('SMARTWALLET_WRAPPED_DEK'));
+    const hasEnvKeys = Boolean(env('SMARTWALLET_KEYS'));
+
+    if (!hasKms && !hasEnvKeys && (DO_IT || INSPECT)) {
         problems.push(
-            'SMARTWALLET_KEYS is not set. Shares cannot be stored without it, and a ' +
-            'wallet generated with nowhere to put its share is lost on exit.',
+            'Neither SMARTWALLET_KMS_KEY + SMARTWALLET_WRAPPED_DEK nor SMARTWALLET_KEYS ' +
+            'is set. Shares cannot be stored without one of them, and a wallet generated ' +
+            'with nowhere to put its share is lost the moment this process exits.',
         );
-    } else if (env('SMARTWALLET_KEYS')) {
+    } else if (hasEnvKeys) {
         try { envKeyProvider().current(); } catch (e) { problems.push((e as Error).message); }
     }
     // Only when something is going to be written. A dry run reads nothing
@@ -83,19 +88,35 @@ async function main() {
     // whether to run it at all.
     if ((DO_IT || INSPECT) && !env('DATABASE_URL')) problems.push('DATABASE_URL is not set.');
 
+    /**
+     * Whichever is configured, KMS preferred — NOT envKeyProvider directly.
+     *
+     * This read envKeyProvider() at first, so setting up KMS and then
+     * running this would have silently gone on using the env key. A probe
+     * that ignores the thing it was just configured with is worse than one
+     * that fails.
+     */
+    let keys: KeyProvider | null = null;
+    if (hasKms || hasEnvKeys) {
+        try {
+            keys = await keyProviderFromEnv({ envProvider: () => envKeyProvider() });
+        } catch (e) {
+            problems.push((e as Error).message);
+        }
+    }
+
     if (problems.length) {
         for (const p of problems) console.log(`  ✗ ${p}`);
         console.log();
-        console.log('  Generate an encryption key with:');
-        console.log('    node -e "console.log(\'k1:\' + require(\'crypto\').randomBytes(32).toString(\'base64\'))"');
-        console.log('  and put it in SMARTWALLET_KEYS. In production this should come from');
-        console.log('  KMS instead: these shares replace the master mnemonics, and a 32-byte');
-        console.log('  string in an env var is exactly how those are held today.');
+        console.log('  Either source works:');
+        console.log('    KMS  npx ts-node src/smartwallet/scripts/kms-setup.ts --create');
+        console.log('    env  node -e "console.log(\'k1:\' + require(\'crypto\').randomBytes(32).toString(\'base64\'))"');
         nodeProcess.exit(1);
     }
 
-    const keys = envKeyProvider();
-    console.log(`  encryption key   ${env('SMARTWALLET_KEYS') ? keys.current().keyId + ' (32 bytes, AES-256-GCM)' : '— not set (needed only to write)'}`);
+    const source = hasKms ? (hasEnvKeys ? 'KMS, with env kept readable (mid-rotation)' : 'KMS') : 'env';
+    console.log(`  key source       ${source}`);
+    console.log(`  encryption key   ${keys ? keys.current().keyId + ' (32 bytes, AES-256-GCM)' : '— none (needed only to write)'}`);
     console.log(`  chains           ${allChains().length}, in ${new Set(allChains().map((c) => c.namespace)).size} namespaces`);
     console.log();
 
@@ -110,6 +131,7 @@ async function main() {
     async function wire() {
         const prismaMod = (await import('../../config/prisma.client')) as unknown as { default: unknown };
         const ports = prismaPorts(prismaMod.default as never);
+        if (!keys) throw new SmartWalletError('INVALID_REQUEST', 'No key provider resolved.');
         const shares = shareStore(ports.shares, keys);
         const clients = clientStore(ports.clients, keys);
         const api = tatumWalletApi({ custodian: custodian as never, forClient: forClient as never });
