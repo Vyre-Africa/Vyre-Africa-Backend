@@ -41,6 +41,16 @@ export interface WalletApi {
     backupWallet(clientApiKey: string, generateResponse: GeneratedShares): Promise<GeneratedShares>;
     confirmBackupStored(clientApiKey: string, backupPairIds: string[]): Promise<void>;
     addresses(clientApiKey: string): Promise<Record<string, string>>;
+
+    /**
+     * Rebuild signing shares from backup shares.
+     *
+     * Returns NEW share strings for the SAME wallet — functionally
+     * equivalent to the originals, per Tatum's documentation, with the
+     * same addresses. Used two ways: to verify a backup without keeping
+     * the result, and to actually recover after a loss.
+     */
+    recoverWallet(clientApiKey: string, backupResponse: GeneratedShares): Promise<GeneratedShares>;
 }
 
 const CURVES: Curve[] = ['SECP256K1', 'ED25519'];
@@ -49,6 +59,27 @@ export interface Provisioner {
     provision(userId: string): Promise<WalletRef>;
     status(userId: string): Promise<ProvisioningStatus>;
     isReadyToSign(userId: string): Promise<boolean>;
+
+    /**
+     * Prove the backup can rebuild the signing shares, and THROW THE
+     * RESULT AWAY.
+     *
+     * Tatum's own best-practice page says to run a simulated recovery
+     * rather than assume the backup works, and a backup nobody has
+     * restored is a backup nobody should rely on.
+     *
+     * Deliberately non-destructive. A real recovery replaces the stored
+     * signing shares, and doing that to prove a point would mean a bug in
+     * the replacement path breaks a working wallet — the schema's
+     * @@unique(userId, curve, kind) also means there is nowhere to hold a
+     * candidate while it is checked. So this verifies and discards.
+     */
+    verifyBackup(userId: string): Promise<{
+        ok: boolean;
+        curves: Curve[];
+        /** Why it failed, when it did. */
+        reason?: string;
+    }>;
 }
 
 export function provisioner(deps: {
@@ -251,6 +282,57 @@ export function provisioner(deps: {
             const s = await this.status(userId);
             return s.state === 'READY';
         },
+
+        async verifyBackup(userId) {
+            const held = await shares.curvesHeld(userId, 'BACKUP');
+            if (held.length < CURVES.length) {
+                return {
+                    ok: false,
+                    curves: held,
+                    reason: `Only ${held.length} of ${CURVES.length} backup shares are stored. ` +
+                        'There is nothing to recover from for the missing curve.',
+                };
+            }
+
+            // Both plaintext backup shares have to be in hand at once:
+            // recoverWallet takes the whole backup response, not one curve.
+            // Nested withShare keeps each inside its own callback rather
+            // than returning either.
+            try {
+                const recovered = await clients.withApiKey(userId, (apiKey) =>
+                    shares.withShare({ userId, curve: 'SECP256K1', kind: 'BACKUP' }, (secp) =>
+                        shares.withShare({ userId, curve: 'ED25519', kind: 'BACKUP' }, (ed) =>
+                            api.recoverWallet(apiKey, {
+                                SECP256K1: { share: secp, id: '' },
+                                ED25519: { share: ed, id: '' },
+                            }),
+                        ),
+                    ),
+                );
+
+                const got = CURVES.filter((c) => Boolean(recovered?.[c]?.share));
+                if (got.length < CURVES.length) {
+                    return {
+                        ok: false,
+                        curves: got,
+                        reason: 'Recovery returned no share for ' +
+                            CURVES.filter((c) => !got.includes(c)).join(', ') +
+                            '. The backup exists but does not rebuild a usable wallet.',
+                    };
+                }
+                // The shares are NOT stored. They go out of scope here,
+                // which is the whole point of verifying rather than
+                // recovering.
+                return { ok: true, curves: got };
+            } catch (err) {
+                const wrapped = wrap(err, { userId, step: 'recoverWallet' });
+                return {
+                    ok: false,
+                    curves: [],
+                    reason: `${wrapped.code}: ${String(wrapped.meta.detail ?? wrapped.message)}`,
+                };
+            }
+        },
     };
 }
 
@@ -274,6 +356,7 @@ export function tatumWalletApi(sdkDeps: {
         updateSigningSharePairs(options: { body: { signingSharePairIds: string[]; status: string } }): Promise<void>;
         updateBackupSharePairs(options: { body: { backupSharePairIds: string[]; status: string } }): Promise<void>;
         getClientDetails(): Promise<{ metadata?: { namespaces?: Record<string, { address?: string }> } }>;
+        recoverWallet(options: { body: { backupResponse: string } }): Promise<GeneratedShares>;
     }>;
 }): WalletApi {
     return {
@@ -310,6 +393,13 @@ export function tatumWalletApi(sdkDeps: {
             // ourselves. The _KEY variant is for passkey/hardware methods.
             await client.updateBackupSharePairs({
                 body: { backupSharePairIds, status: 'STORED_CLIENT_BACKUP_SHARE' },
+            });
+        },
+
+        async recoverWallet(clientApiKey, backupResponse) {
+            const client = await sdkDeps.forClient(clientApiKey);
+            return client.recoverWallet({
+                body: { backupResponse: JSON.stringify(backupResponse) },
             });
         },
 
