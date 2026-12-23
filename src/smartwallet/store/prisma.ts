@@ -263,7 +263,7 @@ export function prismaIdempotencyPort(prisma: SmartWalletPrisma): IdempotencyPor
                 hashKind: (row.hashKind === 'userOperation' ? 'userOperation' : 'transaction'),
                 chain: row.chain as ChainKey,
                 amount: row.amount ?? '',
-                rawAmount: row.rawAmount ?? '',
+                rawAmount: row.rawAmount,
                 tokenAddress: row.tokenAddress ?? '',
                 tokenDecimals: 0,
                 reference: row.reference,

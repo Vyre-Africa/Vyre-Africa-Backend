@@ -322,6 +322,41 @@ async function main() {
           (sent[0] as Record<string, unknown>).rpcUrl, 'https://tron-mainnet.gateway.tatum.io/APIKEY');
     }
     {
+        /**
+         * Tron reports NO metadata — measured 2026-12-23 against mainnet on a
+         * transfer that succeeded and moved real USDT. The SDK's own type
+         * declares `metadata` non-optional, so this case is one the types say
+         * cannot happen and the network does anyway.
+         *
+         * rawAmount must come back null, never ''. An empty string reads as a
+         * value we were given, and it printed as `(raw )` for exactly one live
+         * send before anyone noticed. null is the only thing that says "the
+         * provider did not tell us" out loud.
+         */
+        const { s } = await sendSetup({
+            async sendAssets() { return { transactionHash: '0xNOMETA' }; },
+        });
+        const r = await s.sendAsset({ userId: 'su', chain: 'TRON', to: TRON_TO, token: 'NATIVE', amount: '1', reference: 'ref-nometa' });
+        t('a send with no metadata still succeeds', r.hash, '0xNOMETA');
+        t('and rawAmount is null, not empty string', r.rawAmount, null);
+        t('rawAmount is not the empty string', (r.rawAmount as unknown) === '', false);
+        t('amount falls back to the request', r.amount, '1');
+    }
+    {
+        /**
+         * No hash means no way to look the transfer up. Recording it as
+         * submitted would leave a row nothing can ever resolve, which is
+         * worse than failing — and it MAY have been broadcast, so the error
+         * has to say so rather than inviting a blind retry.
+         */
+        const { s } = await sendSetup({
+            async sendAssets() { return { transactionHash: '', metadata: { amount: '1', rawAmount: '1000000', tokenAddress: 'NATIVE', tokenDecimals: 6 } }; },
+        });
+        await throwsWith('a send with no hash fails loudly',
+            () => s.sendAsset({ userId: 'su', chain: 'TRON', to: TRON_TO, token: 'NATIVE', amount: '1', reference: 'ref-nohash' }),
+            'PROVIDER_UNAVAILABLE');
+    }
+    {
         // Solana is ED25519: the other share must be used, or it is a 422.
         const { s } = await sendSetup();
         const r = await s.sendAsset({ userId: 'su', chain: 'SOLANA', to: SOL_TO, token: 'NATIVE', amount: '0.5', reference: 'ref-sol' });

@@ -81,9 +81,26 @@ export interface SendResult {
     hash: string;
     hashKind: 'transaction' | 'userOperation';
     chain: ChainKey;
-    /** Echoed from the provider: human-readable and base units. */
+    /**
+     * `amount`, `tokenAddress` and `tokenDecimals` are THE REQUEST'S OWN
+     * VALUES, not the provider's. They were documented as echoed; they are
+     * not, and that mattered.
+     *
+     * Tatum's response carries a `metadata` block that would let us check it
+     * read the request the way we meant — but it does not always send one.
+     * Tron sends none at all: measured 2026-12-23 on a transfer that
+     * SUCCEEDED and moved real USDT, so a missing block is not a failure
+     * signal. The SDK's own type declares `metadata` non-optional, and that
+     * is wrong.
+     *
+     * These therefore fall back to what we asked for, which means a provider
+     * that DISAGREED with us is indistinguishable from one that never
+     * answered — both show our own intent back to us. `rawAmount === null`
+     * is the only way to tell the difference, so do not default it away.
+     */
     amount: string;
-    rawAmount: string;
+    /** Base units AS THE PROVIDER REPORTED THEM, or null if it reported none. */
+    rawAmount: string | null;
     tokenAddress: string;
     tokenDecimals: number;
     reference: string;
