@@ -314,8 +314,12 @@ async function main() {
         t('tron sends sponsorGas false', (sent[0] as Record<string, unknown>).sponsorGas, false);
         t('tron is not a userOp', r.hashKind, 'transaction');
         t('tron not reported sponsored', r.sponsored, false);
-        t('tron gets the placeholder rpc', String((sent[0] as Record<string, unknown>).rpcUrl).includes('managed-gateway'), true);
-        t('and no api key in it', String((sent[0] as Record<string, unknown>).rpcUrl).includes('APIKEY'), false);
+        // Tron used to get a `.invalid` placeholder, on the grounds that the
+        // SDK ignores its rpcUrl. It does — until it does not, and then a
+        // reserved TLD fails as DNS rather than as configuration. Same
+        // authenticated host as every other chain now.
+        t('tron gets a resolvable host',
+          (sent[0] as Record<string, unknown>).rpcUrl, 'https://tron-mainnet.gateway.tatum.io/APIKEY');
     }
     {
         // Solana is ED25519: the other share must be used, or it is a 422.

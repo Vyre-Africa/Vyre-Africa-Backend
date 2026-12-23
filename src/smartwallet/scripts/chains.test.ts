@@ -105,9 +105,12 @@ t('rpc url carries the key', rpcUrl('BASE', 'KEY123'), 'https://base-mainnet.gat
 t('testnet host differs', rpcUrl('BASE', 'K', 'testnet'), 'https://base-sepolia.gateway.tatum.io/K');
 throws('no key is an error, not an empty path', () => rpcUrl('BASE', ''), /without an API key/);
 // Tron ignores rpcUrl (managed gateway, SDK 0.7.1+) but the types require
-// the field. A placeholder reads as deliberate; '' reads as a bug.
-t('tron returns a placeholder', rpcUrl('TRON', 'K').includes('managed-gateway'), true);
-t('tron placeholder omits the key', rpcUrl('TRON', 'SECRETKEY').includes('SECRETKEY'), false);
+// the field. It used to get a `.invalid` placeholder — a TLD that never
+// resolves, which is a guaranteed failure if "ignored" ever stops holding.
+// Same host pattern as everything else now.
+t('tron gets a real host', rpcUrl('TRON', 'K'), 'https://tron-mainnet.gateway.tatum.io/K');
+t('no chain builds a url from a null host',
+  allChains().every((c) => c.rpcHost !== null), true);
 t('every non-tron host is https',
   allChains().filter((c) => c.rpcHost).every((c) => c.rpcHost!.startsWith('https://')), true);
 t('no host has a trailing slash',
