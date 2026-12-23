@@ -283,9 +283,13 @@ async function main() {
                 console.log(`    sponsored. allowance=${row.allowanceLimit} used=${row.used}`);
             } else {
                 console.log(`    listed with a ZERO allowance (limit=${row.allowanceLimit ?? '0'}).`);
-                console.log('    Sponsorship pays nothing until one is set:');
+                console.log('    This does NOT mean sponsorship is unfunded. Measured on BASE');
+                console.log('    mainnet 2026-12-23: a wallet holding ZERO native token sent');
+                console.log('    1 USDC at limit=0, and the ERC-4337 account deployment plus');
+                console.log('    the transfer were BOTH paid by Tatum. A zero limit reads as');
+                console.log('    "no cap set", not "no funding".');
+                console.log('    To impose a ceiling of your own:');
                 console.log(`      sponsorship-probe.ts --set-allowance ${entry.key} 0.05`);
-                console.log('    Without it the wallet is charged, or the send is refused for gas.');
             }
         } catch (err) {
             console.log(`    could not read the configuration: ${classify(err)}`);
@@ -338,7 +342,7 @@ async function main() {
         console.log(`  ✓ submitted`);
         console.log(`    hash       ${result.hash}`);
         console.log(`    hashKind   ${result.hashKind}`);
-        console.log(`    sponsored  ${result.sponsored}`);
+        console.log(`    sponsored  ${result.sponsored} (requested — Tatum reports none; the native balance on chain is the proof)`);
         console.log(`    amount     ${result.amount} ${token}`);
 
         /**

@@ -104,6 +104,18 @@ export interface SendResult {
     tokenAddress: string;
     tokenDecimals: number;
     reference: string;
+    /**
+     * WHAT WE ASKED FOR, not what Tatum did. Computed as
+     * `sponsorGas !== false && entry.sponsored` — our chain table and our
+     * request, never the provider's answer, because the response carries no
+     * sponsorship field at all.
+     *
+     * So `true` means "we requested sponsorship on a chain we believe is
+     * sponsored". Whether a paymaster actually paid is visible only on chain:
+     * the wallet's native balance not moving is the proof.
+     *
+     * It is worth trusting as intent. It was ALMOST read as confirmation.
+     */
     sponsored: boolean;
     submittedAt: Date;
 }
