@@ -26,7 +26,9 @@ export interface SendApi {
         amount: string; rpcUrl: string; sponsorGas?: boolean;
     }): Promise<{
         transactionHash: string;
-        metadata: { amount: string; rawAmount: string; tokenAddress: string; tokenDecimals: number };
+        // Tron sends no metadata at all (measured on a SUCCESSFUL mainnet
+        // transfer, 2026-12-23). The SDK's type says non-optional; it lies.
+        metadata?: { amount?: string; rawAmount?: string; tokenAddress?: string; tokenDecimals?: number };
     }>;
 }
 
@@ -179,7 +181,7 @@ export function sender(deps: {
                 hashKind,
                 chain,
                 amount: response.metadata?.amount ?? amount,
-                rawAmount: response.metadata?.rawAmount ?? '',
+                rawAmount: response.metadata?.rawAmount ?? null,
                 tokenAddress: response.metadata?.tokenAddress ?? token,
                 tokenDecimals: response.metadata?.tokenDecimals ?? entry.decimals,
                 reference,
@@ -220,15 +222,31 @@ export function tatumSendApi(forClient: (token: string) => Promise<{
         async sendAssets(clientApiKey, body) {
             const client = await forClient(clientApiKey);
             const response = await client.sendAssets({ body });
-            return {
-                transactionHash: response.transactionHash ?? '',
-                metadata: {
-                    amount: response.metadata?.amount ?? body.amount,
-                    rawAmount: response.metadata?.rawAmount ?? '',
-                    tokenAddress: response.metadata?.tokenAddress ?? body.token,
-                    tokenDecimals: response.metadata?.tokenDecimals ?? 0,
-                },
-            };
+            /**
+             * Pass the provider's metadata through UNCHANGED, or not at all.
+             *
+             * This used to rebuild an always-present metadata block out of
+             * our own request body, which defeated the purpose: sender()
+             * could no longer tell "Tatum confirmed these values" from
+             * "Tatum said nothing and this is our own input reflected back".
+             * `tokenDecimals ?? 0` was the worst of it — zero decimals is
+             * never right for any token we support, and anything that did
+             * arithmetic with it would be off by the entire scale factor.
+             *
+             * The fallbacks still exist, in sender(), in one place, where
+             * types.ts documents them. Not here, and not twice.
+             */
+            if (!response.transactionHash) {
+                // A send with no hash is not a send. Tatum returning one
+                // would mean we have no way to look the transaction up, so
+                // recording it as submitted would be worse than failing.
+                throw new SmartWalletError('PROVIDER_UNAVAILABLE',
+                    'Tatum accepted the transfer but returned no transaction hash, ' +
+                    'so it cannot be tracked or confirmed. It MAY have been broadcast: ' +
+                    'check the wallet balance on chain before retrying.',
+                    { step: 'sendAssets', mayHaveExecuted: true });
+            }
+            return { transactionHash: response.transactionHash, metadata: response.metadata };
         },
     };
 }

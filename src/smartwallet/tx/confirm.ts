@@ -44,14 +44,29 @@ export interface ChainReader {
         confirmations?: number;
         /** True only when the chain is past where this could be included. */
         definitelyAbsent?: boolean;
+        /**
+         * The transaction is ON CHAIN and FAILED. Terminal, and not the same
+         * as absent: an EVM receipt with status 0x0, or a Tron transaction
+         * that ran out of energy. Both carry a real, lookup-able hash.
+         */
+        reverted?: boolean;
     }>;
 
     /**
-     * Resolve a user operation hash to its onchain transaction hash.
-     * Returns null while the bundler has not included it yet — which is
-     * normal for several seconds and is NOT a failure.
+     * Resolve a user operation hash to its onchain transaction hash AND
+     * whether the operation itself succeeded.
+     *
+     * Null while the bundler has not included it yet — normal for several
+     * seconds and NOT a failure.
+     *
+     * `success` is not optional and must not be inferred from the bundle
+     * transaction's receipt. A reverted operation sits inside a bundle that
+     * succeeded, so the receipt says success and the money never moved.
+     * Only EntryPoint's UserOperationEvent knows the difference.
      */
-    resolveUserOperation(chain: ChainKey, userOpHash: string): Promise<string | null>;
+    resolveUserOperation(chain: ChainKey, userOpHash: string): Promise<
+        { txHash: string; success: boolean } | null
+    >;
 }
 
 export interface Confirmer {
@@ -98,7 +113,18 @@ export function confirmer(deps: {
                 if (!txHash) {
                     try {
                         const resolved = await reader.resolveUserOperation(chain, hash);
-                        if (resolved) txHash = resolved;
+                        if (resolved) {
+                            /**
+                             * Answer from the OPERATION, not the bundle. The
+                             * bundle transaction below will read as a clean
+                             * success even when this flag is false, which is
+                             * precisely why the flag exists.
+                             */
+                            if (!resolved.success) {
+                                return { status: 'reverted', txHash: resolved.txHash, attempts };
+                            }
+                            txHash = resolved.txHash;
+                        }
                     } catch {
                         // Could not ask. Not an absence.
                     }
@@ -110,6 +136,10 @@ export function confirmer(deps: {
 
                 try {
                     const status = await reader.transactionStatus(chain, txHash);
+                    // Checked BEFORE `found`: a reverted transaction is found.
+                    if (status.reverted) {
+                        return { status: 'reverted', txHash, attempts };
+                    }
                     if (status.found && (status.confirmations ?? 1) >= minConfirmations) {
                         return { status: 'confirmed', txHash, attempts };
                     }

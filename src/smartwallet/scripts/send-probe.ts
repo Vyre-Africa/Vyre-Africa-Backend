@@ -224,6 +224,17 @@ async function main() {
     // ── what is being sent ───────────────────────────────────────────
     let token = 'NATIVE';
     let tokenLabel = `${entry.nativeToken} (native)`;
+    /**
+     * The TOKEN's decimals, not the chain's. USDT is 6 everywhere; ETHEREUM
+     * is 18. Using the chain's for a token send would make the raw-amount
+     * cross-check compare against a number 10^12 out and flag every correct
+     * transfer as a mismatch.
+     *
+     * --token-address is deliberately left at the chain's: that path takes a
+     * contract we have NOT looked up, so its decimals are genuinely unknown
+     * and the check reports the disagreement rather than pretending to pass.
+     */
+    let sendDecimals = entry.decimals;
 
     if (TOKEN_ADDRESS) {
         token = TOKEN_ADDRESS;
@@ -238,6 +249,7 @@ async function main() {
             nodeProcess.exit(1);
         }
         token = resolved.address;
+        sendDecimals = resolved.decimals;
         tokenLabel = `${TOKEN.toUpperCase()} — ${resolved.address}`;
         console.log(`  token       ${tokenLabel}`);
         console.log(`              from config key ${resolved.configKey}, ${resolved.decimals} decimals`);
@@ -271,9 +283,13 @@ async function main() {
                 console.log(`    sponsored. allowance=${row.allowanceLimit} used=${row.used}`);
             } else {
                 console.log(`    listed with a ZERO allowance (limit=${row.allowanceLimit ?? '0'}).`);
-                console.log('    Sponsorship pays nothing until one is set:');
+                console.log('    This does NOT mean sponsorship is unfunded. Measured on BASE');
+                console.log('    mainnet 2026-12-23: a wallet holding ZERO native token sent');
+                console.log('    1 USDC at limit=0, and the ERC-4337 account deployment plus');
+                console.log('    the transfer were BOTH paid by Tatum. A zero limit reads as');
+                console.log('    "no cap set", not "no funding".');
+                console.log('    To impose a ceiling of your own:');
                 console.log(`      sponsorship-probe.ts --set-allowance ${entry.key} 0.05`);
-                console.log('    Without it the wallet is charged, or the send is refused for gas.');
             }
         } catch (err) {
             console.log(`    could not read the configuration: ${classify(err)}`);
@@ -326,8 +342,34 @@ async function main() {
         console.log(`  ✓ submitted`);
         console.log(`    hash       ${result.hash}`);
         console.log(`    hashKind   ${result.hashKind}`);
-        console.log(`    sponsored  ${result.sponsored}`);
-        console.log(`    amount     ${result.amount} (raw ${result.rawAmount})`);
+        console.log(`    sponsored  ${result.sponsored} (requested — Tatum reports none; the native balance on chain is the proof)`);
+        console.log(`    amount     ${result.amount} ${token}`);
+
+        /**
+         * The raw amount is the ONE field here that Tatum alone can tell us:
+         * base units as it actually built the transfer. Comparing it against
+         * amount x 10^decimals is the only check that catches a decimals
+         * mismatch between our config and Tatum's before the chain does.
+         *
+         * It used to print as `(raw )` when absent, which read like a value
+         * of nothing rather than an answer we never got.
+         */
+        if (result.rawAmount === null) {
+            console.log(`    raw        not reported — Tatum sent no metadata`);
+            console.log(`               Measured on TRON 2026-12-23: it reports none even on a`);
+            console.log(`               transfer that SUCCEEDS, so this is not a failure signal`);
+            console.log(`               and the decimals cross-check below cannot run.`);
+        } else {
+            const want = (BigInt(Math.round(Number(amount) * 10 ** sendDecimals))).toString();
+            const match = result.rawAmount === want;
+            console.log(`    raw        ${result.rawAmount} ${match ? '✓' : '✗'} expected ${want}`);
+            if (!match) {
+                console.log();
+                console.log(`  ⚠️  TATUM BUILT A DIFFERENT AMOUNT THAN WE ASKED FOR.`);
+                console.log(`      Our decimals for ${token} may disagree with Tatum's. Check the`);
+                console.log(`      chain NOW — the transfer is already broadcast.`);
+            }
+        }
         console.log();
 
         if (result.hashKind === 'userOperation') {
