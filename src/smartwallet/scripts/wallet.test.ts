@@ -484,7 +484,11 @@ async function main() {
     /* ── confirmation ───────────────────────────────────────────────── */
     const reader = (over: Partial<ChainReader>): ChainReader => ({
         async transactionStatus() { return { found: true, confirmations: 3 }; },
-        async resolveUserOperation() { return '0xREAL'; },
+        // success is NOT optional: a bare hash was the original interface,
+        // and it could not express an operation that reverted inside a
+        // bundle transaction that succeeded. chain-reader.test.ts covers
+        // that case against a fake RPC.
+        async resolveUserOperation() { return { txHash: '0xREAL', success: true }; },
         ...over,
     });
     const noWait = async () => { /* tests do not sleep */ };

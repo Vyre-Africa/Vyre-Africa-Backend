@@ -124,7 +124,25 @@ export interface SendResult {
  * A response means submitted, not confirmed — stated in the SDK docs and
  * true of both hash kinds.
  */
-export type ConfirmStatus = 'confirmed' | 'pending' | 'dropped';
+/**
+ * `reverted` exists because a hash is not evidence the money moved.
+ *
+ * Measured twice on 2026-12-23. On TRON a transfer ran out of energy and
+ * landed on chain as a FAILED transaction with a real hash — submitted
+ * looked identical to sent. On an ERC-4337 chain the same gap is worse: a
+ * user operation that reverts is still INCLUDED in a bundle transaction
+ * that SUCCEEDS, because the bundler is paid either way. Checking the
+ * bundle's receipt therefore reports success for a transfer that did not
+ * happen.
+ *
+ * EntryPoint's UserOperationEvent carries a `success` flag that settles it,
+ * and the first version of ChainReader's interface threw that flag away by
+ * resolving a user operation to a bare hash.
+ *
+ * `reverted` is terminal: the operation is on chain and it failed. Do not
+ * retry it on this reference — it consumed its nonce.
+ */
+export type ConfirmStatus = 'confirmed' | 'pending' | 'dropped' | 'reverted';
 
 export interface ConfirmResult {
     status: ConfirmStatus;
