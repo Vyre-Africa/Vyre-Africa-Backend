@@ -115,17 +115,42 @@ export function evmChainReader(deps: {
     apiKey: () => string;
     network?: 'mainnet' | 'testnet';
     /**
-     * How far back to search for a UserOperationEvent, in blocks.
+     * How far back to search for a UserOperationEvent, in BLOCKS.
      *
-     * Not unbounded: providers cap `eth_getLogs` ranges, commonly at 10k
-     * blocks, and a rejected range reads as "no operation found" — which
-     * this module would report as `pending` forever. 5000 blocks is a few
-     * hours on an L2 and comfortably inside every cap seen so far.
+     * This was 5000, chosen as "a few hours on an L2". That was wrong by an
+     * order of magnitude. Base produces a block roughly every 200ms — its own
+     * explorer showed 1488 confirmations five minutes after inclusion — so
+     * 5000 blocks is about SEVENTEEN MINUTES, and a 36-minute-old operation
+     * was reported as not found. Block counts are not time, and they are not
+     * comparable between chains: 50,000 blocks is ~2.8 hours on Base and over
+     * a week on Ethereum mainnet.
+     *
+     * A window too short is the worst failure available here, because it is
+     * indistinguishable from "not included yet" and reports `pending`
+     * forever for an operation that succeeded.
      */
     lookbackBlocks?: number;
+    /**
+     * Chunk size for the backwards search. Providers cap `eth_getLogs`
+     * ranges — 10k is the common limit — and a range over the cap is
+     * REJECTED, which would surface as an error rather than silence, but
+     * only after the whole search had been wasted. So the window is walked
+     * newest-first in chunks and stops at the first hit.
+     */
+    maxRangeBlocks?: number;
+    /**
+     * Diagnostics only. Called once per chunk with the range being searched.
+     *
+     * It exists so a probe can PRINT the window instead of recomputing it.
+     * The first version of confirm-probe said "not found in the lookback
+     * window" without saying what the window was, which hid a default that
+     * was wrong by an order of magnitude for over half an hour.
+     */
+    onRange?: (info: { head: bigint; from: bigint; to: bigint }) => void;
 }): ChainReader {
     const { rpc, apiKey } = deps;
-    const lookback = deps.lookbackBlocks ?? 5000;
+    const lookback = BigInt(deps.lookbackBlocks ?? 50_000);
+    const chunk = BigInt(deps.maxRangeBlocks ?? 10_000);
     const url = (chain: ChainKey) => rpcUrl(chain, apiKey(), deps.network);
 
     const requireEvm = (chain: ChainKey, what: string) => {
@@ -176,18 +201,28 @@ export function evmChainReader(deps: {
             }
 
             const head = hexToBigInt(await rpc.call(url(chain), 'eth_blockNumber', []));
-            const from = head > BigInt(lookback) ? head - BigInt(lookback) : 0n;
+            const floor = head > lookback ? head - lookback : 0n;
 
-            const logs = await rpc.call(url(chain), 'eth_getLogs', [{
-                fromBlock: '0x' + from.toString(16),
-                toBlock: 'latest',
-                // No `address`: see the header. Any EntryPoint version answers.
-                topics: [USER_OPERATION_EVENT_TOPIC, userOpHash],
-            }]) as Array<{ transactionHash?: string; data?: string; topics?: string[] }> | null;
+            /**
+             * Newest chunk first. A recently submitted operation is found on
+             * the first call, which is the production case; an older one
+             * costs more calls rather than being missed.
+             */
+            let log: { transactionHash?: string; data?: string; topics?: string[] } | undefined;
+            for (let to = head; to >= floor && !log; to -= chunk + 1n) {
+                const from = to > floor + chunk ? to - chunk : floor;
+                const logs = await rpc.call(url(chain), 'eth_getLogs', [{
+                    fromBlock: '0x' + from.toString(16),
+                    toBlock: '0x' + to.toString(16),
+                    // No `address`: see the header. Any EntryPoint version answers.
+                    topics: [USER_OPERATION_EVENT_TOPIC, userOpHash],
+                }]) as Array<{ transactionHash?: string; data?: string; topics?: string[] }> | null;
+                deps.onRange?.({ head, from, to });
+                if (logs && logs.length > 0) log = logs[0];
+                if (from === floor) break;
+            }
 
-            if (!logs || logs.length === 0) return null;
-
-            const log = logs[0];
+            if (!log) return null;
             if (!log?.transactionHash) {
                 throw new SmartWalletError('PROVIDER_UNAVAILABLE',
                     'A UserOperationEvent was found with no transaction hash on it, ' +
