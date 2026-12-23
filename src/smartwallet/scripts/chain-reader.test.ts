@@ -239,6 +239,84 @@ async function main() {
         t('a short chain clamps to block 0', from, '0x0');
     }
 
+    /* ── the window that was wrong by an order of magnitude ─────────── */
+    {
+        /**
+         * 5000 blocks was chosen as "a few hours on an L2". Base makes a
+         * block every ~200ms, so it was seventeen minutes, and a real
+         * 36-minute-old operation came back not found. The search now walks
+         * backwards in chunks, and these pin that it reaches past one chunk
+         * and stops once it finds something.
+         */
+        const ranges: Array<[string, string]> = [];
+        const r = evmChainReader({
+            rpc: {
+                async call(_u, method, params) {
+                    if (method === 'eth_blockNumber') return '0x' + (100_000).toString(16);
+                    const f = (params as Array<Record<string, string>>)[0];
+                    ranges.push([f.fromBlock, f.toBlock]);
+                    // Only the third chunk back holds it.
+                    return ranges.length === 3
+                        ? [{ transactionHash: TX_HASH, data: eventData(true), topics: [] }]
+                        : [];
+                },
+            },
+            apiKey: () => 'APIKEY',
+            lookbackBlocks: 50_000,
+            maxRangeBlocks: 10_000,
+        });
+        const got = await r.resolveUserOperation('BASE', OP_HASH);
+        t('an older operation is still found', got, { txHash: TX_HASH, success: true });
+        t('after walking back three chunks', ranges.length, 3);
+        t('newest chunk first', ranges[0][1], '0x' + (100_000).toString(16));
+        t('and each chunk is below the last',
+          BigInt(ranges[1][1]) < BigInt(ranges[0][0]), true);
+        t('stopping at the hit rather than exhausting the window',
+          ranges.length < 5, true);
+    }
+    {
+        // The window must not run past its floor.
+        const ranges: string[] = [];
+        const r = evmChainReader({
+            rpc: {
+                async call(_u, method, params) {
+                    if (method === 'eth_blockNumber') return '0x' + (100_000).toString(16);
+                    ranges.push((params as Array<Record<string, string>>)[0].fromBlock);
+                    return [];
+                },
+            },
+            apiKey: () => 'APIKEY',
+            lookbackBlocks: 25_000,
+            maxRangeBlocks: 10_000,
+        });
+        t('an absent operation is null, not an error',
+          await r.resolveUserOperation('BASE', OP_HASH), null);
+        // String(), not BigInt: the comparison helper uses JSON.stringify,
+        // which throws on a BigInt rather than comparing it.
+        t('and the search stopped at the floor',
+          String(BigInt(ranges[ranges.length - 1])), '75000');
+    }
+    {
+        // onRange exists so a probe prints the window instead of recomputing it.
+        const seen: Array<{ head: bigint; from: bigint; to: bigint }> = [];
+        const r = evmChainReader({
+            rpc: {
+                async call(_u, method) {
+                    if (method === 'eth_blockNumber') return '0x' + (20_000).toString(16);
+                    return [];
+                },
+            },
+            apiKey: () => 'APIKEY',
+            lookbackBlocks: 10_000,
+            maxRangeBlocks: 10_000,
+            onRange: (i) => seen.push(i),
+        });
+        await r.resolveUserOperation('BASE', OP_HASH);
+        t('onRange reports the head', String(seen[0]?.head), '20000');
+        t('and the range actually searched',
+          [String(seen[0]?.from), String(seen[0]?.to)], ['10000', '20000']);
+    }
+
     console.log(`\n${pass} passed, ${fail} failed`);
     if (fail) nodeProcess.exit(1);
 }

@@ -49,6 +49,10 @@ async function main() {
         console.log('             returns this, and a block explorer will not find it as');
         console.log('             a transaction.');
         console.log('  --mainnet  read mainnet rather than testnet.');
+        console.log('  --lookback=N  how many blocks back to search. Default 50000,');
+        console.log('             which is ~2.8 hours on Base and over a week on');
+        console.log('             Ethereum. Blocks are not time and do not compare');
+        console.log('             across chains.');
         console.log();
         console.log('  Only EVM chains are implemented. Tron and Solana need readers of');
         console.log('  their own and have none, so they are refused rather than guessed at.');
@@ -99,8 +103,13 @@ async function main() {
         return;
     }
 
+    const lookbackArg = argv.find((a) => a.startsWith('--lookback='));
+    const lookbackBlocks = lookbackArg ? Number(lookbackArg.split('=')[1]) : undefined;
+
+    const searched: Array<{ head: bigint; from: bigint; to: bigint }> = [];
     const reader = evmChainReader({
-        rpc: fetchJsonRpc(), apiKey: () => apiKey, network,
+        rpc: fetchJsonRpc(), apiKey: () => apiKey, network, lookbackBlocks,
+        onRange: (info) => searched.push(info),
     });
 
     try {
@@ -112,13 +121,27 @@ async function main() {
             console.log();
 
             const resolved = await reader.resolveUserOperation(entry.key, hash);
-            if (!resolved) {
-                console.log('  … not found in the lookback window.');
+            const window = searched.length
+                ? { head: searched[0].head, lowest: searched[searched.length - 1].from }
+                : null;
+            if (window) {
+                console.log(`    head block  ${window.head}`);
+                console.log(`    searched    ${window.lowest} … ${window.head}`);
+                console.log(`                ${window.head - window.lowest} blocks in ${searched.length} call(s)`);
                 console.log();
-                console.log('    Two different things look like this and the probe cannot tell');
-                console.log('    them apart: the bundler has not included it yet (normal for a');
-                console.log('    few seconds), or it landed longer ago than the window reaches.');
-                console.log('    It is NOT evidence the operation failed.');
+            }
+            if (!resolved) {
+                console.log('  … no UserOperationEvent in that range.');
+                console.log();
+                console.log('    Three things look like this and only the block numbers above');
+                console.log('    tell them apart:');
+                console.log('      · the bundler has not included it yet — normal for seconds');
+                console.log('      · it landed BELOW the range — widen it, --lookback=200000');
+                console.log('      · the operation does not exist on this chain or network');
+                console.log();
+                console.log('    It is NOT evidence the operation failed. If you know the block');
+                console.log('    it landed in, check it against the range above before anything');
+                console.log('    else: a window too short reports pending forever.');
                 nodeProcess.exit(0);
                 return;
             }
