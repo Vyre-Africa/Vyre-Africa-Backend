@@ -22,7 +22,8 @@ import { chainEntry, isSmartWalletChain, namespaceFor, type ChainKey } from '../
 import { confirmer } from '../tx/confirm';
 import { evmChainReader, fetchJsonRpc, USER_OPERATION_EVENT_TOPIC } from '../tx/chain-reader';
 import { classify, SmartWalletError } from '../core/errors';
-import { env, nodeProcess } from '../core/env';
+import { tatumApiKey } from '../core/sdk';
+import { nodeProcess } from '../core/env';
 
 declare const console: { log(...a: unknown[]): void };
 
@@ -62,9 +63,20 @@ async function main() {
         return;
     }
     const entry = chainEntry(chain as ChainKey);
-    const apiKey = env('TATUM_API_KEY');
-    if (!apiKey) {
-        console.log('  ✗ TATUM_API_KEY is not set.');
+    /**
+     * tatumApiKey(), NOT a second env lookup.
+     *
+     * The first version of this read env('TATUM_API_KEY') directly and
+     * reported the key as unset on an account where every other probe
+     * works — because the real name is TATUM_LIVE_KEY and sdk.ts already
+     * accepts either via envAny(). One resolver, one place, already
+     * written. This probe duplicated it and got it wrong on the first run.
+     */
+    let apiKey: string;
+    try {
+        apiKey = tatumApiKey();
+    } catch (err) {
+        console.log(`  ✗ ${(err as Error).message}`);
         nodeProcess.exit(1);
         return;
     }
