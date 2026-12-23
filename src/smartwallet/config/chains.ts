@@ -217,7 +217,22 @@ const TABLE: Record<ChainKey, ChainEntry> = {
         curve: 'SECP256K1',
         namespace: 'tron',
         sponsored: false,
-        rpcHost: null,
+        /**
+         * The SDK (0.7.1+) routes Tron sign/sendAssets through a managed
+         * gateway and IGNORES the rpcUrl, while its types still require
+         * the field. The docs list no gateway URL for Tron.
+         *
+         * This followed that literally and returned
+         * `https://managed-gateway.invalid/tron` — a reserved TLD that
+         * never resolves. Fine while "ignored" holds, and a guaranteed
+         * failure the moment it does not, presenting as a DNS error rather
+         * than a configuration one.
+         *
+         * So it carries the same host pattern as every other chain. If the
+         * SDK ignores it, nothing changes; if it ever stops ignoring it,
+         * the value is the authenticated one rather than a dead name.
+         */
+        rpcHost: 'https://tron-mainnet.gateway.tatum.io',
         nativeToken: 'TRX',
         decimals: 6,
         addressVerified: true,
@@ -233,7 +248,7 @@ const TESTNET: Partial<Record<ChainKey, { walletChain: string; rpcHost: string |
     ARBITRUM: { walletChain: 'eip155:421614', rpcHost: 'https://arbitrum-one-sepolia.gateway.tatum.io' },
     OPTIMISM: { walletChain: 'eip155:11155420', rpcHost: 'https://optimism-testnet.gateway.tatum.io' },
     SOLANA: { walletChain: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1', rpcHost: 'https://solana-devnet.gateway.tatum.io' },
-    TRON: { walletChain: 'tron:nile', rpcHost: null },
+    TRON: { walletChain: 'tron:nile', rpcHost: 'https://tron-nile.gateway.tatum.io' },
 };
 
 const KEYS = Object.keys(TABLE) as ChainKey[];
@@ -316,7 +331,11 @@ export function rpcUrl(
 ): string {
     const entry = chainEntry(chain, network);
     if (!apiKey) throw new Error(`Cannot build an RPC URL for ${entry.key} without an API key.`);
-    if (entry.rpcHost === null) return 'https://managed-gateway.invalid/tron';
+    // Kept for a chain added without a host, which should fail loudly
+    // rather than build a URL from `null`.
+    if (entry.rpcHost === null) {
+        throw new Error(`No RPC host configured for ${entry.key}.`);
+    }
     return `${entry.rpcHost}/${apiKey}`;
 }
 

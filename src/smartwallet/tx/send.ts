@@ -12,7 +12,7 @@
  * send is how the same money goes out twice.
  */
 
-import { chainEntry, curveFor, guessChainFamily, looksLikeAddressFor, type ChainKey } from '../config/chains';
+import { chainEntry, curveFor, guessChainFamily, looksLikeAddressFor, rpcUrl, type ChainKey } from '../config/chains';
 import { classify, mayHaveExecuted, SmartWalletError, wrap } from '../core/errors';
 import type { SendRequest, SendResult } from '../core/types';
 import type { ClientStore } from '../store/clients';
@@ -133,7 +133,7 @@ export function sender(deps: {
                             amount,
                             // Built per call; the API key is in its path and
                             // the value must not be stored or logged.
-                            rpcUrl: rpcFor(entry, deps.apiKey()),
+                            rpcUrl: rpcUrl(chain, deps.apiKey(), network),
                             ...(sponsorGas === undefined ? {} : { sponsorGas }),
                         }),
                     ),
@@ -193,13 +193,6 @@ export function sender(deps: {
     };
 }
 
-/** Kept local so the secret-bearing URL has one construction site. */
-function rpcFor(entry: { rpcHost: string | null }, apiKey: string): string {
-    if (!apiKey) throw new SmartWalletError('INVALID_REQUEST', 'No Tatum API key configured.');
-    // Tron ignores rpcUrl (managed gateway) but the types require it.
-    if (entry.rpcHost === null) return 'https://managed-gateway.invalid/tron';
-    return `${entry.rpcHost}/${apiKey}`;
-}
 
 
 /* ═══════════════════════════════════════════════════════════════════════

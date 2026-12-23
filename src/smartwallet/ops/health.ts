@@ -40,6 +40,22 @@ export interface HealthReport {
     /** Does the custodian API answer, with this key, from this runtime? */
     custodian: { ok: boolean; clients?: number; reason?: string };
 
+    /**
+     * Clients Tatum has that we have no row for.
+     *
+     * A client at Tatum with no row here is a wallet we cannot reach. The
+     * way it happens: createClient succeeds and the database write that
+     * follows does not. Our schema has userId @unique, so OUR side cannot
+     * hold two clients for one user — but the next provision for that user
+     * creates a SECOND client at Tatum, and any funds sent to the first
+     * address belong to a wallet whose share we never stored.
+     *
+     * Informational, not red. The activation client is a known, deliberate
+     * stray — it has no wallet and no addresses, so it can hold nothing —
+     * and a permanently red field is a field nobody reads.
+     */
+    orphanedClients: { tatum: number; tracked: number; difference: number; note?: string };
+
     wallets: {
         total: number;
         incomplete: number;
@@ -154,6 +170,27 @@ export function healthCheck(deps: {
                 }
             })();
 
+            // ── clients Tatum knows and we do not ────────────────────
+            const orphanedClients: HealthReport['orphanedClients'] = (() => {
+                const tatum = custodian.clients ?? -1;
+                const tracked = wallets.total;
+                if (tatum < 0 || tracked < 0) {
+                    return { tatum, tracked, difference: -1, note: 'could not be compared' };
+                }
+                const difference = tatum - tracked;
+                if (difference === 0) return { tatum, tracked, difference };
+                return {
+                    tatum, tracked, difference,
+                    note: difference > 0
+                        ? `${difference} client(s) at Tatum have no row here. One is expected: ` +
+                          'the activation client, which has no wallet and can hold nothing. ' +
+                          'More than one means a createClient that was not recorded — and the ' +
+                          'next provision for that user would make a second wallet.'
+                        : `${-difference} row(s) here have no client at Tatum, which should be ` +
+                          'impossible and is worth looking at before anything else.',
+                };
+            })();
+
             // ── sponsorship ──────────────────────────────────────────
             const sponsorship = await (async (): Promise<HealthReport['sponsorship']> => {
                 try {
@@ -185,7 +222,7 @@ export function healthCheck(deps: {
                 && custodian.ok
                 && wallets.withoutCompleteBackup === 0;
 
-            return { ok, keyProvider, sdk, custodian, wallets, sponsorship, checkedAt };
+            return { ok, keyProvider, sdk, custodian, orphanedClients, wallets, sponsorship, checkedAt };
         },
     };
 }

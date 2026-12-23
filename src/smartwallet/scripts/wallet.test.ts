@@ -163,9 +163,26 @@ async function main() {
         await throwsWith('no addresses is an error', () => prov.provision('u4'), 'NO_WALLET');
     }
     {
-        // CreateClientResponse.id is optional in the SDK types.
-        const { prov } = build({ noId: true });
-        await throwsWith('a client with no id is refused', () => prov.provision('u5'), 'INVALID_REQUEST');
+        // CreateClientResponse.id is optional in the SDK types, and a
+        // response without one means a client exists at Tatum that can
+        // never be recorded — its API key is returned only once and there
+        // is no delete. The error has to say that rather than reading like
+        // a request that never went out.
+        const { prov, calls } = build({ noId: true });
+        await throwsWith('a client with no id is refused', () => prov.provision('u5'), 'PROVIDER_UNAVAILABLE');
+        t('and the remote call did happen', calls.includes('createClient'), true);
+        try {
+            await prov.provision('u5b');
+        } catch (e) {
+            t('the error says the client is stranded',
+              (e as SmartWalletError).meta.stranded, true);
+            t('and that no funds are at risk',
+              /holds no keys and no funds/.test((e as Error).message), true);
+            t('and that retrying is safe',
+              /Retrying is safe/.test((e as Error).message), true);
+        }
+        // It never reaches the store, so nothing half-written is left.
+        t('nothing was recorded', await prov.status('u5'), { state: 'NONE', signingCurves: [], backupCurves: [], missing: ['No Tatum client yet.'] });
     }
     {
         const { prov } = build({ failAt: 'createClient' });
@@ -297,8 +314,12 @@ async function main() {
         t('tron sends sponsorGas false', (sent[0] as Record<string, unknown>).sponsorGas, false);
         t('tron is not a userOp', r.hashKind, 'transaction');
         t('tron not reported sponsored', r.sponsored, false);
-        t('tron gets the placeholder rpc', String((sent[0] as Record<string, unknown>).rpcUrl).includes('managed-gateway'), true);
-        t('and no api key in it', String((sent[0] as Record<string, unknown>).rpcUrl).includes('APIKEY'), false);
+        // Tron used to get a `.invalid` placeholder, on the grounds that the
+        // SDK ignores its rpcUrl. It does — until it does not, and then a
+        // reserved TLD fails as DNS rather than as configuration. Same
+        // authenticated host as every other chain now.
+        t('tron gets a resolvable host',
+          (sent[0] as Record<string, unknown>).rpcUrl, 'https://tron-mainnet.gateway.tatum.io/APIKEY');
     }
     {
         // Solana is ED25519: the other share must be used, or it is a 422.
@@ -606,6 +627,26 @@ async function main() {
         // ⚠️ An unfunded allowance is the NORMAL state before one is set.
         // Making it red would train people to ignore the field.
         t('an unfunded allowance alone is not unhealthy', ok.ok, true);
+        // 3 at Tatum, 1 tracked: the shape of a createClient that was not
+        // recorded, which is how one user ends up with two wallets.
+        t('orphaned clients are counted', ok.orphanedClients.difference, 2);
+        t('and explained', /no row here/.test(ok.orphanedClients.note ?? ''), true);
+        // Informational, not red. The activation client is a known stray
+        // and a permanently red field is a field nobody reads.
+        t('but do not turn the report red', ok.ok, true);
+    }
+    {
+        const b = build();
+        await b.prov.provision('h5');
+        const matched = await healthCheck({
+            keys: async () => KEYS,
+            shares: b.sp, clients: b.clients,
+            sponsorship: { async unfundedChains() { return []; }, async lowChains() { return []; } } as never,
+            loadSdk: async () => ({}),
+            listClients: async () => 1,
+        }).run();
+        t('matching counts report no difference', matched.orphanedClients.difference, 0);
+        t('and carry no note', matched.orphanedClients.note, undefined);
     }
     {
         // The deployment trap: KMS configured in one place, shares read in
