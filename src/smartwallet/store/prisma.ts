@@ -47,6 +47,7 @@ import type { SmartWalletPrisma } from './prisma-shape';
 import { SmartWalletError } from '../core/errors';
 import type { Curve } from '../config/chains';
 import type { ProvisionState, SendResult, ChainKey } from '../core/types';
+import type { LockPort } from './locks';
 import type { ClientPort, ClientRecord } from './clients';
 import type { ShareKind, SharePort, ShareRecord } from './shares';
 import type { ClaimRecord, IdempotencyPort } from '../tx/idempotency';
@@ -370,5 +371,40 @@ export function prismaPorts(prisma: SmartWalletPrisma) {
         shares: prismaSharePort(prisma),
         clients: prismaClientPort(prisma),
         idempotency: prismaIdempotencyPort(prisma),
+    };
+}
+
+/**
+ * The provisioning lock, backed by Postgres.
+ *
+ * The unique constraint on userId does the work: `create` either succeeds or
+ * raises P2002, and that is the whole mutual exclusion. Nothing here needs a
+ * transaction, which is the point — an advisory lock would have to be
+ * released on the connection that took it, and Prisma pools connections.
+ */
+export function prismaLockPort(prisma: SmartWalletPrisma): LockPort {
+    const table = prisma.smartWalletProvisionLock;
+    return {
+        async insert(userId, holder) {
+            // Deliberately NOT upsert. A duplicate must throw: the throw is
+            // how a caller learns somebody else is provisioning this user.
+            await table.create({ data: { userId, holder } });
+        },
+        async byUserId(userId) {
+            const row = await table.findUnique({ where: { userId } });
+            return row ? { userId: row.userId, acquiredAt: row.acquiredAt, holder: row.holder } : null;
+        },
+        async remove(userId) {
+            await table.deleteMany({ where: { userId } });
+        },
+        async removeIfAcquiredAt(userId, acquiredAt) {
+            /**
+             * Conditional on the acquisition time, so two processes that both
+             * find the same stale lock cannot both steal it — the second
+             * deletes nothing and is told so by the count.
+             */
+            const { count } = await table.deleteMany({ where: { userId, acquiredAt } });
+            return count > 0;
+        },
     };
 }

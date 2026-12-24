@@ -46,6 +46,12 @@ export interface TransferRow {
     settledAt: Date | null;
 }
 
+export interface LockRow {
+    userId: string;
+    acquiredAt: Date;
+    holder: string | null;
+}
+
 export interface SmartWalletPrisma {
     smartWalletShare: {
         create(args: { data: Record<string, unknown> }): Promise<unknown>;
@@ -81,6 +87,18 @@ export interface SmartWalletPrisma {
             data: Record<string, unknown>;
         }): Promise<{ count: number }>;
         count(args: { where: Record<string, unknown> }): Promise<number>;
+    };
+    smartWalletProvisionLock: {
+        /** MUST reject a duplicate userId. The unique constraint is the lock. */
+        create(args: { data: Record<string, unknown> }): Promise<unknown>;
+        findUnique(args: { where: { userId: string } }): Promise<LockRow | null>;
+        /**
+         * deleteMany, not delete: releasing a lock that is already gone must
+         * not throw. Prisma's `delete` raises P2025 on a missing row, and a
+         * release runs in a finally block where a second error would replace
+         * the real one.
+         */
+        deleteMany(args: { where: Record<string, unknown> }): Promise<{ count: number }>;
     };
     smartWalletTransfer: {
         create(args: { data: Record<string, unknown> }): Promise<unknown>;
