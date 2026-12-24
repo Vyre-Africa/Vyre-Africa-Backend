@@ -1517,10 +1517,25 @@ model Wallet {
   SweepLogs   SweepLog[]
 
   // 🚀 PERFORMANCE INDEXES - ADD THESE
+  /// One wallet per user per currency, enforced by the DATABASE.
+  ///
+  /// createWallet() checks for an existing row and returns it, but that is a
+  /// check followed by an insert with nothing between them: two concurrent
+  /// requests for the same currency both see no wallet and both create one.
+  ///
+  /// Under the old addressing that was untidy and safe — each duplicate row
+  /// got its own derived address, so a deposit landed on exactly one of them.
+  /// Under Smart Wallets both rows share ONE address, each with its own
+  /// subscription, so one deposit can produce two webhooks. The duplicate
+  /// check in event.service.ts is scoped by walletId, so neither row sees the
+  /// other's transaction and the deposit is CREDITED TWICE.
+  ///
+  /// The compound index below was already here; this makes it unique, which
+  /// is what the guard needed behind it all along.
+  @@unique([userId, currencyId])
   @@index([userId]) // Fast user lookups
   @@index([currencyId]) // Fast currency lookups
   @@index([depositAddress]) // For deposit tracking
-  @@index([userId, currencyId]) // Compound for user wallets
   @@index([frozen]) // For filtering frozen wallets
 }
 

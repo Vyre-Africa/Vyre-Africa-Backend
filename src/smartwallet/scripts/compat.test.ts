@@ -11,7 +11,7 @@ import 'dotenv/config';
  */
 import {
     firstWalletCurrencies, currenciesInNamespace, unservedCurrencies,
-    groupFor, isServed, onDemandNamespaces,
+    groupFor, isServed, onDemandNamespaces, currenciesToCreateFor,
 } from '../compat/currencies';
 import { smartWalletAddresses } from '../compat/address';
 import { clientStore, memoryClientPort } from '../store/clients';
@@ -111,6 +111,33 @@ async function main() {
         }
         await refuses('a currency not in the config says so',
             () => groupFor('DOGECOIN'), 'not in CHAIN_CONFIG');
+    }
+
+    /* ── what one request expands to ────────────────────────────────── */
+    {
+        /**
+         * Asking for a currency creates its whole NAMESPACE, because the
+         * address is per namespace. Creating one currency alone would leave
+         * the user an address that already works for assets they have no
+         * wallet row for — a USDT deposit to an address held only for USDC
+         * arrives, matches no subscription, and is credited to nobody.
+         */
+        t('asking for USDC_BASE creates all 18 EVM',
+          currenciesToCreateFor('USDC_BASE').length, 18);
+        t('asking for a native EVM currency does the same',
+          currenciesToCreateFor('ETH').length, 18);
+        t('asking for USDT_TRON creates the three Tron rows and nothing else',
+          currenciesToCreateFor('USDT_TRON').map((c) => c.currencyId),
+          ['TRON', 'USDC_TRON', 'USDT_TRON']);
+        t('no EVM is dragged in by a Tron request',
+          currenciesToCreateFor('USDT_TRON').some((c) => c.namespace === 'eip155'), false);
+        t('solana likewise',
+          currenciesToCreateFor('SOLANA').map((c) => c.currencyId),
+          ['SOLANA', 'USDC_SOL', 'USDT_SOL']);
+        t('and the requested currency is always in its own set',
+          currenciesToCreateFor('USDC_MATIC').some((c) => c.currencyId === 'USDC_MATIC'), true);
+        await refuses('an unserved currency expands to nothing, loudly',
+            () => currenciesToCreateFor('BTC'), 'CHAIN_UNSUPPORTED');
     }
 
     /* ── the address shim ───────────────────────────────────────────── */

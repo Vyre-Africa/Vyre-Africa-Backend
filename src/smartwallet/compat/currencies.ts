@@ -104,6 +104,25 @@ export function firstWalletCurrencies(): CurrencyGroup[] {
     return currenciesInNamespace('eip155');
 }
 
+/**
+ * What to create when the user asks for ONE currency.
+ *
+ * Every currency sharing that currency's namespace — so a request for
+ * USDC_BASE creates all eighteen EVM wallets, and a request for USDT_TRON
+ * creates the three Tron ones and NOTHING else. EVM is not provisioned
+ * ahead of being asked for.
+ *
+ * The rule is per namespace rather than per currency because the address is
+ * per namespace. Creating one currency and not its siblings would leave the
+ * user an address that already works for assets they have no wallet row
+ * for: a USDT deposit to an address held for USDC arrives, is seen by no
+ * subscription, and is credited to nobody. Creating the set closes that gap
+ * at the cost of a few subscriptions.
+ */
+export function currenciesToCreateFor(currencyId: string): CurrencyGroup[] {
+    return currenciesInNamespace(groupFor(currencyId).namespace);
+}
+
 /** Namespaces a user must ask for explicitly. */
 export function onDemandNamespaces(): Namespace[] {
     return ['tron', 'solana'];
