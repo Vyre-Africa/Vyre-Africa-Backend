@@ -44,7 +44,7 @@ export interface SmartWalletAddresses {
      * Shaped like gaspumpService.generateAddress so the call site barely
      * changes.
      */
-    forCurrency(userId: string, currencyId: string): Promise<{
+    forCurrency(userId: string, chainKey: string): Promise<{
         address: string;
         derivationKey: null;
         /**
@@ -61,12 +61,12 @@ export function smartWalletAddresses(deps: {
     clients: ClientStore;
 }): SmartWalletAddresses {
     return {
-        async forCurrency(userId, currencyId) {
+        async forCurrency(userId, chainKey) {
             if (!userId) {
-                throw new SmartWalletError('INVALID_REQUEST', 'A userId is required.', { currencyId });
+                throw new SmartWalletError('INVALID_REQUEST', 'A userId is required.', { chainKey });
             }
             // Throws CHAIN_UNSUPPORTED for BTC, LTC and XRP, naming why.
-            const group = groupFor(currencyId);
+            const group = groupFor(chainKey);
 
             let record = await deps.clients.get(userId);
             let provisioned = false;
@@ -87,13 +87,13 @@ export function smartWalletAddresses(deps: {
             if (!record) {
                 throw new SmartWalletError('NO_WALLET',
                     'Provisioning reported success but no client record exists.',
-                    { userId, currencyId });
+                    { userId, chainKey });
             }
             if (record.ejectedAt) {
                 throw new SmartWalletError('NO_WALLET',
                     'This wallet was ejected: its keys left our custody, so we can no ' +
                     'longer sign for it and must not hand out its address for new ' +
-                    'deposits.', { userId, currencyId, ejectedAt: record.ejectedAt.toISOString() });
+                    'deposits.', { userId, chainKey, ejectedAt: record.ejectedAt.toISOString() });
             }
 
             const address = record.addresses[group.namespace];
@@ -106,10 +106,10 @@ export function smartWalletAddresses(deps: {
                  * to it.
                  */
                 throw new SmartWalletError('NO_WALLET',
-                    `The wallet has no ${group.namespace} address cached, so ${currencyId} ` +
+                    `The wallet has no ${group.namespace} address cached, so ${chainKey} ` +
                     'cannot be set up yet. Re-run provisioning to refresh the address ' +
                     'cache; the client and its shares are unaffected.',
-                    { userId, currencyId, namespace: group.namespace,
+                    { userId, chainKey, namespace: group.namespace,
                       cached: Object.keys(record.addresses) });
             }
 

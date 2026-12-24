@@ -371,6 +371,9 @@ export function prismaPorts(prisma: SmartWalletPrisma) {
         shares: prismaSharePort(prisma),
         clients: prismaClientPort(prisma),
         idempotency: prismaIdempotencyPort(prisma),
+        // Declared after this function; a function declaration is hoisted,
+        // so the reference is fine and the reading order stays sensible.
+        locks: prismaLockPort(prisma),
     };
 }
 

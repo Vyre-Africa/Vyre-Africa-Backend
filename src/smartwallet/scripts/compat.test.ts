@@ -88,9 +88,9 @@ async function main() {
           ['ARBITRUM', 'BASE', 'BSC', 'ETHEREUM', 'OPTIMISM', 'POLYGON']);
     }
     {
-        t('tron is on demand, not first', currenciesInNamespace('tron').map((c) => c.currencyId),
+        t('tron is on demand, not first', currenciesInNamespace('tron').map((c) => c.chainKey),
           ['TRON', 'USDC_TRON', 'USDT_TRON']);
-        t('solana too', currenciesInNamespace('solana').map((c) => c.currencyId),
+        t('solana too', currenciesInNamespace('solana').map((c) => c.chainKey),
           ['SOLANA', 'USDC_SOL', 'USDT_SOL']);
         t('and those are exactly the on-demand namespaces', onDemandNamespaces(), ['tron', 'solana']);
         t('no EVM currency leaks into either',
@@ -104,7 +104,7 @@ async function main() {
          * no send path. All three must REFUSE, not return an address.
          */
         t('three currencies are unserved',
-          unservedCurrencies().map((u) => u.currencyId).sort(), ['BTC', 'LTC', 'XRP']);
+          unservedCurrencies().map((u) => u.chainKey).sort(), ['BTC', 'LTC', 'XRP']);
         for (const c of ['BTC', 'LTC', 'XRP']) {
             t(`${c} is not served`, isServed(c), false);
             await refuses(`${c} refuses with a reason`, () => groupFor(c), 'CHAIN_UNSUPPORTED');
@@ -127,15 +127,15 @@ async function main() {
         t('asking for a native EVM currency does the same',
           currenciesToCreateFor('ETH').length, 18);
         t('asking for USDT_TRON creates the three Tron rows and nothing else',
-          currenciesToCreateFor('USDT_TRON').map((c) => c.currencyId),
+          currenciesToCreateFor('USDT_TRON').map((c) => c.chainKey),
           ['TRON', 'USDC_TRON', 'USDT_TRON']);
         t('no EVM is dragged in by a Tron request',
           currenciesToCreateFor('USDT_TRON').some((c) => c.namespace === 'eip155'), false);
         t('solana likewise',
-          currenciesToCreateFor('SOLANA').map((c) => c.currencyId),
+          currenciesToCreateFor('SOLANA').map((c) => c.chainKey),
           ['SOLANA', 'USDC_SOL', 'USDT_SOL']);
         t('and the requested currency is always in its own set',
-          currenciesToCreateFor('USDC_MATIC').some((c) => c.currencyId === 'USDC_MATIC'), true);
+          currenciesToCreateFor('USDC_MATIC').some((c) => c.chainKey === 'USDC_MATIC'), true);
         await refuses('an unserved currency expands to nothing, loudly',
             () => currenciesToCreateFor('BTC'), 'CHAIN_UNSUPPORTED');
     }
@@ -163,7 +163,7 @@ async function main() {
         const a = smartWalletAddresses({ clients, provisioner: fakeProvisioner(async () => {}) });
         const addrs = new Set<string>();
         for (const c of firstWalletCurrencies()) {
-            addrs.add((await a.forCurrency('u1', c.currencyId)).address);
+            addrs.add((await a.forCurrency('u1', c.chainKey)).address);
         }
         t('all 18 EVM currencies share ONE address', addrs.size, 1);
         t('and it is the eip155 one', [...addrs][0], EVM);

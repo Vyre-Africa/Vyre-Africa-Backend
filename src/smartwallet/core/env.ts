@@ -36,6 +36,8 @@ declare const process: {
     execPath: string;
     exit(code?: number): never;
     cwd(): string;
+    /** Identifies which process holds a provisioning lock. */
+    readonly pid: number;
 };
 
 /** Read an environment variable. Returns undefined when unset or empty. */
@@ -82,6 +84,8 @@ interface NodeProcessShim {
     readonly execPath: string;
     exit(code?: number): never;
     cwd(): string;
+    /** Identifies which process holds a provisioning lock. */
+    readonly pid: number;
 }
 
 export const nodeProcess: NodeProcessShim = {
@@ -89,4 +93,5 @@ export const nodeProcess: NodeProcessShim = {
     get execPath(): string { return process.execPath; },
     exit: (code?: number): never => process.exit(code),
     cwd: (): string => process.cwd(),
+    get pid(): number { return process.pid; },
 };

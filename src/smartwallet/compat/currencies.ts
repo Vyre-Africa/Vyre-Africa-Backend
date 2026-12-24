@@ -29,8 +29,19 @@ import { CHAIN_CONFIG } from '../../config/blockchain.config';
 import { isSmartWalletChain, namespaceFor, type ChainKey, type Namespace } from '../config/chains';
 import { SmartWalletError } from '../core/errors';
 
+/**
+ * ⚠️ `chainKey` here is a KEY OF CHAIN_CONFIG — 'USDC_BASE', 'USDT_TRON',
+ *    'ETH' — and NOT a row id from the Currency table.
+ *
+ *    These fields were called `currencyId` first, which is what the app
+ *    calls the DATABASE id it passes to createWallet. Wiring the two
+ *    together compiled cleanly, because both are strings, and would have
+ *    failed on the first real call with "cuid… is not in CHAIN_CONFIG".
+ *    Both services already compute the right value as `chainKey`, via
+ *    getChainKey(); the name is now the same on both sides of the call.
+ */
 export interface CurrencyGroup {
-    currencyId: string;
+    chainKey: string;
     chain: ChainKey;
     namespace: Namespace;
     isToken: boolean;
@@ -55,28 +66,28 @@ export const UNSERVED_CHAINS: ReadonlyArray<string> = ['BTC', 'LTC', 'XRP'];
 function build(): {
     byNamespace: Record<Namespace, CurrencyGroup[]>;
     byCurrency: Map<string, CurrencyGroup>;
-    unserved: Array<{ currencyId: string; chain: string }>;
+    unserved: Array<{ chainKey: string; chain: string }>;
 } {
     const byNamespace: Record<Namespace, CurrencyGroup[]> =
         { eip155: [], solana: [], tron: [] };
     const byCurrency = new Map<string, CurrencyGroup>();
-    const unserved: Array<{ currencyId: string; chain: string }> = [];
+    const unserved: Array<{ chainKey: string; chain: string }> = [];
 
-    for (const [currencyId, cfg] of Object.entries(CHAIN_CONFIG)) {
+    for (const [chainKey, cfg] of Object.entries(CHAIN_CONFIG)) {
         const chain = cfg.blockchain;
         if (!chain) continue;
         if (!isSmartWalletChain(chain)) {
-            unserved.push({ currencyId, chain });
+            unserved.push({ chainKey, chain });
             continue;
         }
         const entry: CurrencyGroup = {
-            currencyId,
+            chainKey,
             chain: chain as ChainKey,
             namespace: namespaceFor(chain as ChainKey),
             isToken: cfg.isToken === true,
         };
         byNamespace[entry.namespace].push(entry);
-        byCurrency.set(currencyId, entry);
+        byCurrency.set(chainKey, entry);
     }
     return { byNamespace, byCurrency, unserved };
 }
@@ -86,7 +97,7 @@ const GROUPS = build();
 /** Every currency on a given namespace, natives before tokens. */
 export function currenciesInNamespace(ns: Namespace): CurrencyGroup[] {
     return [...GROUPS.byNamespace[ns]].sort(
-        (a, b) => Number(a.isToken) - Number(b.isToken) || a.currencyId.localeCompare(b.currencyId),
+        (a, b) => Number(a.isToken) - Number(b.isToken) || a.chainKey.localeCompare(b.chainKey),
     );
 }
 
@@ -119,8 +130,8 @@ export function firstWalletCurrencies(): CurrencyGroup[] {
  * subscription, and is credited to nobody. Creating the set closes that gap
  * at the cost of a few subscriptions.
  */
-export function currenciesToCreateFor(currencyId: string): CurrencyGroup[] {
-    return currenciesInNamespace(groupFor(currencyId).namespace);
+export function currenciesToCreateFor(chainKey: string): CurrencyGroup[] {
+    return currenciesInNamespace(groupFor(chainKey).namespace);
 }
 
 /** Namespaces a user must ask for explicitly. */
@@ -128,30 +139,30 @@ export function onDemandNamespaces(): Namespace[] {
     return ['tron', 'solana'];
 }
 
-export function groupFor(currencyId: string): CurrencyGroup {
-    const found = GROUPS.byCurrency.get(currencyId);
+export function groupFor(chainKey: string): CurrencyGroup {
+    const found = GROUPS.byCurrency.get(chainKey);
     if (found) return found;
 
-    const cfg = CHAIN_CONFIG[currencyId];
+    const cfg = CHAIN_CONFIG[chainKey];
     if (!cfg) {
         throw new SmartWalletError('INVALID_REQUEST',
-            `${currencyId} is not in CHAIN_CONFIG.`, { currencyId });
+            `${chainKey} is not in CHAIN_CONFIG.`, { chainKey });
     }
     throw new SmartWalletError('CHAIN_UNSUPPORTED',
-        `${currencyId} is on ${cfg.blockchain}, which a Smart Wallet cannot serve. ` +
+        `${chainKey} is on ${cfg.blockchain}, which a Smart Wallet cannot serve. ` +
         'BTC and LTC would share one bip122 address, so they were excluded rather ' +
         'than risk a deposit of the wrong asset, and live provisioning returns no ' +
         'bip122 namespace at all. XRP gets an address but has no send path in the ' +
         'SDK. Existing balances are unaffected; what cannot be done is issue a new ' +
         'Smart Wallet address for it.',
-        { currencyId, chain: cfg.blockchain });
+        { chainKey, chain: cfg.blockchain });
 }
 
-export function isServed(currencyId: string): boolean {
-    return GROUPS.byCurrency.has(currencyId);
+export function isServed(chainKey: string): boolean {
+    return GROUPS.byCurrency.has(chainKey);
 }
 
 /** For a startup log and the health check: what this build cannot serve. */
-export function unservedCurrencies(): ReadonlyArray<{ currencyId: string; chain: string }> {
+export function unservedCurrencies(): ReadonlyArray<{ chainKey: string; chain: string }> {
     return GROUPS.unserved;
 }
