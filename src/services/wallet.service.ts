@@ -20,6 +20,11 @@ import { DecimalUtil } from './decimal.util';
 import { Wallet } from '@prisma/client';
 import { createBeneficiary } from './beneficiary.service';
 import virtualAccountService from './virtualAccount.service';
+import { smartWalletsEnabled } from '../smartwallet';
+import {
+    isSmartWalletChain, namespaceFor, allChains as allSmartWalletChains,
+    type ChainKey as SmartWalletChainKey,
+} from '../smartwallet/config/chains';
 
 // import connection from '../config/redis.config';
 
@@ -570,6 +575,106 @@ class WalletService
     }
 
 
+    /**
+     * Create exactly ONE wallet, with no namespace expansion.
+     *
+     * Extracted from createWallet so sibling creation has somewhere to go
+     * that does not expand again. Carries its own exists-check, which is what
+     * makes a partial set safe to re-run.
+     */
+    private async createOneWallet(
+        currency: { id: string; ISO: string; chain: string | null; isStablecoin: boolean },
+        userId: string,
+    ) {
+        const existing = await prisma.wallet.findFirst({
+            where: { userId, currencyId: currency.id },
+        })
+        if (existing) return existing
+
+        if (currency.isStablecoin) {
+            switch (currency.ISO) {
+                case 'USDC':
+                    return await stablecoinService.create_USDC_wallet(currency.chain!, userId, currency.id)
+                case 'USDT':
+                    return await stablecoinService.create_Tether_wallet(currency.chain!, userId, currency.id)
+                default:
+                    // Unchanged: an unrecognised stablecoin ISO returns
+                    // undefined here exactly as it did before.
+                    return
+            }
+        }
+        return await nativecoinService.createWallet(currency.ISO, userId, currency.id)
+    }
+
+    /**
+     * The other currencies sharing this one's Smart Wallet address.
+     *
+     * Driven by `Currency.chain`, which holds the same values as
+     * CHAIN_CONFIG.blockchain — getChainConfigByCurrency() already compares
+     * them directly, so this is the app's own vocabulary rather than a second
+     * mapping that can drift from the first.
+     *
+     * Anything whose chain a Smart Wallet does not serve (BTC, LTC, XRP) is
+     * simply not returned: there is no shared address for it, so it has no
+     * siblings to create.
+     */
+    private async namespaceSiblings(currency: { id: string; chain: string | null }) {
+        if (!currency.chain || !isSmartWalletChain(currency.chain)) return []
+
+        const ns = namespaceFor(currency.chain as SmartWalletChainKey)
+        const chainsInNamespace = allSmartWalletChains()
+            .filter(c => namespaceFor(c.key) === ns)
+            .map(c => c.key as string)
+
+        const rows = await prisma.currency.findMany({
+            where: { chain: { in: chainsInNamespace }, id: { not: currency.id } },
+            select: { id: true, ISO: true, chain: true, isStablecoin: true },
+        })
+        return rows
+    }
+
+    /**
+     * Create the siblings, BEST EFFORT.
+     *
+     * A failure here is logged and does not propagate. The wallet the user
+     * asked for already exists and works, and turning a sibling's failure
+     * into a 500 would be a worse answer than a set that is briefly
+     * incomplete. What an incomplete set costs is a credit DELAY on an
+     * unwatched sibling — recoverable by hand — not a loss.
+     *
+     * Sequential on purpose. Each one subscribes at Tatum, and eighteen
+     * concurrent subscribe calls is a good way to discover a rate limit
+     * during a user-facing request.
+     */
+    private async createSiblings(
+        siblings: Array<{ id: string; ISO: string; chain: string | null; isStablecoin: boolean }>,
+        userId: string,
+    ) {
+        if (!siblings.length) return
+        let made = 0
+        const failed: Array<{ id: string; reason: string }> = []
+
+        for (const sib of siblings) {
+            try {
+                // createOneWallet, not createWallet: see the note at the
+                // call site. It carries its own exists-check, so this is
+                // safe to re-run over a partly-created set.
+                await this.createOneWallet(sib, userId)
+                made += 1
+            } catch (e: any) {
+                failed.push({ id: sib.id, reason: e?.message ?? 'unknown' })
+            }
+        }
+
+        if (failed.length) {
+            logger.warn('Smart Wallet sibling creation incomplete', {
+                userId, made, failed: failed.length, detail: failed.slice(0, 5),
+            })
+        } else {
+            logger.info('Smart Wallet namespace set created', { userId, made })
+        }
+    }
+
     async createWallet(payload:{userId:string, currencyId:string})
     {
         const {userId, currencyId} = payload
@@ -602,31 +707,35 @@ class WalletService
             throw error;
         }
 
-        let result;
+        /**
+         * The request is served FIRST, so the caller gets the wallet they
+         * asked for, or its error, before anything else happens.
+         */
+        const result = await this.createOneWallet(currency, userId)
 
-        if(currency.isStablecoin){
-
-            switch (currency.ISO) {
-
-                case 'USDC':
-                 result = await stablecoinService.create_USDC_wallet(currency.chain!, userId, currency.id)
-                return result
-                break;
-
-                case 'USDT':
-                 result = await stablecoinService.create_Tether_wallet(currency.chain!, userId, currency.id)
-                return result
-                break;
-
-                default:
-                return
-            }
-
-        }else{
-
-          result = await nativecoinService.createWallet(currency.ISO, userId, currency.id)
-          return result
+        /**
+         * Then its NAMESPACE siblings.
+         *
+         * A Smart Wallet gives one address per CAIP-2 namespace, so every EVM
+         * currency shares a single 0x…, the Tron ones share a T…, and the
+         * Solana ones share one base58 address. Creating a single currency
+         * would hand the user an address that ALREADY works for assets they
+         * hold no wallet row for: a USDT deposit to an address created only
+         * for USDC arrives, matches no subscription, and is credited to
+         * nobody.
+         *
+         * createSiblings calls createOneWallet, NOT createWallet. Going back
+         * through this method would make each sibling compute its own
+         * seventeen siblings — a depth-first cascade that terminates only
+         * because of the exists-check above, after eighteen redundant
+         * namespace queries and a call tree nobody can reason about. It was
+         * written that way first.
+         */
+        if (smartWalletsEnabled()) {
+            await this.createSiblings(await this.namespaceSiblings(currency), userId)
         }
+
+        return result
 
         
     }
