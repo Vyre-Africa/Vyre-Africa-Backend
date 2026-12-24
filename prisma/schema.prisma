@@ -2744,3 +2744,33 @@ model SmartWalletTransfer {
   @@index([status, claimedAt])
   @@index([userId])
 }
+
+/// Serialises Smart Wallet provisioning per user.
+///
+/// `createClient` at Tatum is IRREVERSIBLE: the clientApiKey is returned by
+/// that one call and never again, and the custodian API has no delete. So two
+/// concurrent provisions for one user create two clients, one of which can
+/// never be recorded, adopted or removed — visible in listClients forever.
+///
+/// The provisioner is idempotent across SEQUENTIAL retries: every step checks
+/// whether its own work is done. It was never safe against CONCURRENT ones,
+/// and lazy provisioning makes those the normal case — a signup creating
+/// several currency wallets at once fires several provisions for the same
+/// user simultaneously.
+///
+/// `userId @unique` is the whole mechanism: inserting is acquiring, and the
+/// loser of the race gets P2002 rather than a second Tatum client.
+model SmartWalletProvisionLock {
+  id     String @id @default(cuid())
+  userId String @unique
+
+  acquiredAt DateTime @default(now())
+
+  /// Free-text owner tag, for telling a live holder from a crashed one.
+  holder String?
+
+  /// A holder that dies leaves the row behind, which would block that user
+  /// forever. A lock older than the staleness window may be taken over —
+  /// generously sized, since provisioning was measured at ~31 seconds.
+  @@index([acquiredAt])
+}

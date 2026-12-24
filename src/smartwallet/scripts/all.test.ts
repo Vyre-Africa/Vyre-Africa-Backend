@@ -18,7 +18,7 @@ import * as path from 'path';
 declare const console: { log(...a: unknown[]): void };
 declare const process: { exit(c?: number): never; cwd(): string; execPath: string };
 
-const SUITES = ['chains', 'errors', 'shares', 'kms', 'wallet', 'ports', 'chain-reader'] as const;
+const SUITES = ['chains', 'errors', 'shares', 'kms', 'wallet', 'ports', 'chain-reader', 'locks'] as const;
 
 const here = __dirname;
 let totalPass = 0, totalFail = 0;
