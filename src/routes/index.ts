@@ -27,6 +27,13 @@ import eventController from '../controllers/event.controller';
 import PinValidators from '../validators/pin.validator';
 import pinController from '../controllers/pin.controller';
 import { requireTransactionPin } from '../middleware/transactionPin';
+/**
+ * The KYC monthly cap. checkKycLimit lived only in order.controller and
+ * anon.service, trackKycUsage only in event.service, so none of the direct
+ * money-out routes were capped OR counted.
+ */
+import { requireKycLimit } from '../middleware/kycLimit';
+import prisma from '../config/prisma.client';
 import { requireAuthWithCORS } from '../middleware/cors-helper';
 import otcValidator from '../validators/otc.validator';
 import otcController from '../controllers/otc.controller';
@@ -45,7 +52,13 @@ import payoutCurrenciesController from '../controllers/payoutCurrencies.controll
 import payoutController from '../payouts/http/payout.controller';
 import { validateBody } from '../middleware/validateBody';
 import { ConfirmRequest, QuoteRequest, ResolveMobileMoneyRequest } from '../payouts/contract/payout.contract';
-import { transferLimiter, readLimiter, revealLimiter, resolveLimiter } from '../middleware/rateLimiter';
+import {
+    transferLimiter, readLimiter, revealLimiter, resolveLimiter,
+    // otpLimiter and authLimiter were defined and mounted NOWHERE.
+    // otpLimiter is the costly one: its own comment says three an hour is
+    // there 'because every message costs money', and nothing was counting.
+    otpLimiter, authLimiter,
+} from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
     putPushToStartToken,
@@ -169,6 +182,7 @@ router.post(
 
 router.post(
   '/authenticate-Otp',
+  otpLimiter,
   userValidator.authenticateOtp(),
   middleware.handleValidationError,
   userController.authenticateViaOtp,
@@ -176,12 +190,14 @@ router.post(
 
 router.post(
   '/verify-email',
+  authLimiter,
   userValidator.verifyEmail(),
   middleware.handleValidationError,
   userController.verifyEmail,
 );
 router.post(
   '/resent-otp',
+  otpLimiter,
   userValidator.resendOtpCode(),
   middleware.handleValidationError,
   userController.resendOtpCode,
@@ -189,6 +205,7 @@ router.post(
 
 router.post(
   '/setup-password',
+  authLimiter,
   // userValidator.setPassword(),
   // middleware.handleValidationError,
   userController.setPassword,
@@ -196,6 +213,7 @@ router.post(
 
 router.post(
   '/forgot-password',
+  otpLimiter,
   userValidator.resendOtpCode(),
   middleware.handleValidationError,
   userController.forgotPassword,
@@ -203,6 +221,7 @@ router.post(
 
 router.post(
   '/verify-Otp',
+  authLimiter,
   userValidator.verifyOtp(),
   middleware.handleValidationError,
   userController.verifyOtp,
@@ -210,6 +229,7 @@ router.post(
 
 router.post(
   '/update-password',
+  authLimiter,
   userValidator.updatePassword(),
   middleware.handleValidationError,
   userController.updatePasswordRecovery,
@@ -322,6 +342,21 @@ router.get('/pin/transaction/check',
 // router.post('/sendOTP', userController.sendVerification);
 
 // Wallet
+/**
+ * Where the last wallet-creation request got to.
+ *
+ * Creation is queued, so the POST above returns a job id rather than a
+ * wallet. readLimiter, not transferLimiter: this is polled while a job runs
+ * and moves nothing.
+ */
+router.get(
+  '/wallet/provisioning',
+  requireAuthWithCORS(),
+  authMiddleware,
+  readLimiter,
+  walletController.provisioningStatus
+);
+
 router.post(
   '/wallet/create/:currencyId',
   requireAuthWithCORS(),
@@ -362,6 +397,7 @@ router.post(
   walletValidator.initVyreTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'vyre_transfer' }),
   walletController.init_VyreTransfer
 )
 
@@ -372,6 +408,7 @@ router.post(
   walletValidator.initBlockchainTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'blockchain_transfer' }),
   walletController.init_BlockchainTransfer
 )
 
@@ -382,6 +419,7 @@ router.post(
   walletValidator.initBankTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'bank_transfer' }),
   walletController.init_BankTransfer
 )
 
@@ -956,6 +994,31 @@ router.post(
   authMiddleware,
   requireTransactionPin,
   transferLimiter,
+  /**
+   * The cap, priced from the QUOTE rather than the body.
+   *
+   * ConfirmRequest carries a quoteId and no amount, so there is nothing in
+   * the body to cap. PayoutQuote.totalDebitUsd is the figure that leaves
+   * the user — already in dollars, already including the Vyre and network
+   * fees — which is the right number to count against a monthly limit.
+   *
+   * The quote is NOT filtered by userId here on purpose: confirm() already
+   * has to establish that the quote belongs to the caller, and duplicating
+   * that check in a limiter would be a second place for it to drift. This
+   * only prices it.
+   */
+  requireKycLimit({
+    context: 'payout_confirm',
+    resolveUsd: async (req) => {
+      const quoteId = req.body?.quoteId;
+      if (typeof quoteId !== 'string' || !quoteId) return null;
+      const quote = await prisma.payoutQuote.findUnique({
+        where: { id: quoteId },
+        select: { totalDebitUsd: true },
+      });
+      return quote ? Number(quote.totalDebitUsd) : null;
+    },
+  }),
   validateBody(ConfirmRequest),
   payoutController.confirm
 );

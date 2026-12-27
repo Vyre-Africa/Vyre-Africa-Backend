@@ -1,3 +1,4 @@
+import { requireTreasuryWallet } from './treasury';
 import { Request, Response } from 'express';
 import { Prisma, Wallet } from '@prisma/client';
 import prisma from '../config/prisma.client';
@@ -110,13 +111,8 @@ class AnonService {
         //     throw new Error(`Admin user not found: ${VYRE_ADMIN_ID}`)
         // }
     
-        const adminWallet = await prisma.wallet.findFirst({
-            where: { userId: VYRE_ADMIN_ID, currencyId }
-        })
-    
-        if (!adminWallet?.depositAddress) {
-            throw new Error(`Admin wallet not found or missing deposit address for currency ${currencyId}`)
-        }
+        // Funds arrive HERE, so an address is required, not just a row.
+        const adminWallet = await requireTreasuryWallet(currencyId, { needsAddress: true })
     
         return { adminUserId: VYRE_ADMIN_ID, adminWallet }
   }

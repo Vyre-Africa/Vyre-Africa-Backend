@@ -1,3 +1,4 @@
+import logger from '../config/logger';
 import { PrismaClient } from '@prisma/client';
 import { Paystack } from 'paystack-sdk';
 import { Request, Response } from 'express';
@@ -114,6 +115,52 @@ class WalletController {
     }
   }
 
+
+  /**
+   * Where a wallet-creation request got to.
+   *
+   * Creation is a job now, so the response to the tap is a job id and not a
+   * wallet. This is what the app polls or refreshes onto when the push
+   * arrives, and it reports PARTIAL honestly — some wallets created, some
+   * not, with the failures named, because "some failed" leaves a user unable
+   * to tell whether the one they wanted is among them.
+   */
+  async provisioningStatus(req: Request & Record<string, any>, res: Response) {
+    const { user } = req;
+    try {
+      const job = await prisma.walletProvisionJob.findFirst({
+        where: { userId: user.id },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (!job) {
+        // No job ever, which is not an error: a user who has never tapped
+        // create is in a perfectly normal state.
+        return res.status(200).json({ success: true, data: null });
+      }
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          jobId: job.id,
+          status: job.status,
+          planned: job.planned,
+          done: job.created + job.skipped,
+          created: job.created,
+          skipped: job.skipped,
+          failed: job.failed,
+          failures: job.failures,
+          /** True only for a user's first wallet — the ~31 second part. */
+          provisioned: job.provisioned,
+          startedAt: job.startedAt,
+          finishedAt: job.finishedAt,
+        },
+      });
+    } catch (error: any) {
+      logger.error('provisioningStatus failed', { userId: user?.id, error: error?.message });
+      return res.status(500).json({ success: false, msg: 'Could not read provisioning status' });
+    }
+  }
 
   async createWallet(req: Request & Record<string, any>, res: Response) {
     const { user } = req;

@@ -21,10 +21,9 @@ import { Wallet } from '@prisma/client';
 import { createBeneficiary } from './beneficiary.service';
 import virtualAccountService from './virtualAccount.service';
 import { smartWalletsEnabled } from '../smartwallet';
-import {
-    isSmartWalletChain, namespaceFor, allChains as allSmartWalletChains,
-    type ChainKey as SmartWalletChainKey,
-} from '../smartwallet/config/chains';
+// The namespace plan lives in walletProvision.service now, which owns it —
+// chains.ts is imported there. Two places deciding which currencies belong
+// together is how they stop agreeing.
 
 // import connection from '../config/redis.config';
 
@@ -582,7 +581,16 @@ class WalletService
      * that does not expand again. Carries its own exists-check, which is what
      * makes a partial set safe to re-run.
      */
-    private async createOneWallet(
+    /**
+     * Public because the provisioning JOB drives it now.
+     *
+     * It was private while createWallet did the expansion itself. The job
+     * owns the plan today — which currencies, in what order, reporting as it
+     * goes — and this is the single-wallet primitive it calls. Still no
+     * expansion of its own: that separation is what stopped the recursive
+     * cascade when siblings used to go back through createWallet.
+     */
+    async createOneWallet(
         currency: { id: string; ISO: string; chain: string | null; isStablecoin: boolean },
         userId: string,
     ) {
@@ -606,74 +614,7 @@ class WalletService
         return await nativecoinService.createWallet(currency.ISO, userId, currency.id)
     }
 
-    /**
-     * The other currencies sharing this one's Smart Wallet address.
-     *
-     * Driven by `Currency.chain`, which holds the same values as
-     * CHAIN_CONFIG.blockchain — getChainConfigByCurrency() already compares
-     * them directly, so this is the app's own vocabulary rather than a second
-     * mapping that can drift from the first.
-     *
-     * Anything whose chain a Smart Wallet does not serve (BTC, LTC, XRP) is
-     * simply not returned: there is no shared address for it, so it has no
-     * siblings to create.
-     */
-    private async namespaceSiblings(currency: { id: string; chain: string | null }) {
-        if (!currency.chain || !isSmartWalletChain(currency.chain)) return []
 
-        const ns = namespaceFor(currency.chain as SmartWalletChainKey)
-        const chainsInNamespace = allSmartWalletChains()
-            .filter(c => namespaceFor(c.key) === ns)
-            .map(c => c.key as string)
-
-        const rows = await prisma.currency.findMany({
-            where: { chain: { in: chainsInNamespace }, id: { not: currency.id } },
-            select: { id: true, ISO: true, chain: true, isStablecoin: true },
-        })
-        return rows
-    }
-
-    /**
-     * Create the siblings, BEST EFFORT.
-     *
-     * A failure here is logged and does not propagate. The wallet the user
-     * asked for already exists and works, and turning a sibling's failure
-     * into a 500 would be a worse answer than a set that is briefly
-     * incomplete. What an incomplete set costs is a credit DELAY on an
-     * unwatched sibling — recoverable by hand — not a loss.
-     *
-     * Sequential on purpose. Each one subscribes at Tatum, and eighteen
-     * concurrent subscribe calls is a good way to discover a rate limit
-     * during a user-facing request.
-     */
-    private async createSiblings(
-        siblings: Array<{ id: string; ISO: string; chain: string | null; isStablecoin: boolean }>,
-        userId: string,
-    ) {
-        if (!siblings.length) return
-        let made = 0
-        const failed: Array<{ id: string; reason: string }> = []
-
-        for (const sib of siblings) {
-            try {
-                // createOneWallet, not createWallet: see the note at the
-                // call site. It carries its own exists-check, so this is
-                // safe to re-run over a partly-created set.
-                await this.createOneWallet(sib, userId)
-                made += 1
-            } catch (e: any) {
-                failed.push({ id: sib.id, reason: e?.message ?? 'unknown' })
-            }
-        }
-
-        if (failed.length) {
-            logger.warn('Smart Wallet sibling creation incomplete', {
-                userId, made, failed: failed.length, detail: failed.slice(0, 5),
-            })
-        } else {
-            logger.info('Smart Wallet namespace set created', { userId, made })
-        }
-    }
 
     async createWallet(payload:{userId:string, currencyId:string})
     {
@@ -708,34 +649,73 @@ class WalletService
         }
 
         /**
-         * The request is served FIRST, so the caller gets the wallet they
-         * asked for, or its error, before anything else happens.
-         */
-        const result = await this.createOneWallet(currency, userId)
-
-        /**
-         * Then its NAMESPACE siblings.
+         * Everything happens in the QUEUE now.
          *
-         * A Smart Wallet gives one address per CAIP-2 namespace, so every EVM
-         * currency shares a single 0x…, the Tron ones share a T…, and the
-         * Solana ones share one base58 address. Creating a single currency
-         * would hand the user an address that ALREADY works for assets they
-         * hold no wallet row for: a USDT deposit to an address created only
-         * for USDC arrives, matches no subscription, and is credited to
-         * nobody.
+         * This used to create the requested wallet, then loop its namespace
+         * siblings, inside the request. A dozen currencies at three serial
+         * Tatum round trips each — derive from the xpub, connect to the
+         * virtual account, subscribe — plus ~31 seconds of Smart Wallet
+         * provisioning for a user's first, came to 45-60 seconds against a
+         * client that timed out at 60. The same tap succeeded or failed on
+         * network weather, and a failure was a CLIENT abort over work the
+         * server had already begun and would finish: an error shown over
+         * wallets that existed.
          *
-         * createSiblings calls createOneWallet, NOT createWallet. Going back
-         * through this method would make each sibling compute its own
-         * seventeen siblings — a depth-first cascade that terminates only
-         * because of the exists-check above, after eighteen redundant
-         * namespace queries and a call tree nobody can reason about. It was
-         * written that way first.
+         * Queuing makes none of it faster. It is honest about taking time
+         * instead — the response is a job, progress shows on a Live Activity,
+         * and a notification arrives when it is done, so closing the app no
+         * longer looks like cancelling.
+         *
+         * ONE job per user at a time. A second tap while the first runs
+         * returns the SAME job rather than queueing another: two jobs for one
+         * user would race on the provisioning lock, and the loser would
+         * report a failure for work the winner was busy completing.
          */
-        if (smartWalletsEnabled()) {
-            await this.createSiblings(await this.namespaceSiblings(currency), userId)
+        const inFlight = await prisma.walletProvisionJob.findFirst({
+            where: { userId, status: { in: ['QUEUED', 'RUNNING'] } },
+            orderBy: { createdAt: 'desc' },
+        })
+        if (inFlight) {
+            return {
+                status: 'PROVISIONING' as const,
+                jobId: inFlight.id,
+                planned: inFlight.planned,
+                done: inFlight.created + inFlight.skipped,
+                alreadyRunning: true,
+            }
         }
 
-        return result
+        const job = await prisma.walletProvisionJob.create({
+            data: { userId, requestedCurrencyId: currency.id, status: 'QUEUED' },
+        })
+
+        await this.generalQueue.add(
+            'provision-wallets',
+            { jobRecordId: job.id, userId, requestedCurrencyId: currency.id },
+            {
+                /**
+                 * Two attempts. The work is idempotent — createOneWallet
+                 * carries its own exists-check and provisioning sits behind a
+                 * per-user lock — so a retry resumes rather than duplicates.
+                 * But each attempt is up to a minute of Tatum calls, and a
+                 * currency that failed for a real reason fails again. One
+                 * retry covers a transient fault; more only takes longer to
+                 * reach the same answer.
+                 */
+                attempts: 2,
+                backoff: { type: 'exponential', delay: 10000 },
+                removeOnComplete: 100,
+                removeOnFail: 500,
+            },
+        )
+
+        return {
+            status: 'PROVISIONING' as const,
+            jobId: job.id,
+            planned: 0,
+            done: 0,
+            alreadyRunning: false,
+        }
 
         
     }

@@ -27,7 +27,9 @@ import { lockStore } from './store/locks';
 import { prismaPorts } from './store/prisma';
 import { provisioner, tatumWalletApi } from './wallet/provision';
 import { smartWalletAddresses, type SmartWalletAddresses } from './compat/address';
-import { custodian, forClient } from './core/sdk';
+import { sender, tatumSendApi } from './tx/send';
+import { idempotency } from './tx/idempotency';
+import { custodian, forClient, tatumApiKey } from './core/sdk';
 import { env, nodeProcess } from './core/env';
 import { SmartWalletError } from './core/errors';
 
@@ -35,6 +37,11 @@ export interface SmartWalletStack {
     keys: KeyProvider;
     addresses: SmartWalletAddresses;
     provisioner: ReturnType<typeof provisioner>;
+    /**
+     * Signs transfers OUT of a user's Smart Wallet. The sweep needs it, and
+     * so will every withdrawal once those move over.
+     */
+    sender: ReturnType<typeof sender>;
     clients: ReturnType<typeof clientStore>;
     shares: ReturnType<typeof shareStore>;
 }
@@ -124,10 +131,26 @@ export async function smartWalletStack(): Promise<SmartWalletStack> {
             locks,
         });
 
+        const send = sender({
+            api: tatumSendApi(forClient as never),
+            clients,
+            shares,
+            ids: idempotency(ports.idempotency),
+            apiKey: tatumApiKey,
+            /**
+             * Left at its default of true: refuse to sign for a wallet with
+             * no recorded backup. A sweep moving funds out of a wallet whose
+             * shares cannot be rebuilt would be moving them out of something
+             * already unrecoverable, which is the moment to stop rather than
+             * to carry on.
+             */
+        });
+
         return {
             keys,
             clients,
             shares,
+            sender: send,
             provisioner: prov,
             addresses: smartWalletAddresses({ provisioner: prov, clients }),
         };

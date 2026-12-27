@@ -1560,7 +1560,18 @@ model SweepLog {
   amount      String
   stablecoin  String
   chain       String
-  status      String // QUEUED | PROCESSING | SUCCESS | FAILED
+  /// QUEUED | PROCESSING | SUCCESS | FAILED | DEFERRED
+  ///
+  /// DEFERRED means the sweep was REFUSED, not attempted, and the funds are
+  /// safe where they are. The only cause today is a chain Tatum does not
+  /// sponsor: a Tron USDT transfer burns about 6.7 TRX of the sending
+  /// wallet's own balance, and a user's wallet receives USDT holding none.
+  /// Sweeping it needs TRX sent there first, which is a funding decision
+  /// with a per-user cost rather than something a sweep should take on.
+  ///
+  /// It is NOT a failure and should not be retried blindly — retrying
+  /// without funding the wallet produces the same refusal.
+  status      String
   error       String?
   createdAt   DateTime @default(now())
 
@@ -2788,4 +2799,63 @@ model SmartWalletProvisionLock {
   /// forever. A lock older than the staleness window may be taken over —
   /// generously sized, since provisioning was measured at ~31 seconds.
   @@index([acquiredAt])
+}
+
+enum WalletProvisionStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  /// Some wallets were created and some were not. The NORMAL outcome of a
+  /// partial failure, not an error state: a dozen wallets each take three
+  /// Tatum round trips, so one failing is expected, and the eleven that
+  /// worked must not be rolled back to make the record tidy.
+  PARTIAL
+  FAILED
+}
+
+/// One record per wallet-creation request, so a failure has somewhere to live.
+///
+/// Before this, a sibling that failed to create was a logger.warn and nothing
+/// else — "watch for errors" meant grepping logs, per user, after the fact.
+/// This is the thing the app polls, the push reads, and an operator queries.
+model WalletProvisionJob {
+  id     String @id @default(cuid())
+  userId String
+
+  /// The currency the user actually asked for. The rest of its namespace is
+  /// implied, and `planned` records how many that turned out to be.
+  requestedCurrencyId String
+
+  status WalletProvisionStatus @default(QUEUED)
+
+  /// Whether this request had to provision a Smart Wallet before it could
+  /// create anything — true only for a user's first wallet, and the reason
+  /// one request takes ~31 seconds longer than the next.
+  provisioned Boolean @default(false)
+
+  planned   Int @default(0)
+  created   Int @default(0)
+  /// Already existed, so nothing was done. Counted separately from created
+  /// because a retry reporting "12 created" the second time would be a lie.
+  skipped   Int @default(0)
+  failed    Int @default(0)
+
+  /// [{ currencyId, iso, reason }] — what failed and why, so the next step is
+  /// a decision rather than an investigation.
+  failures Json @default("[]")
+
+  /// Set once the terminal notification has gone out. BullMQ retries, and a
+  /// retry must not push a second time.
+  notifiedAt DateTime?
+
+  startedAt  DateTime?
+  finishedAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  /// One ACTIVE job per user is enforced in code rather than here: a unique
+  /// index would also block the second, legitimate request for another
+  /// namespace once the first has finished.
+  @@index([userId, status])
+  @@index([status, createdAt])
 }
