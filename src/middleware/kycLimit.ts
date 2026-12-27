@@ -50,7 +50,7 @@ import prisma from '../config/prisma.client';
 import config from '../config/env.config';
 import logger from '../config/logger';
 import {
-    checkKycLimit, recordUsage, releaseUsage, toUsd, kycRatePerUsd, type KycTier,
+    checkKycLimit, recordUsage, releaseUsage, toUsd, kycRatePerUsdLive, type KycTier,
 } from '../services/kycLimits.service';
 
 /**
@@ -188,7 +188,12 @@ export function requireKycLimit(opts: KycLimitOptions): RequestHandler {
              * rate is missing — deliberately and visibly, per its own note.
              * That NaN is what the guard below is for.
              */
-            const rate = kycRatePerUsd(iso);
+            /**
+             * The LIVE form: a rate Vyre actually quoted, where there is a
+             * recent one, before any table. The middleware is already async,
+             * so there is no reason for it to settle for a static number.
+             */
+            const rate = await kycRatePerUsdLive(iso);
             const amountUsd = toUsd({
                 amount: rawAmount,
                 currencyIso: iso,
