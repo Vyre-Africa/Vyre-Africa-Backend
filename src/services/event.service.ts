@@ -19,7 +19,7 @@ import sweepService from './sweep.service';
 import gaspumpService from './gaspump.service';
 import virtualAccountService from './virtualAccount.service';
 import { currency } from '../globals';
-import { trackKycUsage } from '../services/kycLimits.service';
+import { trackKycUsage, kycRatePerUsd } from '../services/kycLimits.service';
 import { getAccount } from './nuvion.service';
 import { toNuvionCurrencyCode } from './nuvionpayout.service';
 import internalOfframpService from './internalOfframp.service';
@@ -1815,7 +1815,29 @@ class eventService {
         currencyIso: awaiting?.order?.type === 'BUY'
           ? (awaiting?.order?.pair?.quoteCurrency?.ISO ?? 'NGN')   // fiat — needs conversion
           : (awaiting?.order?.pair?.baseCurrency?.ISO ?? 'USDC'),  // crypto — already USD
-        ratePerUsd:  Number(awaiting?.order?.price ?? 1),
+        /**
+         * The order's own price first, then the shared table. NEVER 1.
+         *
+         * `?? 1` was here, and toUsd DIVIDES by this: with the price absent,
+         * a ₦50,000 BUY was recorded as fifty thousand dollars of usage and
+         * the user's monthly cap emptied on that one transfer. The SELL leg
+         * was unaffected only because its currency is a stablecoin, which
+         * toUsd returns untouched.
+         *
+         * kycRatePerUsd returns null for a currency nobody configured, and
+         * null becomes NaN here deliberately: recordUsage throws on NaN and
+         * trackKycUsage logs it, so the usage goes UNRECORDED and visible,
+         * rather than recorded as a number that is wrong by three orders of
+         * magnitude. Under-counting one transfer is recoverable; locking a
+         * legitimate user out for a month is the louder failure.
+         */
+        ratePerUsd:  Number(awaiting?.order?.price)
+          || kycRatePerUsd(
+               awaiting?.order?.type === 'BUY'
+                 ? (awaiting?.order?.pair?.quoteCurrency?.ISO ?? 'NGN')
+                 : (awaiting?.order?.pair?.baseCurrency?.ISO ?? 'USDC'),
+             )
+          || Number.NaN,
         context:     `process_Post_Action_Job | awaitingId=${awaitingId} | type=${awaiting?.order?.type}`,
       });
 
@@ -2599,7 +2621,11 @@ class eventService {
         userId:      awaiting.userId as string,
         amount:      Number(awaiting.amount),
         currencyIso: awaiting.order?.pair?.baseCurrency?.ISO ?? 'USDC',  // ✅ FIXED — crypto, not fiat
-        ratePerUsd:  Number(awaiting.order?.price ?? 1),
+        // The order's price, then the shared table, never 1. See the note at
+        // the process_Post_Action_Job call site for what `?? 1` did here.
+        ratePerUsd:  Number(awaiting.order?.price)
+          || kycRatePerUsd(String(awaiting?.order?.pair?.quoteCurrency?.ISO ?? 'NGN'))
+          || Number.NaN,
         context:     `handleOfframpCompleted | awaitingId=${awaiting.id}`,
       });
   

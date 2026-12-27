@@ -297,6 +297,43 @@ export async function getUsageSummary(userId: string, kycTier: KycTier | number 
 
 const STABLECOINS = ['USD', 'USDC', 'USDT', 'PYUSD'];
 
+/**
+ * Local currency units per USD, for converting a CAP. Never for pricing.
+ *
+ * ⚠️ A rate 10% stale moves a $5,000 monthly cap by $500, which is
+ *    tolerable. The same number in a quote is a mispriced trade, which is
+ *    not. Nothing here may be reused for money.
+ *
+ * It exists because callers reached for `order.price ?? 1`, and a fallback
+ * of 1 is not a rate — toUsd DIVIDES by it, so ₦50,000 becomes fifty
+ * thousand dollars and a tier cap empties on the first transfer. A rate
+ * that is slightly wrong is survivable; one that is out by three orders of
+ * magnitude locks a legitimate user out of their account for a month.
+ *
+ * Override per currency with KYC_RATE_<ISO>, e.g. KYC_RATE_NGN=1620.
+ */
+const FALLBACK_RATES: Record<string, number> = {
+    NGN: 1550,
+    GHS: 15,
+    KES: 129,
+    ZAR: 18,
+};
+
+/**
+ * The rate to use for a currency, or null when there is none.
+ *
+ * NULL, not 1. A caller that cannot price something must refuse it or skip
+ * recording it — never assume parity with the dollar.
+ */
+export function kycRatePerUsd(iso: string): number | null {
+    if (!iso) return null;
+    const key = iso.toUpperCase();
+    if (STABLECOINS.includes(key)) return 1;   // toUsd ignores it for these
+    const fromEnv = Number(process.env[`KYC_RATE_${key}`]);
+    if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+    return FALLBACK_RATES[key] ?? null;
+}
+
 export function toUsd({
   amount,
   currencyIso,

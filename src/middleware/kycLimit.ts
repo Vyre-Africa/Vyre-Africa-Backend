@@ -50,38 +50,14 @@ import prisma from '../config/prisma.client';
 import config from '../config/env.config';
 import logger from '../config/logger';
 import {
-    checkKycLimit, recordUsage, releaseUsage, toUsd, type KycTier,
+    checkKycLimit, recordUsage, releaseUsage, toUsd, kycRatePerUsd, type KycTier,
 } from '../services/kycLimits.service';
 
 /**
- * Local currency units per USD, for converting a cap.
- *
- * ⚠️ This is for LIMITS, never for pricing. A rate 10% stale moves a
- *    $5,000 monthly cap by $500, which is tolerable; the same rate in a
- *    quote would be a mispriced trade, which is not. Nothing here may be
- *    reused for money.
- *
- * It exists because event.service.ts reaches for `order.price ?? 1` and a
- * fallback of 1 is not a rate — it values ₦50,000 at fifty thousand
- * dollars, blowing through any cap on the first transfer. A wrong rate
- * that fails CLOSED is survivable; the shape to avoid is a number that
- * looks plausible and is out by three orders of magnitude.
- *
- * Override per currency with KYC_RATE_<ISO>, e.g. KYC_RATE_NGN=1620.
+ * The rate table lives in kycLimits.service.ts, beside toUsd and the list of
+ * currencies that need no rate at all. One source, so the middleware and
+ * event.service cannot disagree about what a naira is worth.
  */
-const FALLBACK_RATES: Record<string, number> = {
-    NGN: 1550,
-    GHS: 15,
-    KES: 129,
-    ZAR: 18,
-};
-
-function ratePerUsd(iso: string): number | null {
-    const fromEnv = Number(process.env[`KYC_RATE_${iso.toUpperCase()}`]);
-    if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
-    return FALLBACK_RATES[iso.toUpperCase()] ?? null;
-}
-
 export interface KycLimitOptions {
     /** Body field holding the amount. Default 'amount'. */
     amountField?: string;
@@ -212,7 +188,7 @@ export function requireKycLimit(opts: KycLimitOptions): RequestHandler {
              * rate is missing — deliberately and visibly, per its own note.
              * That NaN is what the guard below is for.
              */
-            const rate = ratePerUsd(iso);
+            const rate = kycRatePerUsd(iso);
             const amountUsd = toUsd({
                 amount: rawAmount,
                 currencyIso: iso,
