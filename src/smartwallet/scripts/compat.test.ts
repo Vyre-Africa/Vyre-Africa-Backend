@@ -14,6 +14,7 @@ import {
     groupFor, isServed, onDemandNamespaces, currenciesToCreateFor,
 } from '../compat/currencies';
 import { smartWalletAddresses } from '../compat/address';
+import { smartWalletSweeper, canSweepWithoutGas } from '../compat/sweep';
 import { clientStore, memoryClientPort } from '../store/clients';
 import { envKeyProvider } from '../store/shares';
 import { SmartWalletError } from '../core/errors';
@@ -239,6 +240,79 @@ async function main() {
         await refuses('an empty userId is refused', () => a.forCurrency('', 'USDC_BASE'), 'INVALID_REQUEST');
         await refuses('an unserved currency is refused before anything else',
             () => a.forCurrency('u1', 'BTC'), 'CHAIN_UNSUPPORTED');
+    }
+
+    /* ── sweeping ───────────────────────────────────────────────────── */
+    {
+        const sent: any[] = [];
+        const sweeper = smartWalletSweeper({
+            send: async (r) => { sent.push(r); return { hash: '0xSWEPT' } as never; },
+        });
+
+        const got = await sweeper.sweep({
+            userId: 'u1', chain: 'BASE', token: '0xUSDC', amount: '10',
+            treasury: '0xTREASURY', reference: 'sweep-1',
+        });
+        t('a sponsored chain sweeps without funding', got.swept, true);
+        t('to the treasury', sent[0].to, '0xTREASURY');
+        t('and does not touch sponsorGas, so the default applies',
+          'sponsorGas' in sent[0], false);
+        t('the reference is passed through, not regenerated',
+          sent[0].reference, 'sweep-1');
+    }
+    {
+        /**
+         * The one that protects treasury. Tron is not sponsored, so a sweep
+         * must be REFUSED rather than attempted — attempting it burns the
+         * fee limit and fails, leaving the deposit where it was and the
+         * wallet poorer.
+         */
+        const sent: any[] = [];
+        const sweeper = smartWalletSweeper({
+            send: async (r) => { sent.push(r); return { hash: 'TRONHASH' } as never; },
+        });
+        const got = await sweeper.sweep({
+            userId: 'u1', chain: 'TRON', token: 'TR7NHq', amount: '5',
+            treasury: 'TTREASURY', reference: 'sweep-2',
+        });
+        t('tron is deferred, not swept', got.swept, false);
+        t('and nothing was sent', sent.length, 0);
+        t('with a code the caller can act on', got.deferred?.code, 'GAS_NOT_SPONSORED');
+        t('and a reason naming the native token',
+          got.deferred?.reason.includes('TRX'), true);
+    }
+    {
+        // Once funded, the same sweep goes out with sponsorship OFF.
+        const sent: any[] = [];
+        const sweeper = smartWalletSweeper({
+            send: async (r) => { sent.push(r); return { hash: 'TRONHASH' } as never; },
+        });
+        const got = await sweeper.sweep({
+            userId: 'u1', chain: 'TRON', token: 'TR7NHq', amount: '5',
+            treasury: 'TTREASURY', reference: 'sweep-2', gasFunded: true,
+        });
+        t('a funded tron wallet sweeps', got.swept, true);
+        t('with sponsorGas explicitly false', sent[0].sponsorGas, false);
+        t('because asking Tatum to sponsor Tron fails after we have paid',
+          sent.length, 1);
+    }
+    {
+        const sweeper = smartWalletSweeper({ send: async () => ({ hash: 'x' } as never) });
+        await refuses('a missing treasury refuses rather than guessing',
+            () => sweeper.sweep({
+                userId: 'u1', chain: 'BASE', token: 'NATIVE', amount: '1',
+                treasury: '', reference: 'sweep-3',
+            }), 'No treasury address');
+        await refuses('an unserved chain is refused',
+            () => sweeper.sweep({
+                userId: 'u1', chain: 'BTC', token: 'NATIVE', amount: '1',
+                treasury: 'bc1q', reference: 'sweep-4',
+            }), 'CHAIN_UNSUPPORTED');
+    }
+    {
+        t('sponsorship comes from the chain table, not a list here',
+          [canSweepWithoutGas('BASE'), canSweepWithoutGas('SOLANA'), canSweepWithoutGas('TRON')],
+          [true, true, false]);
     }
 
     console.log(`\n${pass} passed, ${fail} failed`);

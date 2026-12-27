@@ -46,6 +46,15 @@ export interface SweepRequest {
     treasury: string;
     /** Ours. The sender keys idempotency on it; a retry must reuse it. */
     reference: string;
+    /**
+     * Set once the wallet has been given native coin to pay its own fee.
+     *
+     * Only meaningful on an unsponsored chain. Without it the sweep is
+     * refused for want of gas; with it the send goes out with sponsorship
+     * explicitly OFF, because asking Tatum to sponsor a chain it does not
+     * sponsor is how a send fails after the treasury has already paid.
+     */
+    gasFunded?: boolean;
 }
 
 export interface SweepOutcome {
@@ -59,6 +68,7 @@ export interface SweepDeps {
     send(req: {
         userId: string; chain: ChainKey; to: string;
         token: 'NATIVE' | string; amount: string; reference: string;
+        sponsorGas?: boolean;
     }): Promise<SendResult>;
 }
 
@@ -100,7 +110,7 @@ export function smartWalletSweeper(deps: SweepDeps) {
                     { chain, userId: req.userId });
             }
 
-            if (!canSweepWithoutGas(chain)) {
+            if (!canSweepWithoutGas(chain) && !req.gasFunded) {
                 /**
                  * Deferred, not failed.
                  *
@@ -138,6 +148,14 @@ export function smartWalletSweeper(deps: SweepDeps) {
                  * would defeat that on every retry.
                  */
                 reference: req.reference,
+                /**
+                 * Explicitly false on an unsponsored chain that we have just
+                 * funded. Omitting it means "sponsored where the chain
+                 * qualifies", and Tron does not — so the send would ask for
+                 * something unavailable with the wallet's TRX sitting there
+                 * unused.
+                 */
+                ...(req.gasFunded ? { sponsorGas: false } : {}),
             });
 
             return { swept: true, result };
