@@ -342,6 +342,35 @@ async function main() {
         return;
     }
 
+    /**
+     * bankDetails.walletId is `String @unique` — REQUIRED — beside a
+     * `wallet Wallet?` relation marked optional. An inconsistent pair, and
+     * because the scalar is required Prisma does not expose it in `data` at
+     * all: `{ walletId: null }` is rejected as an unknown argument, not as a
+     * null violation.
+     *
+     * So a bankDetails row CANNOT be unlinked. The only options are deleting
+     * it — which loses a customer's account number, name and bank — or
+     * repointing it at another wallet, which this script has no basis to
+     * choose. It refuses and says so, rather than discovering it mid-way
+     * through a transaction as it did the first time.
+     */
+    if (bankN > 0 && !has('delete-bank-details')) {
+        console.log(`  ✗ ${bankN} bankDetails row(s) point at wallets in scope, and they`);
+        console.log('    CANNOT be unlinked: bankDetails.walletId is required, so Prisma');
+        console.log('    will not accept null for it.');
+        console.log();
+        console.log('    The choices are to delete those rows — losing the account number,');
+        console.log('    name and bank for that customer — or to repoint them at a wallet');
+        console.log('    that survives. This script will not pick for you.');
+        console.log();
+        console.log('    Pass --delete-bank-details to delete them, or repoint them first.');
+        console.log(RULE);
+        await prisma.$disconnect();
+        nodeProcess.exit(1);
+        return;
+    }
+
     if (reallyFunded.length && !has('force-funded')) {
         console.log('  ✗ Refusing: wallets in scope still hold balances, listed above.');
         console.log('    Those rows are a record of money. Drain them, or pass');
@@ -363,25 +392,61 @@ async function main() {
      * fails on the foreign key, and SweepLog.walletId is NOT nullable, so
      * those rows must go rather than be unlinked.
      */
-    const result = await prisma.$transaction(async (tx: unknown) => {
+    let result: Record<string, number>;
+    try {
+    result = await prisma.$transaction(async (tx: unknown) => {
         const t = tx as Db;
         const done: Record<string, number> = {};
 
-        // Unlink what is kept, first: a kept row pointing at a deleted
-        // wallet would fail the same foreign key as anything else.
-        done['bankDetails(unlinked)'] =
-            (await t.bankDetails.updateMany({ where: inScope, data: { walletId: null } })).count;
-        done['pair.base(unlinked)'] =
-            (await t.pair.updateMany({ where: { baseWalletId: { in: walletIds } }, data: { baseWalletId: null } })).count;
-        done['pair.quote(unlinked)'] =
-            (await t.pair.updateMany({ where: { quoteWalletId: { in: walletIds } }, data: { quoteWalletId: null } })).count;
+        /**
+         * Every statement is guarded on the count the report already took.
+         *
+         * Prisma validates an operation whether or not it matches a row, so
+         * the first run died inside the transaction on a bankDetails update
+         * that the report had already measured as affecting ZERO rows. A
+         * no-op that can still fail is worth not issuing.
+         */
+        if (bankN > 0) {
+            // Only reachable with --delete-bank-details; see the refusal above.
+            done['bankDetails(DELETED)'] =
+                (await t.bankDetails.deleteMany({ where: inScope })).count;
+        }
+        if (pairBase > 0) {
+            done['pair.base(unlinked)'] =
+                (await t.pair.updateMany({ where: { baseWalletId: { in: walletIds } }, data: { baseWalletId: null } })).count;
+        }
+        if (pairQuote > 0) {
+            done['pair.quote(unlinked)'] =
+                (await t.pair.updateMany({ where: { quoteWalletId: { in: walletIds } }, data: { quoteWalletId: null } })).count;
+        }
 
         for (const [table] of DELETE_TABLES) {
+            if (counts[table] === 0) continue;
             done[table] = (await t[table].deleteMany({ where: inScope })).count;
         }
         done['wallet'] = (await t.wallet.deleteMany({ where: scope })).count;
         return done;
     });
+    } catch (err) {
+        /**
+         * The first run surfaced this as an UNHANDLED REJECTION — a wall of
+         * Prisma internals with no statement of what it meant. What it meant
+         * was: the transaction rolled back and NOTHING was deleted, which is
+         * the one thing a reader needs to know and the only thing the output
+         * did not say.
+         */
+        console.log();
+        console.log('  ✗ THE TRANSACTION FAILED AND ROLLED BACK.');
+        console.log('    Nothing was deleted. Every row is still there.');
+        console.log();
+        console.log(`    ${(err as Error).message.split('\n').slice(0, 6).join('\n    ')}`);
+        console.log();
+        console.log('    The archive from this run is still valid; re-running is safe.');
+        console.log(RULE);
+        await prisma.$disconnect();
+        nodeProcess.exit(1);
+        return;
+    }
 
     for (const [k, v] of Object.entries(result)) {
         console.log(`    ${String(v).padStart(7)}  ${k}`);
