@@ -342,6 +342,21 @@ router.get('/pin/transaction/check',
 // router.post('/sendOTP', userController.sendVerification);
 
 // Wallet
+/**
+ * Where the last wallet-creation request got to.
+ *
+ * Creation is queued, so the POST above returns a job id rather than a
+ * wallet. readLimiter, not transferLimiter: this is polled while a job runs
+ * and moves nothing.
+ */
+router.get(
+  '/wallet/provisioning',
+  requireAuthWithCORS(),
+  authMiddleware,
+  readLimiter,
+  walletController.provisioningStatus
+);
+
 router.post(
   '/wallet/create/:currencyId',
   requireAuthWithCORS(),
