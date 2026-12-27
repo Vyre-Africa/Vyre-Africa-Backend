@@ -43,6 +43,7 @@ const has = (f: string) => argv.includes(`--${f}`);
 const EXECUTE = has('execute');
 const DUMP = has('dump');
 const INCLUDE_ADMIN = has('include-admin');
+const INCLUDE_FIAT = has('include-fiat');
 const RULE = '─'.repeat(72);
 
 async function main() {
@@ -78,13 +79,30 @@ async function main() {
         return;
     }
 
-    const scope = INCLUDE_ADMIN ? {} : { userId: { not: adminId } };
+    /**
+     * FIAT WALLETS ARE NOT IN THIS MIGRATION.
+     *
+     * The first report found ~45,900 NGN spread across six wallets. Those
+     * are customer money. They have no deposit address, no subscription and
+     * no blockchain anything — nothing about replacing HD addresses with
+     * Smart Wallet addresses touches them, and draining crypto did not drain
+     * them either, because there was nothing to drain FROM.
+     *
+     * Deleting them would destroy balances the migration has no reason to
+     * touch, so they are excluded unless somebody says otherwise out loud.
+     */
+    const cryptoOnly = INCLUDE_FIAT ? {} : { currency: { type: 'CRYPTO' as const } };
+    const scope = {
+        ...(INCLUDE_ADMIN ? {} : { userId: { not: adminId } }),
+        ...cryptoOnly,
+    };
     const walletIds = (await prisma.wallet.findMany({
         where: scope, select: { id: true },
     }) as Array<{ id: string }>).map((w) => w.id);
 
     console.log(`  wallets in scope       ${walletIds.length}`);
     console.log(`  admin wallets          ${INCLUDE_ADMIN ? 'INCLUDED ⚠️' : 'excluded (treasury stays on HD)'}`);
+    console.log(`  fiat wallets           ${INCLUDE_FIAT ? 'INCLUDED ⚠️  customer NGN balances' : 'excluded (not part of this migration)'}`);
     console.log();
 
     if (INCLUDE_ADMIN) {
@@ -159,6 +177,27 @@ async function main() {
         }
         if (reallyFunded.length > 15) console.log(`      … and ${reallyFunded.length - 15} more`);
         console.log();
+
+        /**
+         * availableBalance should never exceed accountBalance, and neither
+         * should be negative. Rows like that were found on the first run.
+         * Whatever they mean, deleting them removes the only evidence of it.
+         */
+        const incoherent = reallyFunded.filter((w) =>
+            Number(w.accountBalance) < 0 || Number(w.availableBalance) > Number(w.accountBalance));
+        if (incoherent.length) {
+            console.log(`  ⚠️  ${incoherent.length} WALLET(S) HAVE INCOHERENT BALANCES:`);
+            for (const w of incoherent) {
+                const c = w.currency as { ISO: string; chain: string | null };
+                console.log(`      acct=${String(w.accountBalance).padStart(12)} avail=${String(w.availableBalance).padStart(12)}` +
+                            `  ${c.ISO}/${c.chain ?? '-'}  user=${w.userId}`);
+            }
+            console.log('      A negative account balance, or an available balance above the');
+            console.log('      account balance, is not a drained wallet — it is an accounting');
+            console.log('      state nobody has explained yet. Deleting these removes the');
+            console.log('      only record of how it happened.');
+            console.log();
+        }
     } else {
         console.log('  ✓ every wallet in scope has a zero balance');
         console.log();
@@ -233,12 +272,26 @@ async function main() {
         console.log();
     }
 
+    /**
+     * AwaitingStatus is an ENUM: PENDING | CONFIRMED | PROCESSING |
+     * CONFIRMING | SUCCESS | REFUNDED | FAILED | EXPIRED.
+     *
+     * The first version guessed lowercase variants too and wrapped the query
+     * in `.catch(() => 0)`. Prisma rejected the value, the catch swallowed
+     * it, and the report printed "0 pending order(s)" — which read as a
+     * measurement and was a failure. It said that directly above a deletion
+     * prompt.
+     *
+     * No catch now. If this cannot be counted, the run stops, because an
+     * uncounted in-flight order is the thing the check exists to find.
+     */
+    const IN_FLIGHT = ['PENDING', 'PROCESSING', 'CONFIRMING', 'CONFIRMED'] as const;
     const pendingAwaiting = await prisma.awaiting.count({
-        where: { ...inScope, status: { in: ['PENDING', 'pending', 'PROCESSING', 'processing'] } },
-    }).catch(() => 0);
+        where: { ...inScope, status: { in: IN_FLIGHT as unknown as string[] } },
+    });
     const activeBlocks = await prisma.block.count({
         where: { ...inScope, active: true },
-    }).catch(() => 0);
+    });
     if (pendingAwaiting || activeBlocks) {
         console.log(`  ⚠️  IN-FLIGHT STATE: ${pendingAwaiting} pending order(s), ${activeBlocks} active hold(s).`);
         console.log('      Deleting these abandons work that has not settled. Let them');
