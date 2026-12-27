@@ -206,6 +206,46 @@ export async function recordUsage({
   });
 }
 
+// ─── Give back a reservation ──────────────────────────────────────────────────
+//
+// recordUsage() refuses a negative amount, deliberately and rightly — a
+// negative increment is how a counter gets quietly destroyed. So releasing a
+// reservation needs its own door rather than a sign flip.
+//
+// This exists because the limit is now claimed BEFORE the money moves, not
+// recorded after. Claiming first is what makes the cap real: two concurrent
+// withdrawals that each pass a read-then-write check will both pass it, and
+// the user spends twice their remaining allowance. Claiming first also means
+// a request that then FAILS has taken allowance it never used, and this
+// hands it back.
+//
+// Clamped at zero. A release larger than what is recorded would push the
+// counter negative, and a negative counter reads as "plenty of room left"
+// for the rest of the month — the exact failure the guards above exist to
+// prevent.
+export async function releaseUsage({
+  userId,
+  amountUsd,
+}: {
+  userId: string;
+  amountUsd: number;
+}): Promise<void> {
+  if (!Number.isFinite(amountUsd) || amountUsd <= 0) return;
+
+  const { periodStart } = getCurrentPeriod();
+  const row = await prisma.kycUsage.findUnique({
+    where: { userId_periodStart: { userId, periodStart } },
+    select: { volumeUsd: true },
+  });
+  if (!row) return;
+
+  const next = Math.max(0, Number(row.volumeUsd) - amountUsd);
+  await prisma.kycUsage.update({
+    where: { userId_periodStart: { userId, periodStart } },
+    data: { volumeUsd: next },
+  });
+}
+
 // ─── Get current month usage ───────────────────────────────────────────────────
 
 export async function getMonthlyUsage(userId: string): Promise<number> {

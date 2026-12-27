@@ -27,6 +27,13 @@ import eventController from '../controllers/event.controller';
 import PinValidators from '../validators/pin.validator';
 import pinController from '../controllers/pin.controller';
 import { requireTransactionPin } from '../middleware/transactionPin';
+/**
+ * The KYC monthly cap. checkKycLimit lived only in order.controller and
+ * anon.service, trackKycUsage only in event.service, so none of the direct
+ * money-out routes were capped OR counted.
+ */
+import { requireKycLimit } from '../middleware/kycLimit';
+import prisma from '../config/prisma.client';
 import { requireAuthWithCORS } from '../middleware/cors-helper';
 import otcValidator from '../validators/otc.validator';
 import otcController from '../controllers/otc.controller';
@@ -375,6 +382,7 @@ router.post(
   walletValidator.initVyreTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'vyre_transfer' }),
   walletController.init_VyreTransfer
 )
 
@@ -385,6 +393,7 @@ router.post(
   walletValidator.initBlockchainTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'blockchain_transfer' }),
   walletController.init_BlockchainTransfer
 )
 
@@ -395,6 +404,7 @@ router.post(
   walletValidator.initBankTransfer(),
   middleware.handleValidationError,
   requireTransactionPin,
+  requireKycLimit({ context: 'bank_transfer' }),
   walletController.init_BankTransfer
 )
 
@@ -969,6 +979,31 @@ router.post(
   authMiddleware,
   requireTransactionPin,
   transferLimiter,
+  /**
+   * The cap, priced from the QUOTE rather than the body.
+   *
+   * ConfirmRequest carries a quoteId and no amount, so there is nothing in
+   * the body to cap. PayoutQuote.totalDebitUsd is the figure that leaves
+   * the user — already in dollars, already including the Vyre and network
+   * fees — which is the right number to count against a monthly limit.
+   *
+   * The quote is NOT filtered by userId here on purpose: confirm() already
+   * has to establish that the quote belongs to the caller, and duplicating
+   * that check in a limiter would be a second place for it to drift. This
+   * only prices it.
+   */
+  requireKycLimit({
+    context: 'payout_confirm',
+    resolveUsd: async (req) => {
+      const quoteId = req.body?.quoteId;
+      if (typeof quoteId !== 'string' || !quoteId) return null;
+      const quote = await prisma.payoutQuote.findUnique({
+        where: { id: quoteId },
+        select: { totalDebitUsd: true },
+      });
+      return quote ? Number(quote.totalDebitUsd) : null;
+    },
+  }),
   validateBody(ConfirmRequest),
   payoutController.confirm
 );
