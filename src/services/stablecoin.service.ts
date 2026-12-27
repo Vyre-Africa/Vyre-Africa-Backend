@@ -20,6 +20,7 @@ import virtualAccountService from './virtualAccount.service';
 import { CHAIN_CONFIG, getChainConfigByCurrency, getChainKey} from '../config/blockchain.config';
 import chaingatewayService from './chaingateway.service';
 import moralisService from './moralis.service';
+import { smartWalletStack, smartWalletsEnabled } from '../smartwallet';
 
 
 
@@ -284,7 +285,12 @@ class stableCoinService
             });
 
             // ── 4. Generate deposit address ──────────────────────────
-            let gasPumpAddress: string | undefined;
+            //
+            // Renamed from `gasPumpAddress`: it now holds an address from
+            // EITHER the Smart Wallet or the gas pump, and a variable named
+            // after one source while carrying the other is how a later reader
+            // concludes the wrong thing about where a key lives.
+            let suppliedAddress: string | undefined;
 
             // The admin's own wallet must NEVER be a gas-pump address — it's
             // the custodial OWNER that gas-pump addresses are derived FROM.
@@ -294,21 +300,57 @@ class stableCoinService
             // to ever create the first admin wallet on a gas-pump chain). The
             // admin always falls through to a plain HD-derived address below,
             // same as any wallet on a non-gas-pump chain.
-            if (gaspumpService.isGasPumpChain(chain) && !isAdminWallet) {
+            //
+            // The same exclusion is applied to Smart Wallets, for a DIFFERENT
+            // reason. There is no deadlock — a Smart Wallet needs no owner
+            // address to derive from — but the admin wallet is the TREASURY
+            // that user deposits are swept into, and moving it to 2-of-2 MPC
+            // is a custody decision about pooled funds, not a side effect of
+            // changing where user addresses come from. It stays on HD until
+            // that is decided on its own terms.
+            if (smartWalletsEnabled() && !isAdminWallet) {
+                const stack = await smartWalletStack();
+                /**
+                 * Provisions the user's wallet on first use (~31s, measured)
+                 * and returns the address for this currency's namespace. Every
+                 * EVM currency shares one address, so the eighteenth call is
+                 * a cache read.
+                 *
+                 * Throws rather than falling back. A failure here must not
+                 * quietly create an HD address: the wallet row would then
+                 * hold an address whose key lives somewhere this user's other
+                 * wallets do not, and nothing downstream would ever notice.
+                 */
+                /**
+                 * chainKey, NOT currencyId.
+                 *
+                 * currencyId here is the Currency table's row id; the compat
+                 * layer is keyed by CHAIN_CONFIG ('USDC_BASE'). chainKey is
+                 * computed above by getChainKey() and is exactly that. Both
+                 * are strings, so passing the wrong one type-checks and fails
+                 * at runtime on the first call.
+                 */
+                const sw = await stack.addresses.forCurrency(userId, chainKey);
+                suppliedAddress = sw.address;
+                if (sw.provisioned) {
+                    console.log(`smart wallet provisioned for ${userId}`);
+                }
+            } else if (gaspumpService.isGasPumpChain(chain) && !isAdminWallet) {
                 const result = await gaspumpService.generateAddress(
                     wallet.id,
                     chain,
                     currencyId
                 );
-                gasPumpAddress = result?.address;
+                suppliedAddress = result?.address;
             }
 
             // Connect address to virtual account
-            // If gas pump address exists pass it directly, otherwise generate from Tatum
+            // When an address is supplied it is CONNECTED; otherwise Tatum
+            // derives one. Undefined for non-gas-pump chains and for admin.
             const { address: depositAddress } = await virtualAccountService.generateAndConnectAddress(
                 account.id,
                 chainKey,
-                gasPumpAddress  // undefined for non-gas-pump chains AND for admin — generates from Tatum
+                suppliedAddress
             );
 
             console.log(`address connected and generated ${depositAddress}`)

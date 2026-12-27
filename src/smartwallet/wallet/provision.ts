@@ -19,6 +19,7 @@ import { SmartWalletError, wrap } from '../core/errors';
 import type { Curve } from '../config/chains';
 import type { ProvisioningStatus, ProvisionState, WalletRef } from '../core/types';
 import type { ClientStore } from '../store/clients';
+import type { LockStore } from '../store/locks';
 import type { ShareStore } from '../store/shares';
 
 /** One share per curve, exactly as `CurveShares` declares them. */
@@ -93,6 +94,15 @@ export function provisioner(deps: {
      * because sponsorship is the point of the migration.
      */
     accountAbstracted?: boolean;
+    /**
+     * Serialises provisioning per user.
+     *
+     * Optional so existing callers and the pure tests keep working, but a
+     * production wiring MUST pass one. Without it two concurrent calls for
+     * the same user both reach createClient, and the second client at Tatum
+     * can never be recorded, adopted or deleted. See store/locks.ts.
+     */
+    locks?: LockStore;
 }): Provisioner {
     const { api, clients, shares } = deps;
     const accountAbstracted = deps.accountAbstracted ?? true;
@@ -279,7 +289,15 @@ export function provisioner(deps: {
                     isAccountAbstracted: existing.isAccountAbstracted,
                 };
             }
-            return run(userId);
+            /**
+             * The READY check above is a fast path, not the guard: it reads
+             * without locking, so two callers can both see "not ready".
+             * Everything that WRITES happens inside the lock, and run()
+             * re-reads there, so the loser of the race finds the work done
+             * rather than redoing it.
+             */
+            if (!deps.locks) return run(userId);
+            return deps.locks.withLock(userId, () => run(userId));
         },
 
         async status(userId) {

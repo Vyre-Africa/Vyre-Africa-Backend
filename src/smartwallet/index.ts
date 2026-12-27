@@ -1,0 +1,131 @@
+/**
+ * The one place the Smart Wallet stack is assembled.
+ *
+ * provision-probe, health-probe and send-probe each wire this themselves —
+ * three copies of the same five lines, and the service layer was about to
+ * become a fourth. Four is where a key provider gets constructed slightly
+ * differently in one of them and nobody notices until a share will not
+ * decrypt on one host.
+ *
+ * ── lazy, cached, and never at import time ───────────────────────────
+ *
+ * Nothing here runs when the module is imported. The key provider reaches
+ * Cloud KMS, the SDK loader reaches the filesystem, and both would run on
+ * every `npm run` of anything that transitively imports a service. They run
+ * on first use and the result is cached.
+ *
+ * A FAILED build is deliberately not cached. A KMS permission that was
+ * missing at boot and granted a minute later should start working without a
+ * restart; caching the rejection would mean a deploy that looked broken
+ * forever for a reason already fixed.
+ */
+
+import { keyProviderFromEnv } from './store/kms';
+import { envKeyProvider, shareStore, type KeyProvider } from './store/shares';
+import { clientStore } from './store/clients';
+import { lockStore } from './store/locks';
+import { prismaPorts } from './store/prisma';
+import { provisioner, tatumWalletApi } from './wallet/provision';
+import { smartWalletAddresses, type SmartWalletAddresses } from './compat/address';
+import { custodian, forClient } from './core/sdk';
+import { env, nodeProcess } from './core/env';
+import { SmartWalletError } from './core/errors';
+
+export interface SmartWalletStack {
+    keys: KeyProvider;
+    addresses: SmartWalletAddresses;
+    provisioner: ReturnType<typeof provisioner>;
+    clients: ReturnType<typeof clientStore>;
+    shares: ReturnType<typeof shareStore>;
+}
+
+let cached: Promise<SmartWalletStack> | null = null;
+
+/**
+ * Whether the Smart Wallet path is switched on.
+ *
+ * Off by default. The switch replaces where EVERY new deposit address comes
+ * from, so it should be turned on deliberately, on one host, and turned off
+ * again the moment something looks wrong — not arrive with a deploy.
+ *
+ * Reading it per call rather than once at import is on purpose: a flag
+ * frozen at module load cannot be turned off without a restart, and the
+ * whole point of a kill switch is that it works when you are in a hurry.
+ */
+export function smartWalletsEnabled(): boolean {
+    const raw = (env('SMARTWALLET_ENABLED') ?? '').trim().toLowerCase();
+    // Not Boolean(raw): Boolean('0') and Boolean('false') are both true, and
+    // that exact mistake once marked forty unfunded gas allowances as
+    // configured. An explicit allow-list instead.
+    return raw === 'true' || raw === '1' || raw === 'yes';
+}
+
+export async function smartWalletStack(): Promise<SmartWalletStack> {
+    if (cached) return cached;
+
+    cached = (async (): Promise<SmartWalletStack> => {
+        if (!env('DATABASE_URL')) {
+            throw new SmartWalletError('INVALID_REQUEST',
+                'DATABASE_URL is not set, so the share and client stores cannot be reached.',
+                { step: 'bootstrap' });
+        }
+
+        /**
+         * The app's own Prisma client, imported dynamically.
+         *
+         * Not `new PrismaClient()`: Prisma 7 refuses one without a driver
+         * adapter, and a second client would open a second pool and bypass
+         * the configured one. Dynamic so importing this module does not drag
+         * a database connection into every script that touches it.
+         */
+        const prismaMod = (await import('../config/prisma.client')) as unknown as { default: unknown };
+        const ports = prismaPorts(prismaMod.default as never);
+
+        /**
+         * KMS first, falling back to SMARTWALLET_KEYS only if it is set.
+         *
+         * keyProviderFromEnv does the choosing; it is given envKeyProvider as
+         * the fallback. On the live account SMARTWALLET_KEYS is deliberately
+         * UNSET, so this is KMS-only and a missing KMS grant is a hard
+         * failure rather than a silent downgrade to a weaker key source.
+         */
+        const keys = await keyProviderFromEnv({ envProvider: () => envKeyProvider() });
+
+        const clients = clientStore(ports.clients, keys);
+        const shares = shareStore(ports.shares, keys);
+        const locks = lockStore({
+            port: ports.locks,
+            // Names the holder in a contention error, so a stuck lock can be
+            // traced to a host rather than guessed at.
+            holder: `${env('HOSTNAME') ?? 'host'}:${nodeProcess.pid ?? 0}`,
+        });
+
+        const prov = provisioner({
+            // tatumWalletApi needs BOTH: createClient is a custodian call,
+            // everything after it is authenticated as the client itself.
+            api: tatumWalletApi({ custodian, forClient } as never),
+            clients,
+            shares,
+            locks,
+        });
+
+        return {
+            keys,
+            clients,
+            shares,
+            provisioner: prov,
+            addresses: smartWalletAddresses({ provisioner: prov, clients }),
+        };
+    })().catch((err) => {
+        // Do not cache a failure: see the header.
+        cached = null;
+        throw err;
+    });
+
+    return cached;
+}
+
+/** For tests and probes that need a clean slate. */
+export function resetSmartWalletStack(): void {
+    cached = null;
+}

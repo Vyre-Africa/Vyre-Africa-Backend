@@ -65,6 +65,17 @@ export type SmartWalletErrorCode =
     | 'DUPLICATE_REFERENCE'
 
     /** Malformed request, wrong curve's share, unknown chain value. Ours. */
+    /**
+     * Another process holds this user's provisioning lock.
+     *
+     * NOT a failure to provision, and emphatically not a reason to carry on
+     * without the lock: createClient at Tatum cannot be undone, so a second
+     * caller proceeding would strand a client permanently. The right
+     * response is to wait and re-read, by which point the other process has
+     * very likely finished the work.
+     */
+    | 'PROVISION_IN_PROGRESS'
+
     | 'INVALID_REQUEST';
 
 export class SmartWalletError extends Error {
@@ -95,6 +106,8 @@ export class SmartWalletError extends Error {
 const RETRYABLE: ReadonlySet<SmartWalletErrorCode> = new Set<SmartWalletErrorCode>([
     'PROVIDER_UNAVAILABLE',
     'PROVIDER_RATE_LIMIT',
+    // Contention, not failure. The retry usually finds the work already done.
+    'PROVISION_IN_PROGRESS',
 ]);
 
 export function isRetryable(code: SmartWalletErrorCode): boolean {
@@ -310,5 +323,6 @@ export const CUSTOMER_MESSAGE: Readonly<Record<SmartWalletErrorCode, string>> = 
     PROVIDER_UNAVAILABLE: 'This network is temporarily unavailable. Nothing has been taken from your balance — please try again shortly.',
     PROVIDER_RATE_LIMIT: 'Too many requests just now. Please try again in a moment.',
     DUPLICATE_REFERENCE: 'This transfer is already being processed.',
+    PROVISION_IN_PROGRESS: 'This wallet is still being set up. Please try again in a moment.',
     INVALID_REQUEST: 'This transfer could not be processed. Nothing has been taken from your balance.',
 };
