@@ -21,6 +21,7 @@ import { CHAIN_CONFIG, getChainConfigByCurrency, getChainKey} from '../config/bl
 import chaingatewayService from './chaingateway.service';
 import moralisService from './moralis.service';
 import { smartWalletStack, smartWalletsEnabled } from '../smartwallet';
+import { requireTreasuryWallet } from './treasury';
 
 
 
@@ -488,20 +489,14 @@ class stableCoinService
             // Handle admin vs user transfers
             if (config.Admin_Id !== userId) {
                 // Transfer to admin first
-                const adminWallet = await prisma.wallet.findFirst({
-                    where: {
-                        userId: config.Admin_Id,
-                        currencyId: userWallet.currencyId
-                    },
-                    select: {
-                        id: true,
-                        derivationKey: true
-                    }
-                });
-
-                if (!adminWallet) {
-                    throw new Error('Admin wallet not found');
-                }
+                /**
+                 * The withdrawal sends FROM here, so only the id is needed —
+                 * needsAddress stays false. It threw a bare "Admin wallet not
+                 * found" before, with no currency and nothing to act on, and
+                 * after the purge that is the first thing a fresh deployment
+                 * hits.
+                 */
+                const adminWallet = await requireTreasuryWallet(userWallet.currencyId as string);
 
                 // Internal transfer to admin (convert to number if service requires it)
                 await this.offchainTransfer({

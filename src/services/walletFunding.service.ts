@@ -1,4 +1,5 @@
 
+import { requireTreasuryWallet } from './treasury';
 import prisma from '../config/prisma.client';
 import config from '../config/env.config';
 import liquidityRampService from './liquidityRamp.service'; // adjust path to match wherever this actually lives
@@ -33,12 +34,8 @@ class WalletFundingService {
         // Same admin-wallet resolution as the existing P2P onramp flow —
         // Quidax always delivers to Vyre's pooled admin wallet, never to
         // the user's own address.
-        const adminWallet = await prisma.wallet.findFirst({
-            where: { userId: config.Admin_Id, currencyId },
-        });
-        if (!adminWallet?.depositAddress) {
-            throw new Error(`Admin wallet not found or missing deposit address for ${currency.ISO} on ${currency.chain}`);
-        }
+        // Quidax delivers to the pooled treasury, so an address is required.
+        const adminWallet = await requireTreasuryWallet(currencyId, { needsAddress: true });
 
         const network = liquidityRampService.getNetwork(currency.chain);
 
