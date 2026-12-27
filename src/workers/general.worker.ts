@@ -6,6 +6,7 @@ import config from '../config/env.config';
 import walletService from '../services/wallet.service';
 // import connection from '../config/redis.config';
 import eventService from '../services/event.service';
+import { runWalletProvision } from '../services/walletProvision.service';
 import orderService from '../services/order.service';
 import connection from '../config/redis.config';
 import anonService from '../services/anon.service';
@@ -102,6 +103,17 @@ export function startGeneralWorker() {
                         return await eventService.handleQorepayEvent(job.data);
                     case 'Tatum_Event':
                         return await eventService.handleTatumEvent(job.data);
+
+                    /**
+                     * Wallet creation, which stopped being a request.
+                     *
+                     * A dozen currencies at three serial Tatum calls each,
+                     * plus Smart Wallet provisioning on a user's first, ran
+                     * 45-60 seconds against a 60-second client timeout. It
+                     * lives here now; the route returns a job id.
+                     */
+                    case 'provision-wallets':
+                        return await runWalletProvision(job.data);
 
                     case 'cleanup-trade-wallets':
                         return await walletpoolService.cleanupTradeWallets(job.data.awaitingId);

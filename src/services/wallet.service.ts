@@ -20,6 +20,10 @@ import { DecimalUtil } from './decimal.util';
 import { Wallet } from '@prisma/client';
 import { createBeneficiary } from './beneficiary.service';
 import virtualAccountService from './virtualAccount.service';
+import { smartWalletsEnabled } from '../smartwallet';
+// The namespace plan lives in walletProvision.service now, which owns it —
+// chains.ts is imported there. Two places deciding which currencies belong
+// together is how they stop agreeing.
 
 // import connection from '../config/redis.config';
 
@@ -570,6 +574,48 @@ class WalletService
     }
 
 
+    /**
+     * Create exactly ONE wallet, with no namespace expansion.
+     *
+     * Extracted from createWallet so sibling creation has somewhere to go
+     * that does not expand again. Carries its own exists-check, which is what
+     * makes a partial set safe to re-run.
+     */
+    /**
+     * Public because the provisioning JOB drives it now.
+     *
+     * It was private while createWallet did the expansion itself. The job
+     * owns the plan today — which currencies, in what order, reporting as it
+     * goes — and this is the single-wallet primitive it calls. Still no
+     * expansion of its own: that separation is what stopped the recursive
+     * cascade when siblings used to go back through createWallet.
+     */
+    async createOneWallet(
+        currency: { id: string; ISO: string; chain: string | null; isStablecoin: boolean },
+        userId: string,
+    ) {
+        const existing = await prisma.wallet.findFirst({
+            where: { userId, currencyId: currency.id },
+        })
+        if (existing) return existing
+
+        if (currency.isStablecoin) {
+            switch (currency.ISO) {
+                case 'USDC':
+                    return await stablecoinService.create_USDC_wallet(currency.chain!, userId, currency.id)
+                case 'USDT':
+                    return await stablecoinService.create_Tether_wallet(currency.chain!, userId, currency.id)
+                default:
+                    // Unchanged: an unrecognised stablecoin ISO returns
+                    // undefined here exactly as it did before.
+                    return
+            }
+        }
+        return await nativecoinService.createWallet(currency.ISO, userId, currency.id)
+    }
+
+
+
     async createWallet(payload:{userId:string, currencyId:string})
     {
         const {userId, currencyId} = payload
@@ -602,30 +648,73 @@ class WalletService
             throw error;
         }
 
-        let result;
-
-        if(currency.isStablecoin){
-
-            switch (currency.ISO) {
-
-                case 'USDC':
-                 result = await stablecoinService.create_USDC_wallet(currency.chain!, userId, currency.id)
-                return result
-                break;
-
-                case 'USDT':
-                 result = await stablecoinService.create_Tether_wallet(currency.chain!, userId, currency.id)
-                return result
-                break;
-
-                default:
-                return
+        /**
+         * Everything happens in the QUEUE now.
+         *
+         * This used to create the requested wallet, then loop its namespace
+         * siblings, inside the request. A dozen currencies at three serial
+         * Tatum round trips each — derive from the xpub, connect to the
+         * virtual account, subscribe — plus ~31 seconds of Smart Wallet
+         * provisioning for a user's first, came to 45-60 seconds against a
+         * client that timed out at 60. The same tap succeeded or failed on
+         * network weather, and a failure was a CLIENT abort over work the
+         * server had already begun and would finish: an error shown over
+         * wallets that existed.
+         *
+         * Queuing makes none of it faster. It is honest about taking time
+         * instead — the response is a job, progress shows on a Live Activity,
+         * and a notification arrives when it is done, so closing the app no
+         * longer looks like cancelling.
+         *
+         * ONE job per user at a time. A second tap while the first runs
+         * returns the SAME job rather than queueing another: two jobs for one
+         * user would race on the provisioning lock, and the loser would
+         * report a failure for work the winner was busy completing.
+         */
+        const inFlight = await prisma.walletProvisionJob.findFirst({
+            where: { userId, status: { in: ['QUEUED', 'RUNNING'] } },
+            orderBy: { createdAt: 'desc' },
+        })
+        if (inFlight) {
+            return {
+                status: 'PROVISIONING' as const,
+                jobId: inFlight.id,
+                planned: inFlight.planned,
+                done: inFlight.created + inFlight.skipped,
+                alreadyRunning: true,
             }
+        }
 
-        }else{
+        const job = await prisma.walletProvisionJob.create({
+            data: { userId, requestedCurrencyId: currency.id, status: 'QUEUED' },
+        })
 
-          result = await nativecoinService.createWallet(currency.ISO, userId, currency.id)
-          return result
+        await this.generalQueue.add(
+            'provision-wallets',
+            { jobRecordId: job.id, userId, requestedCurrencyId: currency.id },
+            {
+                /**
+                 * Two attempts. The work is idempotent — createOneWallet
+                 * carries its own exists-check and provisioning sits behind a
+                 * per-user lock — so a retry resumes rather than duplicates.
+                 * But each attempt is up to a minute of Tatum calls, and a
+                 * currency that failed for a real reason fails again. One
+                 * retry covers a transient fault; more only takes longer to
+                 * reach the same answer.
+                 */
+                attempts: 2,
+                backoff: { type: 'exponential', delay: 10000 },
+                removeOnComplete: 100,
+                removeOnFail: 500,
+            },
+        )
+
+        return {
+            status: 'PROVISIONING' as const,
+            jobId: job.id,
+            planned: 0,
+            done: 0,
+            alreadyRunning: false,
         }
 
         

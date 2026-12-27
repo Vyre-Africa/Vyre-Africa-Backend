@@ -1517,10 +1517,25 @@ model Wallet {
   SweepLogs   SweepLog[]
 
   // 🚀 PERFORMANCE INDEXES - ADD THESE
+  /// One wallet per user per currency, enforced by the DATABASE.
+  ///
+  /// createWallet() checks for an existing row and returns it, but that is a
+  /// check followed by an insert with nothing between them: two concurrent
+  /// requests for the same currency both see no wallet and both create one.
+  ///
+  /// Under the old addressing that was untidy and safe — each duplicate row
+  /// got its own derived address, so a deposit landed on exactly one of them.
+  /// Under Smart Wallets both rows share ONE address, each with its own
+  /// subscription, so one deposit can produce two webhooks. The duplicate
+  /// check in event.service.ts is scoped by walletId, so neither row sees the
+  /// other's transaction and the deposit is CREDITED TWICE.
+  ///
+  /// The compound index below was already here; this makes it unique, which
+  /// is what the guard needed behind it all along.
+  @@unique([userId, currencyId])
   @@index([userId]) // Fast user lookups
   @@index([currencyId]) // Fast currency lookups
   @@index([depositAddress]) // For deposit tracking
-  @@index([userId, currencyId]) // Compound for user wallets
   @@index([frozen]) // For filtering frozen wallets
 }
 
@@ -1545,7 +1560,18 @@ model SweepLog {
   amount      String
   stablecoin  String
   chain       String
-  status      String // QUEUED | PROCESSING | SUCCESS | FAILED
+  /// QUEUED | PROCESSING | SUCCESS | FAILED | DEFERRED
+  ///
+  /// DEFERRED means the sweep was REFUSED, not attempted, and the funds are
+  /// safe where they are. The only cause today is a chain Tatum does not
+  /// sponsor: a Tron USDT transfer burns about 6.7 TRX of the sending
+  /// wallet's own balance, and a user's wallet receives USDT holding none.
+  /// Sweeping it needs TRX sent there first, which is a funding decision
+  /// with a per-user cost rather than something a sweep should take on.
+  ///
+  /// It is NOT a failure and should not be retried blindly — retrying
+  /// without funding the wallet produces the same refusal.
+  status      String
   error       String?
   createdAt   DateTime @default(now())
 
@@ -2614,4 +2640,222 @@ model KoraWebhookEvent {
 
   @@index([reference])
   @@index([status, receivedAt])
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+//  Smart Wallets
+// ═══════════════════════════════════════════════════════════════════════
+//
+// Tatum Smart Wallets are 2-of-2 MPC: Tatum holds one share, we hold the
+// other. generateWallet() returns ours ONCE and Tatum never stores it, so
+// these two tables hold the replacement for the per-chain master
+// mnemonics. They deserve the handling the mnemonics never got.
+//
+// No relation to User is declared. Deliberate: a cascade delete that
+// removes a share destroys the only copy we hold, and a wallet whose
+// share is gone is funds nobody can reach. userId is a plain column and
+// deletion is a decision someone makes on purpose.
+
+enum SmartWalletState {
+  // A client exists but generation or backup did not finish. Recoverable,
+  // and must not be allowed to sign.
+  INCOMPLETE
+  // Shares stored and confirmed, backup stored and confirmed.
+  READY
+  // Keys ejected. MPC signing through Tatum is permanently over.
+  EJECTED
+}
+
+enum SmartWalletCurve {
+  SECP256K1 // EVM, Tron, Bitcoin, Litecoin
+  ED25519 // Solana
+}
+
+enum SmartWalletShareKind {
+  SIGNING
+  BACKUP
+}
+
+/// One Tatum client per user. Holds the client API key, encrypted.
+model SmartWalletClient {
+  id       String @id @default(cuid())
+  userId   String @unique
+  clientId String @unique
+
+  /// AES-256-GCM, format v1.<keyId>.<iv>.<tag>.<ct>. Never plaintext.
+  /// Cannot sign by itself, but anything holding it can ask Tatum to.
+  apiKeyBlob String
+  keyId      String
+
+  /// ERC-4337 on EVM, and the prerequisite for gas sponsorship. Set per
+  /// client at creation and not changeable afterwards.
+  isAccountAbstracted Boolean @default(true)
+
+  state SmartWalletState @default(INCOMPLETE)
+
+  /// CAIP-2 namespace to address: eip155, solana, tron, bip122. Cached so
+  /// showing a deposit address is not a round trip to Tatum. All six EVM
+  /// chains share the one eip155 entry.
+  addresses Json @default("{}")
+
+  ejectedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([state])
+}
+
+/// Our half of the key. One row per user, curve and kind.
+model SmartWalletShare {
+  id     String @id @default(cuid())
+  userId String
+
+  curve SmartWalletCurve
+  kind  SmartWalletShareKind
+
+  /// Tatum's id for the share pair, needed to confirm storage and to
+  /// recover or eject later.
+  sharePairId String
+
+  /// AES-256-GCM, same envelope as apiKeyBlob. There is no plaintext
+  /// column and there must never be one.
+  blob  String
+  keyId String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  /// UNIQUE, and the reason this table is safe. A second generateWallet()
+  /// quietly shadowing the first is how a wallet becomes unrecoverable
+  /// while looking healthy, with the funds left at the first address. An
+  /// upsert here would be a bug; the insert must fail.
+  @@unique([userId, curve, kind])
+  @@index([userId])
+}
+
+/// Idempotency for sends. Tatum's sendAssets takes no reference and no
+/// idempotency key — verified against the SDK types — so a retry would
+/// send a second transfer. This table is what makes a retry safe.
+model SmartWalletTransfer {
+  id String @id @default(cuid())
+
+  /// Ours, claimed BEFORE the send and held through an unanswered one.
+  /// An unanswered request is not a failed one.
+  reference String @unique
+
+  chain  String
+  userId String?
+
+  /// IN_FLIGHT until settled. A claim that stays IN_FLIGHT means a
+  /// transfer may be on chain and must be reconciled, never re-sent.
+  status String @default("IN_FLIGHT")
+
+  /// The provider's hash, and what kind it is. For an account-abstracted
+  /// client on EVM this is the USER OPERATION hash, which is not on chain
+  /// under that name — looking it up as a transaction finds nothing.
+  hash     String?
+  hashKind String?
+
+  /// Resolved from a userOperation hash once the bundler includes it.
+  txHash String?
+
+  amount      String?
+  rawAmount   String?
+  tokenAddress String?
+  sponsored   Boolean @default(false)
+
+  claimedAt DateTime  @default(now())
+  settledAt DateTime?
+
+  @@index([status, claimedAt])
+  @@index([userId])
+}
+
+/// Serialises Smart Wallet provisioning per user.
+///
+/// `createClient` at Tatum is IRREVERSIBLE: the clientApiKey is returned by
+/// that one call and never again, and the custodian API has no delete. So two
+/// concurrent provisions for one user create two clients, one of which can
+/// never be recorded, adopted or removed — visible in listClients forever.
+///
+/// The provisioner is idempotent across SEQUENTIAL retries: every step checks
+/// whether its own work is done. It was never safe against CONCURRENT ones,
+/// and lazy provisioning makes those the normal case — a signup creating
+/// several currency wallets at once fires several provisions for the same
+/// user simultaneously.
+///
+/// `userId @unique` is the whole mechanism: inserting is acquiring, and the
+/// loser of the race gets P2002 rather than a second Tatum client.
+model SmartWalletProvisionLock {
+  id     String @id @default(cuid())
+  userId String @unique
+
+  acquiredAt DateTime @default(now())
+
+  /// Free-text owner tag, for telling a live holder from a crashed one.
+  holder String?
+
+  /// A holder that dies leaves the row behind, which would block that user
+  /// forever. A lock older than the staleness window may be taken over —
+  /// generously sized, since provisioning was measured at ~31 seconds.
+  @@index([acquiredAt])
+}
+
+enum WalletProvisionStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  /// Some wallets were created and some were not. The NORMAL outcome of a
+  /// partial failure, not an error state: a dozen wallets each take three
+  /// Tatum round trips, so one failing is expected, and the eleven that
+  /// worked must not be rolled back to make the record tidy.
+  PARTIAL
+  FAILED
+}
+
+/// One record per wallet-creation request, so a failure has somewhere to live.
+///
+/// Before this, a sibling that failed to create was a logger.warn and nothing
+/// else — "watch for errors" meant grepping logs, per user, after the fact.
+/// This is the thing the app polls, the push reads, and an operator queries.
+model WalletProvisionJob {
+  id     String @id @default(cuid())
+  userId String
+
+  /// The currency the user actually asked for. The rest of its namespace is
+  /// implied, and `planned` records how many that turned out to be.
+  requestedCurrencyId String
+
+  status WalletProvisionStatus @default(QUEUED)
+
+  /// Whether this request had to provision a Smart Wallet before it could
+  /// create anything — true only for a user's first wallet, and the reason
+  /// one request takes ~31 seconds longer than the next.
+  provisioned Boolean @default(false)
+
+  planned   Int @default(0)
+  created   Int @default(0)
+  /// Already existed, so nothing was done. Counted separately from created
+  /// because a retry reporting "12 created" the second time would be a lie.
+  skipped   Int @default(0)
+  failed    Int @default(0)
+
+  /// [{ currencyId, iso, reason }] — what failed and why, so the next step is
+  /// a decision rather than an investigation.
+  failures Json @default("[]")
+
+  /// Set once the terminal notification has gone out. BullMQ retries, and a
+  /// retry must not push a second time.
+  notifiedAt DateTime?
+
+  startedAt  DateTime?
+  finishedAt DateTime?
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  /// One ACTIVE job per user is enforced in code rather than here: a unique
+  /// index would also block the second, legitimate request for another
+  /// namespace once the first has finished.
+  @@index([userId, status])
+  @@index([status, createdAt])
 }

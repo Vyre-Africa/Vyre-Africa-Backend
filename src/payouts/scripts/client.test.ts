@@ -1,7 +1,7 @@
 import 'dotenv/config';
 /* eslint-disable no-console */
 // Offline checks on the client's two judgement calls.
-import { isFailure } from '../providers/kora/client';
+import { classify, isFailure } from '../providers/kora/client';
 import { isRetryable, PayoutError } from '../core/errors';
 
 declare const console: { log(...a: unknown[]): void };
@@ -60,6 +60,16 @@ const p = new PayoutError('PROVIDER_UNAUTHORIZED', 'temporarily unavailable', {
 t('provider status recorded',      p.meta.providerStatus, 401);
 t('provider status is NOT ours',   p.meta.httpStatus, undefined);
 t('provider code not retryable',   isRetryable('PROVIDER_UNAUTHORIZED'), false);
+
+// ── 409 is two different refusals (measured 17 Dec) ──────────────────
+// "You are not authorized for payout in KES" arrived as 409 and landed as
+// DUPLICATE_REFERENCE, which tells an operator money may already have gone.
+t('409 entitlement is not a collision',
+  classify(409, 'You are not authorized for payout in KES', undefined), 'PROVIDER_NOT_ENTITLED');
+t('409 collision still reads as one',
+  classify(409, 'Transaction already carried out', undefined), 'DUPLICATE_REFERENCE');
+t('409 entitlement never retried',
+  isRetryable('PROVIDER_NOT_ENTITLED'), false);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) process.exit(1);

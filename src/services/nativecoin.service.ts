@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import prisma from '../config/prisma.client';
 import config from '../config/env.config';
+import { smartWalletStack, smartWalletsEnabled } from '../smartwallet';
 import axios, { AxiosInstance } from "axios";
 // import {Currency,walletType} from '@prisma/client';
 // import { currency as baseCurrency } from '../globals';
@@ -404,25 +405,52 @@ class nativeCoinService
             // ── 5. Generate deposit address for crypto wallets ───────
             if (isCrypto) {
     
-                // Gas pump chains get address from Tatum gas pump
-                let gasPumpAddress: string | undefined;
-    
-                if (gaspumpService.isGasPumpChain(coin)) {
+                // Renamed from `gasPumpAddress`: it now holds an address from
+                // either the Smart Wallet or the gas pump.
+                let suppliedAddress: string | undefined;
+
+                /**
+                 * The treasury stays on HD.
+                 *
+                 * stablecoin.service.ts computes `isAdminWallet` and excludes
+                 * it from the gas pump; this file never had the check at all,
+                 * so the admin's NATIVE wallets go through the gas pump today.
+                 * That contradicts the deadlock the comment there describes
+                 * and is left exactly as it is — fixing it belongs in its own
+                 * change, not inside one that moves every user address.
+                 *
+                 * The Smart Wallet branch gets the check regardless, because
+                 * the admin wallet is the treasury user deposits are swept
+                 * into, and moving pooled funds to 2-of-2 MPC is a custody
+                 * decision of its own.
+                 */
+                const isAdminWallet = userId === config.Admin_Id;
+
+                if (smartWalletsEnabled() && !isAdminWallet) {
+                    const stack = await smartWalletStack();
+                    // Throws rather than falling back to HD: a wallet row
+                    // holding an address whose key lives somewhere this
+                    // user's other wallets do not is worse than a failure,
+                    // because nothing downstream would notice.
+                    // chainKey (a CHAIN_CONFIG key), not currencyId (a DB row id).
+                    const sw = await stack.addresses.forCurrency(userId, chainKey!);
+                    suppliedAddress = sw.address;
+                } else if (gaspumpService.isGasPumpChain(coin)) {
                     const result = await gaspumpService.generateAddress(
                         wallet.id,
                         coin,
                         currencyId
                     );
-    
-                    gasPumpAddress = result?.address;
+
+                    suppliedAddress = result?.address;
                 }
-    
+
                 // Connect address to virtual account
-                // Gas pump address passed directly, otherwise generated from Tatum
+                // A supplied address is CONNECTED; otherwise Tatum derives one.
                 const { address: depositAddress, index } = await virtualAccountService.generateAndConnectAddress(
                     account.id,
                     chainKey!,
-                    gasPumpAddress  // undefined for non-gas-pump chains
+                    suppliedAddress
                 );
     
                 // ── 6. Subscribe to deposit events ───────────────────

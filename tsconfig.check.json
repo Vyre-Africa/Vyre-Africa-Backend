@@ -1,0 +1,27 @@
+{
+  // Type-checks the *.check.ts files, which tsconfig.json deliberately
+  // EXCLUDES so they can never break the build — postinstall runs tsc, and
+  // one error there fails everything.
+  //
+  // They are checked on purpose instead:
+  //
+  //   npm run check:types
+  //
+  // Passing a file on the command line is not an option under TypeScript 6:
+  //   TS5112: tsconfig.json is present but will not be loaded if files are
+  //           specified on commandline.
+  // and --ignoreConfig would drop `types: ["node"]` and the strict flags
+  // with it, so the check would run under different rules than the code.
+  // Extending instead keeps the real options and only changes what is in
+  // scope.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  // Empty, to override the parent's exclusion of **/*.check.ts. Without
+  // this the file is filtered out and the check silently passes on nothing.
+  "exclude": [],
+  "include": [
+    "src/**/*.check.ts"
+  ]
+}

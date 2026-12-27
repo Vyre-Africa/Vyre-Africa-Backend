@@ -206,6 +206,46 @@ export async function recordUsage({
   });
 }
 
+// ─── Give back a reservation ──────────────────────────────────────────────────
+//
+// recordUsage() refuses a negative amount, deliberately and rightly — a
+// negative increment is how a counter gets quietly destroyed. So releasing a
+// reservation needs its own door rather than a sign flip.
+//
+// This exists because the limit is now claimed BEFORE the money moves, not
+// recorded after. Claiming first is what makes the cap real: two concurrent
+// withdrawals that each pass a read-then-write check will both pass it, and
+// the user spends twice their remaining allowance. Claiming first also means
+// a request that then FAILS has taken allowance it never used, and this
+// hands it back.
+//
+// Clamped at zero. A release larger than what is recorded would push the
+// counter negative, and a negative counter reads as "plenty of room left"
+// for the rest of the month — the exact failure the guards above exist to
+// prevent.
+export async function releaseUsage({
+  userId,
+  amountUsd,
+}: {
+  userId: string;
+  amountUsd: number;
+}): Promise<void> {
+  if (!Number.isFinite(amountUsd) || amountUsd <= 0) return;
+
+  const { periodStart } = getCurrentPeriod();
+  const row = await prisma.kycUsage.findUnique({
+    where: { userId_periodStart: { userId, periodStart } },
+    select: { volumeUsd: true },
+  });
+  if (!row) return;
+
+  const next = Math.max(0, Number(row.volumeUsd) - amountUsd);
+  await prisma.kycUsage.update({
+    where: { userId_periodStart: { userId, periodStart } },
+    data: { volumeUsd: next },
+  });
+}
+
 // ─── Get current month usage ───────────────────────────────────────────────────
 
 export async function getMonthlyUsage(userId: string): Promise<number> {
@@ -256,6 +296,97 @@ export async function getUsageSummary(userId: string, kycTier: KycTier | number 
 // ─── Convert local currency amount to USD ─────────────────────────────────────
 
 const STABLECOINS = ['USD', 'USDC', 'USDT', 'PYUSD'];
+
+/**
+ * Local currency units per USD, for converting a CAP. Never for pricing.
+ *
+ * ⚠️ A rate 10% stale moves a $5,000 monthly cap by $500, which is
+ *    tolerable. The same number in a quote is a mispriced trade, which is
+ *    not. Nothing here may be reused for money.
+ *
+ * It exists because callers reached for `order.price ?? 1`, and a fallback
+ * of 1 is not a rate — toUsd DIVIDES by it, so ₦50,000 becomes fifty
+ * thousand dollars and a tier cap empties on the first transfer. A rate
+ * that is slightly wrong is survivable; one that is out by three orders of
+ * magnitude locks a legitimate user out of their account for a month.
+ *
+ * Override per currency with KYC_RATE_<ISO>, e.g. KYC_RATE_NGN=1620.
+ */
+const FALLBACK_RATES: Record<string, number> = {
+    NGN: 1550,
+    GHS: 15,
+    KES: 129,
+    ZAR: 18,
+};
+
+/** How old a quoted rate may be before the table is preferred. */
+const QUOTE_RATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * The best rate available, preferring one the business actually traded at.
+ *
+ * Limits are measured in dollars, so every amount has to become dollars
+ * somewhere — and the weakest part of doing that was a hardcoded table.
+ * PayoutQuote.customerRate is a real rate, refreshed every time anybody
+ * quotes a payout, so for any currency Vyre pays out to there is usually a
+ * recent one sitting in the database already.
+ *
+ * Order of preference:
+ *   1. a stablecoin, where no rate exists or is needed
+ *   2. KYC_RATE_<ISO>, for pinning one by hand
+ *   3. the most recent PayoutQuote for that currency, within a week
+ *   4. the static table
+ *   5. null — refuse, rather than assume parity with the dollar
+ *
+ * The age bound matters: a quote from six months ago is worse than the
+ * table, because it looks live and is not. A week is well inside the drift
+ * that a monthly cap can absorb.
+ */
+export async function kycRatePerUsdLive(iso: string): Promise<number | null> {
+  if (!iso) return null;
+  const key = iso.toUpperCase();
+  if (STABLECOINS.includes(key)) return 1;
+
+  const fromEnv = Number(process.env[`KYC_RATE_${key}`]);
+  if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+
+  try {
+    const quote = await prisma.payoutQuote.findFirst({
+      where: {
+        destinationCurrency: key,
+        createdAt: { gte: new Date(Date.now() - QUOTE_RATE_MAX_AGE_MS) },
+      },
+      orderBy: { createdAt: 'desc' },
+      select: { customerRate: true },
+    });
+    const rate = Number(quote?.customerRate);
+    if (Number.isFinite(rate) && rate > 0) return rate;
+  } catch {
+    // A database hiccup must not decide whether a cap applies. Fall through
+    // to the table, which is wrong by a little rather than absent entirely.
+  }
+
+  return FALLBACK_RATES[key] ?? null;
+}
+
+/**
+ * The synchronous form: env, then the table, then null.
+ *
+ * For callers that cannot await — event.service's fire-and-forget recorder —
+ * and that already hold the right rate anyway (`order.price` IS the rate
+ * for that trade), so this is only ever their last resort.
+ *
+ * NULL, not 1. A caller that cannot price something must refuse it or skip
+ * recording it — never assume parity with the dollar.
+ */
+export function kycRatePerUsd(iso: string): number | null {
+    if (!iso) return null;
+    const key = iso.toUpperCase();
+    if (STABLECOINS.includes(key)) return 1;   // toUsd ignores it for these
+    const fromEnv = Number(process.env[`KYC_RATE_${key}`]);
+    if (Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+    return FALLBACK_RATES[key] ?? null;
+}
 
 export function toUsd({
   amount,

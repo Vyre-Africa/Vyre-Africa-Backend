@@ -72,6 +72,8 @@ class SweepService{
     async processSweepJob(job: any) {
         const {
             currencyId,
+            // event.service.ts already sends this; it was simply never read.
+            userId,
             depositAddress,
             derivationKey,
             amount,
@@ -104,6 +106,31 @@ class SweepService{
         })
 
         let sweepTxId: string
+
+        /**
+         * ── A Smart Wallet sweeps a different way, so check first ────────
+         *
+         * The three branches below all rebuild a private key — from a
+         * derivationKey, or through a gas-pump owner that pays atomically.
+         * A Smart Wallet has no key to rebuild: it exists as two shares and
+         * one of them never leaves Tatum. Routing one of these wallets into
+         * those branches does not fail cleanly, it fails while holding a
+         * deposit.
+         *
+         * The test is the ADDRESS, not a flag. A wallet whose depositAddress
+         * is the user's Smart Wallet namespace address is a Smart Wallet
+         * wallet, whatever SMARTWALLET_ENABLED happens to say right now —
+         * which is what keeps a flag flip from stranding funds that were
+         * deposited under the other setting.
+         */
+        const smart = await trySmartWalletSweep({
+            userId, chain, currency, contractAddress, amount, depositAddress, sweepLogId,
+        })
+        if (smart.handled) {
+            // Deferred sweeps are recorded by the helper and are NOT failures:
+            // the deposit is credited and the funds are safe where they are.
+            return smart.txId ?? null
+        }
 
         if (chain === 'SOLANA') {
             // ── SOLANA — KEYPAIR chain, SPL token, feePayer-subsidized ───────
@@ -632,4 +659,290 @@ class SweepService{
 
 }
 
-export default new SweepService()
+const sweepService = new SweepService()
+export default sweepService
+/**
+ * Sweep a Smart Wallet into the treasury, or say why it cannot be.
+ *
+ * Returns `handled: false` when this wallet is NOT a Smart Wallet, so the
+ * legacy branches run exactly as before. That is the only safe default: the
+ * old sweeps know how to fail, and a wallet they cannot sign for should
+ * never reach them.
+ */
+async function trySmartWalletSweep(args: {
+    userId: string;
+    chain: string;
+    currency: { id: string; ISO: string; chain: string | null };
+    contractAddress?: string | null;
+    amount: string;
+    depositAddress: string;
+    sweepLogId: string;
+}): Promise<{ handled: boolean; txId?: string | null }> {
+    const { userId, chain, currency, contractAddress, amount, depositAddress, sweepLogId } = args;
+
+    const { smartWalletStack } = await import('../smartwallet');
+    const { smartWalletSweeper } = await import('../smartwallet/compat/sweep');
+    const { namespaceFor, isSmartWalletChain } = await import('../smartwallet/config/chains');
+
+    if (!isSmartWalletChain(chain)) return { handled: false };
+
+    let stack;
+    try {
+        stack = await smartWalletStack();
+    } catch (err) {
+        /**
+         * The stack not building is NOT a reason to fall through to the
+         * legacy sweep. If this wallet is a Smart Wallet, the legacy path
+         * cannot sign for it, and letting it try turns a recoverable
+         * configuration fault into a failed sweep holding a deposit.
+         *
+         * Most likely cause: KMS is unreachable on this host.
+         */
+        logger.error('[sweep] Smart Wallet stack unavailable', {
+            userId, chain, error: (err as Error)?.message,
+        });
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            data: { status: 'FAILED', error: 'Smart Wallet stack unavailable (KMS?)' },
+        }).catch(() => {});
+        return { handled: true, txId: null };
+    }
+
+    const record = await stack.clients.get(userId);
+    if (!record || record.state !== 'READY') return { handled: false };
+
+    // The ADDRESS decides, not a flag. See the note at the call site.
+    const ns = namespaceFor(chain as never);
+    const expected = record.addresses?.[ns];
+    if (!expected || expected.toLowerCase() !== String(depositAddress).toLowerCase()) {
+        return { handled: false };
+    }
+
+    /**
+     * The treasury is the ADMIN WALLET FOR THIS CURRENCY.
+     *
+     * Filtered by currencyId, unlike event.service.ts:476, which looks the
+     * admin wallet up by userId alone and takes whatever row comes back
+     * first — on a bad day that is a Tron address receiving a Base sweep.
+     */
+    const adminWallet = await prisma.wallet.findFirst({
+        where: { userId: config.Admin_Id, currencyId: currency.id },
+        select: { depositAddress: true },
+    });
+
+
+    const sweeper = smartWalletSweeper({
+        // Passed straight through, sponsorGas included — the sweeper decides
+        // whether to set it, and this adapter must not quietly drop it.
+        send: (r) => stack.sender.sendAsset(r as never),
+    });
+
+    try {
+        const outcome = await sweeper.sweep({
+            userId,
+            chain,
+            // The job already carries the contract. Re-deriving it from
+            // CHAIN_CONFIG here would be a second source for the same fact,
+            // and the failure mode of the two disagreeing is a sweep that
+            // moves the wrong asset.
+            token: contractAddress || 'NATIVE',
+            amount,
+            treasury: adminWallet?.depositAddress ?? '',
+            // The sweep log id, so a BullMQ retry reuses it and the sender
+            // refuses the second attempt as a duplicate rather than sweeping
+            // twice.
+            reference: `sweep-${sweepLogId}`,
+        });
+
+        if (!outcome.swept && outcome.deferred?.code === 'GAS_NOT_SPONSORED') {
+            /**
+             * Fund the wallet, then sweep.
+             *
+             * Tatum does not sponsor Tron, so the wallet must hold TRX of its
+             * own before it can send anything — a USDT transfer burns about
+             * 6.7 TRX of the SENDER's balance (measured: 6.7735 against a
+             * 7.2321 fee limit). A wallet that has only ever received USDT
+             * has none.
+             *
+             * This is the gas pump's job, reinvented deliberately rather than
+             * revived: the same shape as nonceChainSweep's gas top-up, but
+             * paying a Smart Wallet instead of an HD one.
+             */
+            const funded = await fundNativeForSweep({ userId, chain, toAddress: depositAddress });
+            if (!funded.ok) {
+                await prisma.sweepLog.update({
+                    where: { id: sweepLogId },
+                    data: { status: 'DEFERRED', error: funded.reason },
+                }).catch(() => {});
+                logger.warn('[sweep] deferred — could not fund gas', { userId, chain, reason: funded.reason });
+                return { handled: true, txId: null };
+            }
+
+            /**
+             * Sponsorship is off for this chain, so tell the sender not to
+             * ask for it — the wallet is paying, and it now can.
+             */
+            const retry = await sweeper.sweep({
+                userId, chain, token: contractAddress || 'NATIVE', amount,
+                treasury: adminWallet?.depositAddress ?? '',
+                reference: `sweep-${sweepLogId}`,
+                gasFunded: true,
+            });
+            if (retry.swept) {
+                await prisma.sweepLog.update({
+                    where: { id: sweepLogId },
+                    data: { status: 'SUCCESS', sweepTxId: retry.result?.hash ?? null },
+                }).catch(() => {});
+                return { handled: true, txId: retry.result?.hash ?? null };
+            }
+            outcome.deferred = retry.deferred ?? outcome.deferred;
+        }
+
+        if (!outcome.swept) {
+            await prisma.sweepLog.update({
+                where: { id: sweepLogId },
+                data: {
+                    status: 'DEFERRED',
+                    error: outcome.deferred?.reason ?? 'deferred',
+                },
+            }).catch(() => {});
+            logger.warn('[sweep] deferred', {
+                userId, chain, code: outcome.deferred?.code,
+            });
+            return { handled: true, txId: null };
+        }
+
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            // SUCCESS, not COMPLETED — the vocabulary the rest of this file
+            // and the schema comment already use. A second spelling for the
+            // same state is how a status filter starts missing rows.
+            data: { status: 'SUCCESS', sweepTxId: outcome.result?.hash ?? null },
+        }).catch(() => {});
+
+        return { handled: true, txId: outcome.result?.hash ?? null };
+    } catch (err) {
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            data: { status: 'FAILED', error: (err as Error)?.message?.slice(0, 500) },
+        }).catch(() => {});
+        throw err;
+    }
+}
+
+/**
+ * Put enough native coin in a wallet for it to pay its own fee.
+ *
+ * Only reached for a chain Tatum does not sponsor, which today means Tron
+ * alone. The amount is measured, not guessed: a USDT transfer on Tron
+ * consumed 6.7735 TRX against a fee limit of 7.2321 that Tatum sets and
+ * SendAssetsBody cannot override. So anything under ~8 TRX cannot send, and
+ * 10 covers it with margin.
+ *
+ * ⚠️ That 7.2321 ceiling is sized for a recipient that ALREADY HOLDS the
+ *    token. A first-time recipient allocates storage and needs roughly
+ *    double — more than Tatum's own limit allows. The treasury is the
+ *    destination here and it holds USDT by definition, so sweeps land in the
+ *    cheap case; a user WITHDRAWING to a fresh address does not, and that is
+ *    still an open problem.
+ */
+async function fundNativeForSweep(args: {
+    userId: string;
+    chain: string;
+    toAddress: string;
+}): Promise<{ ok: boolean; reason: string }> {
+    const { chain, toAddress } = args;
+
+    const { chainEntry } = await import('../smartwallet/config/chains');
+    const native = chainEntry(chain as never).nativeToken;
+
+    const required = parseFloat(process.env[`GAS_PRELOAD_${chain}`] || '10');
+    // Skip funding when it already has enough for one transfer. Re-funding a
+    // wallet that still holds change from the last sweep is treasury spent
+    // on nothing.
+    const floor = required * 0.8;
+
+    const chainConfig = getChainConfigByCurrency(chain as any, native);
+    const endpoint = chainConfig?.tatumEndpoint;
+    if (!endpoint) {
+        return { ok: false, reason: `No Tatum endpoint configured for ${chain}` };
+    }
+
+    const readBalance = async (): Promise<number> => {
+        try {
+            // Tatum's shapes differ per chain and have moved before, so every
+            // candidate is tried rather than one assumed. An unreadable
+            // balance returns NaN and is treated as unknown, not as zero —
+            // zero would fund a wallet that may already be funded.
+            const data = await tatumGet(`${endpoint.replace('/address', '')}/account/${toAddress}`);
+            const raw = data?.balance ?? data?.trx ?? data?.available ?? null;
+            if (raw === null || raw === undefined) return NaN;
+            const n = parseFloat(String(raw));
+            // Tron reports SUN in some responses: 1 TRX = 1e6 SUN. A value
+            // that large is not a TRX balance.
+            return n > 1e5 ? n / 1e6 : n;
+        } catch {
+            return NaN;
+        }
+    };
+
+    const before = await readBalance();
+    if (Number.isFinite(before) && before >= floor) {
+        return { ok: true, reason: `already holds ${before} ${native}` };
+    }
+
+    const nativeCurrency = await prisma.currency.findFirst({
+        where: { ISO: native, chain },
+        select: { id: true },
+    });
+    if (!nativeCurrency) {
+        return { ok: false, reason: `No ${native} currency row, so the treasury has no wallet to send from` };
+    }
+
+    const treasury = await prisma.wallet.findFirst({
+        where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
+        select: { id: true },
+    });
+    if (!treasury) {
+        /**
+         * The admin's own native wallet is the source. Every admin wallet
+         * went in the purge, so this is expected until they are recreated —
+         * and it must REFUSE rather than improvise a sender.
+         */
+        return { ok: false, reason: `The treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
+    }
+
+    try {
+        await sweepService.transferFromMaster({
+            chain,
+            currencyId: nativeCurrency.id,
+            toAddress,
+            amount: String(required),
+            ISO: native,
+        });
+    } catch (err) {
+        return { ok: false, reason: `Could not send ${native}: ${(err as Error)?.message?.slice(0, 200)}` };
+    }
+
+    /**
+     * Wait for it to actually arrive.
+     *
+     * Sending is not holding. Tron blocks are about three seconds, so a
+     * handful of polls covers it — and sweeping before the TRX lands fails
+     * for exactly the reason we just spent treasury avoiding.
+     */
+    for (let i = 0; i < 8; i += 1) {
+        await new Promise((r) => setTimeout(r, 4000));
+        const now = await readBalance();
+        if (Number.isFinite(now) && now >= floor) {
+            return { ok: true, reason: `funded ${required} ${native}` };
+        }
+    }
+
+    return {
+        ok: false,
+        reason:
+            `Sent ${required} ${native} but it had not arrived after 32s. The transfer may ` +
+            'still land — retry this sweep rather than sending more.',
+    };
+}
