@@ -48,7 +48,15 @@ export class TreasuryWalletMissing extends Error {
 export type TreasuryWallet = {
     id: string;
     depositAddress: string | null;
-    derivationKey: string | null;
+    /**
+     * `Int?` in the schema — an index into a derivation path, not a key.
+     *
+     * Typed `string | null` here at first, which this sandbox could not
+     * catch: without a generated Prisma client every model field resolves to
+     * `any`, so the mismatch only appeared on a machine where the client
+     * exists. Read the schema, not the name.
+     */
+    derivationKey: number | null;
     currencyId: string | null;
 };
 
