@@ -42,22 +42,37 @@ export interface SmartWalletStack {
 let cached: Promise<SmartWalletStack> | null = null;
 
 /**
- * Whether the Smart Wallet path is switched on.
+ * Whether the Smart Wallet path is on. ON BY DEFAULT.
  *
- * Off by default. The switch replaces where EVERY new deposit address comes
- * from, so it should be turned on deliberately, on one host, and turned off
- * again the moment something looks wrong — not arrive with a deploy.
+ * This started as an opt-in, which was right while both addressing schemes
+ * were live and the switch was still ahead: turning it on replaced where
+ * every new deposit address came from, and that should not arrive with a
+ * deploy.
  *
- * Reading it per call rather than once at import is on purpose: a flag
- * frozen at module load cannot be turned off without a restart, and the
- * whole point of a kill switch is that it works when you are in a hurry.
+ * The switch has happened. The HD and gas-pump wallets are deleted. So an
+ * opt-in default now means a deploy that forgets the variable silently
+ * RECREATES the addresses that were just purged — wrong data, written
+ * quietly, discovered later. Defaulting on turns that into a loud failure
+ * instead: if KMS is not reachable on a host, provisioning throws where
+ * someone can see it, rather than handing out an HD address nothing else in
+ * the system expects.
+ *
+ * It is now an escape hatch. SMARTWALLET_ENABLED=false falls back to the
+ * legacy path, and should only be set by someone who means it.
+ *
+ * Read per call, not once at import: a flag frozen at module load cannot be
+ * turned off without a restart, and the point of an escape hatch is that it
+ * works when you are in a hurry.
  */
 export function smartWalletsEnabled(): boolean {
     const raw = (env('SMARTWALLET_ENABLED') ?? '').trim().toLowerCase();
-    // Not Boolean(raw): Boolean('0') and Boolean('false') are both true, and
-    // that exact mistake once marked forty unfunded gas allowances as
-    // configured. An explicit allow-list instead.
-    return raw === 'true' || raw === '1' || raw === 'yes';
+    /**
+     * An explicit DENY list, and not Boolean(raw) inverted: Boolean('0') and
+     * Boolean('false') are both true, which is the exact bug that once
+     * marked forty unfunded gas allowances as configured. Anything else —
+     * unset, empty, 'true', a typo — leaves it on.
+     */
+    return !(raw === 'false' || raw === '0' || raw === 'no' || raw === 'off');
 }
 
 export async function smartWalletStack(): Promise<SmartWalletStack> {
