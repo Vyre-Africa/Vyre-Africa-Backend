@@ -150,21 +150,34 @@ export const otpLimiter = rateLimit({
     store: store('rl:otp:'),
     windowMs: 60 * 60 * 1000,
     max: 3,
-    keyGenerator: (req: Request & { user?: any }) => {
+    keyGenerator: (req: Request & { user?: any; body?: any }) => {
         /**
-         * The user id when there is one, otherwise the IP — NORMALISED.
+         * THE EMAIL FIRST, not the IP.
          *
-         * `req.ip` on its own is what express-rate-limit v8 refuses with
-         * ERR_ERL_KEY_GEN_IPV6, and it is right to. An IPv6 client is handed
-         * a /64 at minimum — eighteen quintillion addresses — so keying on
-         * the raw address lets one person present a fresh key per request
-         * and the limit stops existing. `ipKeyGenerator` collapses it to the
-         * /56 subnet, which is the unit actually allocated to a subscriber.
+         * Every route this guards is unauthenticated — sign-in, resend,
+         * forgot-password — so `req.user` is absent and the fallback was the
+         * caller's address. Three an hour PER ADDRESS is not a limit in
+         * Nigeria: the mobile carriers run CGNAT, so hundreds of real users
+         * share one public IP, and the fourth person to request a code in an
+         * hour would be refused because three strangers on the same network
+         * got there first. That is an outage wearing a limiter's clothes.
          *
-         * It matters most on the OTP limiter below: three an hour is there
-         * because every message costs money, and an unbounded IPv6 caller
-         * would be sending them at line rate.
+         * These routes all carry `email` in the body (user.validator.ts
+         * requires it), so the quota belongs to the ACCOUNT. One person's
+         * codes cannot be exhausted by their neighbours, and a script cannot
+         * get more by changing networks.
+         *
+         * The trade, stated plainly: someone who knows an address can spend
+         * its three codes and keep that person from signing in for an hour.
+         * That is also the protection — it is what stops a victim being
+         * mailed a code every five seconds — and the cost of the alternative
+         * is every message this sends being paid for by us, without limit.
+         * A per-IP ceiling can sit alongside this later, set far higher.
          */
+        const email = typeof req.body?.email === 'string'
+            ? req.body.email.trim().toLowerCase()
+            : '';
+        if (email) return `email:${email}`;
         return req.user?.id || ipKeyGenerator(req.ip ?? '');
     },
     standardHeaders: true,

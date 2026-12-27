@@ -45,7 +45,13 @@ import payoutCurrenciesController from '../controllers/payoutCurrencies.controll
 import payoutController from '../payouts/http/payout.controller';
 import { validateBody } from '../middleware/validateBody';
 import { ConfirmRequest, QuoteRequest, ResolveMobileMoneyRequest } from '../payouts/contract/payout.contract';
-import { transferLimiter, readLimiter, revealLimiter, resolveLimiter } from '../middleware/rateLimiter';
+import {
+    transferLimiter, readLimiter, revealLimiter, resolveLimiter,
+    // otpLimiter and authLimiter were defined and mounted NOWHERE.
+    // otpLimiter is the costly one: its own comment says three an hour is
+    // there 'because every message costs money', and nothing was counting.
+    otpLimiter, authLimiter,
+} from '../middleware/rateLimiter';
 import { registerDevice, unregisterDevice } from '../controllers/devices.controller';
 import {
     putPushToStartToken,
@@ -169,6 +175,7 @@ router.post(
 
 router.post(
   '/authenticate-Otp',
+  otpLimiter,
   userValidator.authenticateOtp(),
   middleware.handleValidationError,
   userController.authenticateViaOtp,
@@ -176,12 +183,14 @@ router.post(
 
 router.post(
   '/verify-email',
+  authLimiter,
   userValidator.verifyEmail(),
   middleware.handleValidationError,
   userController.verifyEmail,
 );
 router.post(
   '/resent-otp',
+  otpLimiter,
   userValidator.resendOtpCode(),
   middleware.handleValidationError,
   userController.resendOtpCode,
@@ -189,6 +198,7 @@ router.post(
 
 router.post(
   '/setup-password',
+  authLimiter,
   // userValidator.setPassword(),
   // middleware.handleValidationError,
   userController.setPassword,
@@ -196,6 +206,7 @@ router.post(
 
 router.post(
   '/forgot-password',
+  otpLimiter,
   userValidator.resendOtpCode(),
   middleware.handleValidationError,
   userController.forgotPassword,
@@ -203,6 +214,7 @@ router.post(
 
 router.post(
   '/verify-Otp',
+  authLimiter,
   userValidator.verifyOtp(),
   middleware.handleValidationError,
   userController.verifyOtp,
@@ -210,6 +222,7 @@ router.post(
 
 router.post(
   '/update-password',
+  authLimiter,
   userValidator.updatePassword(),
   middleware.handleValidationError,
   userController.updatePasswordRecovery,
