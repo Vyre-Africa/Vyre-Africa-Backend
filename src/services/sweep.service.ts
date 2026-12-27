@@ -72,6 +72,8 @@ class SweepService{
     async processSweepJob(job: any) {
         const {
             currencyId,
+            // event.service.ts already sends this; it was simply never read.
+            userId,
             depositAddress,
             derivationKey,
             amount,
@@ -104,6 +106,31 @@ class SweepService{
         })
 
         let sweepTxId: string
+
+        /**
+         * ── A Smart Wallet sweeps a different way, so check first ────────
+         *
+         * The three branches below all rebuild a private key — from a
+         * derivationKey, or through a gas-pump owner that pays atomically.
+         * A Smart Wallet has no key to rebuild: it exists as two shares and
+         * one of them never leaves Tatum. Routing one of these wallets into
+         * those branches does not fail cleanly, it fails while holding a
+         * deposit.
+         *
+         * The test is the ADDRESS, not a flag. A wallet whose depositAddress
+         * is the user's Smart Wallet namespace address is a Smart Wallet
+         * wallet, whatever SMARTWALLET_ENABLED happens to say right now —
+         * which is what keeps a flag flip from stranding funds that were
+         * deposited under the other setting.
+         */
+        const smart = await trySmartWalletSweep({
+            userId, chain, currency, contractAddress, amount, depositAddress, sweepLogId,
+        })
+        if (smart.handled) {
+            // Deferred sweeps are recorded by the helper and are NOT failures:
+            // the deposit is credited and the funds are safe where they are.
+            return smart.txId ?? null
+        }
 
         if (chain === 'SOLANA') {
             // ── SOLANA — KEYPAIR chain, SPL token, feePayer-subsidized ───────
@@ -633,3 +660,126 @@ class SweepService{
 }
 
 export default new SweepService()
+/**
+ * Sweep a Smart Wallet into the treasury, or say why it cannot be.
+ *
+ * Returns `handled: false` when this wallet is NOT a Smart Wallet, so the
+ * legacy branches run exactly as before. That is the only safe default: the
+ * old sweeps know how to fail, and a wallet they cannot sign for should
+ * never reach them.
+ */
+async function trySmartWalletSweep(args: {
+    userId: string;
+    chain: string;
+    currency: { id: string; ISO: string; chain: string | null };
+    contractAddress?: string | null;
+    amount: string;
+    depositAddress: string;
+    sweepLogId: string;
+}): Promise<{ handled: boolean; txId?: string | null }> {
+    const { userId, chain, currency, contractAddress, amount, depositAddress, sweepLogId } = args;
+
+    const { smartWalletStack } = await import('../smartwallet');
+    const { smartWalletSweeper } = await import('../smartwallet/compat/sweep');
+    const { namespaceFor, isSmartWalletChain } = await import('../smartwallet/config/chains');
+
+    if (!isSmartWalletChain(chain)) return { handled: false };
+
+    let stack;
+    try {
+        stack = await smartWalletStack();
+    } catch (err) {
+        /**
+         * The stack not building is NOT a reason to fall through to the
+         * legacy sweep. If this wallet is a Smart Wallet, the legacy path
+         * cannot sign for it, and letting it try turns a recoverable
+         * configuration fault into a failed sweep holding a deposit.
+         *
+         * Most likely cause: KMS is unreachable on this host.
+         */
+        logger.error('[sweep] Smart Wallet stack unavailable', {
+            userId, chain, error: (err as Error)?.message,
+        });
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            data: { status: 'FAILED', error: 'Smart Wallet stack unavailable (KMS?)' },
+        }).catch(() => {});
+        return { handled: true, txId: null };
+    }
+
+    const record = await stack.clients.get(userId);
+    if (!record || record.state !== 'READY') return { handled: false };
+
+    // The ADDRESS decides, not a flag. See the note at the call site.
+    const ns = namespaceFor(chain as never);
+    const expected = record.addresses?.[ns];
+    if (!expected || expected.toLowerCase() !== String(depositAddress).toLowerCase()) {
+        return { handled: false };
+    }
+
+    /**
+     * The treasury is the ADMIN WALLET FOR THIS CURRENCY.
+     *
+     * Filtered by currencyId, unlike event.service.ts:476, which looks the
+     * admin wallet up by userId alone and takes whatever row comes back
+     * first — on a bad day that is a Tron address receiving a Base sweep.
+     */
+    const adminWallet = await prisma.wallet.findFirst({
+        where: { userId: config.Admin_Id, currencyId: currency.id },
+        select: { depositAddress: true },
+    });
+
+
+    const sweeper = smartWalletSweeper({
+        send: (r) => stack.sender ? stack.sender.sendAsset(r) : Promise.reject(
+            new Error('No Smart Wallet sender configured')),
+    });
+
+    try {
+        const outcome = await sweeper.sweep({
+            userId,
+            chain,
+            // The job already carries the contract. Re-deriving it from
+            // CHAIN_CONFIG here would be a second source for the same fact,
+            // and the failure mode of the two disagreeing is a sweep that
+            // moves the wrong asset.
+            token: contractAddress || 'NATIVE',
+            amount,
+            treasury: adminWallet?.depositAddress ?? '',
+            // The sweep log id, so a BullMQ retry reuses it and the sender
+            // refuses the second attempt as a duplicate rather than sweeping
+            // twice.
+            reference: `sweep-${sweepLogId}`,
+        });
+
+        if (!outcome.swept) {
+            await prisma.sweepLog.update({
+                where: { id: sweepLogId },
+                data: {
+                    status: 'DEFERRED',
+                    error: outcome.deferred?.reason ?? 'deferred',
+                },
+            }).catch(() => {});
+            logger.warn('[sweep] deferred', {
+                userId, chain, code: outcome.deferred?.code,
+            });
+            return { handled: true, txId: null };
+        }
+
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            // SUCCESS, not COMPLETED — the vocabulary the rest of this file
+            // and the schema comment already use. A second spelling for the
+            // same state is how a status filter starts missing rows.
+            data: { status: 'SUCCESS', sweepTxId: outcome.result?.hash ?? null },
+        }).catch(() => {});
+
+        return { handled: true, txId: outcome.result?.hash ?? null };
+    } catch (err) {
+        await prisma.sweepLog.update({
+            where: { id: sweepLogId },
+            data: { status: 'FAILED', error: (err as Error)?.message?.slice(0, 500) },
+        }).catch(() => {});
+        throw err;
+    }
+}

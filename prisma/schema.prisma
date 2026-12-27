@@ -1560,7 +1560,18 @@ model SweepLog {
   amount      String
   stablecoin  String
   chain       String
-  status      String // QUEUED | PROCESSING | SUCCESS | FAILED
+  /// QUEUED | PROCESSING | SUCCESS | FAILED | DEFERRED
+  ///
+  /// DEFERRED means the sweep was REFUSED, not attempted, and the funds are
+  /// safe where they are. The only cause today is a chain Tatum does not
+  /// sponsor: a Tron USDT transfer burns about 6.7 TRX of the sending
+  /// wallet's own balance, and a user's wallet receives USDT holding none.
+  /// Sweeping it needs TRX sent there first, which is a funding decision
+  /// with a per-user cost rather than something a sweep should take on.
+  ///
+  /// It is NOT a failure and should not be retried blindly — retrying
+  /// without funding the wallet produces the same refusal.
+  status      String
   error       String?
   createdAt   DateTime @default(now())
 
