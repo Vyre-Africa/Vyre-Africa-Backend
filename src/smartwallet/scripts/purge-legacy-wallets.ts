@@ -59,7 +59,10 @@ async function main() {
         updateMany(a?: unknown): Promise<{ count: number }>;
     };
     type Db = Record<string, Delegate> & {
-        $transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T>;
+        $transaction<T>(
+            fn: (tx: unknown) => Promise<T>,
+            opts?: { timeout?: number; maxWait?: number },
+        ): Promise<T>;
         $disconnect(): Promise<void>;
     };
     const prisma = (await import('../../config/prisma.client')).default as never as Db;
@@ -426,6 +429,25 @@ async function main() {
         }
         done['wallet'] = (await t.wallet.deleteMany({ where: scope })).count;
         return done;
+    }, {
+        /**
+         * Prisma's interactive transaction defaults to FIVE SECONDS, and the
+         * first real attempt spent 6,246 ms before being killed on the
+         * seventh statement. Nine statements against a remote database is
+         * nine round trips, and `block` alone was a hundred rows.
+         *
+         * Two minutes. This is a one-off maintenance operation on a few
+         * hundred rows, run deliberately, and the alternative to one long
+         * transaction is several short ones — which is the alternative to
+         * atomicity. A purge that half-succeeds leaves wallets deleted with
+         * their transactions still pointing at them, or the reverse, and
+         * nothing to tell you which.
+         *
+         * maxWait is how long to wait for a pooled connection before
+         * starting, which is unrelated and short.
+         */
+        timeout: 120_000,
+        maxWait: 10_000,
     });
     } catch (err) {
         /**
