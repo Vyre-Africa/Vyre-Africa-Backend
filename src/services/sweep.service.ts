@@ -868,13 +868,13 @@ async function fundNativeForSweep(args: {
         return { ok: false, reason: `No Tatum endpoint configured for ${chain}` };
     }
 
-    const readBalance = async (): Promise<number> => {
+    const readBalanceAt = async (addr: string): Promise<number> => {
         try {
             // Tatum's shapes differ per chain and have moved before, so every
             // candidate is tried rather than one assumed. An unreadable
             // balance returns NaN and is treated as unknown, not as zero —
             // zero would fund a wallet that may already be funded.
-            const data = await tatumGet(`${endpoint.replace('/address', '')}/account/${toAddress}`);
+            const data = await tatumGet(`${endpoint.replace('/address', '')}/account/${addr}`);
             const raw = data?.balance ?? data?.trx ?? data?.available ?? null;
             if (raw === null || raw === undefined) return NaN;
             const n = parseFloat(String(raw));
@@ -886,40 +886,165 @@ async function fundNativeForSweep(args: {
         }
     };
 
+    const readBalance = () => readBalanceAt(toAddress);
+
     const before = await readBalance();
     if (Number.isFinite(before) && before >= floor) {
         return { ok: true, reason: `already holds ${before} ${native}` };
     }
 
-    const nativeCurrency = await prisma.currency.findFirst({
-        where: { ISO: native, chain },
-        select: { id: true },
-    });
-    if (!nativeCurrency) {
-        return { ok: false, reason: `No ${native} currency row, so the treasury has no wallet to send from` };
-    }
-
-    const treasury = await prisma.wallet.findFirst({
-        where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
-        select: { id: true },
-    });
-    if (!treasury) {
-        /**
-         * The admin's own native wallet is the source. Every admin wallet
-         * went in the purge, so this is expected until they are recreated —
-         * and it must REFUSE rather than improvise a sender.
-         */
-        return { ok: false, reason: `The treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
-    }
-
+    /**
+     * How much gas is left, before spending some of it.
+     *
+     * The reserve sits at the treasury's namespace address with no row and no
+     * ledger entry, so nothing else in the system would ever mention it
+     * running low — sweeps would just start failing, one user at a time, with
+     * a provider error that names no cause.
+     *
+     * Checked HERE rather than on a schedule because this is the moment the
+     * answer matters and the moment it changes. Reported in sweeps remaining,
+     * not coins, because that is the number you can act on.
+     */
     try {
-        await sweepService.transferFromMaster({
+        const { gasReserve, blocksSweep } = await import('../smartwallet/ops/gas-reserve');
+        const { smartWalletStack } = await import('../smartwallet');
+        const stack = await smartWalletStack();
+        const record = await stack.clients.get(config.Admin_Id);
+        const { namespaceFor } = await import('../smartwallet/config/chains');
+        const treasuryAddress = record?.addresses?.[namespaceFor(chain as never)];
+
+        if (treasuryAddress) {
+            const reserve = gasReserve({
+                chain: chain as never,
+                address: treasuryAddress,
+                // null, not NaN: gas-reserve treats null as UNREADABLE and
+                // refuses to call it empty. Passing NaN through would reach
+                // the same branch, but only by accident.
+                balance: await readBalanceAt(treasuryAddress)
+                    .then((b) => (Number.isFinite(b) ? b : null)),
+                perSweep: required,
+            });
+
+            if (reserve.status === 'ok') {
+                logger.info('Treasury gas reserve', reserve);
+            } else {
+                // warn, not info: these are the ones somebody has to see.
+                logger.warn(`Treasury gas reserve: ${reserve.summary}`, reserve);
+            }
+
+            /**
+             * Only `empty` refuses. A critical reserve still covers the
+             * transfer being asked for, and blocking it would strand a user's
+             * funds to protect a threshold. An unreadable balance proceeds
+             * too — the send tests the money better than a failed read does.
+             */
+            if (blocksSweep(reserve)) {
+                return {
+                    ok: false,
+                    reason:
+                        `The treasury has no ${native} left on ${chain} (${treasuryAddress}). ` +
+                        `Fund it, then retry — nothing was sent.`,
+                };
+            }
+        }
+    } catch (err) {
+        // Never let the WATCHING of the reserve stop the SPENDING of it.
+        logger.warn('Could not read the treasury gas reserve', {
             chain,
-            currencyId: nativeCurrency.id,
-            toAddress,
-            amount: String(required),
-            ISO: native,
+            error: (err as Error)?.message?.slice(0, 200),
         });
+    }
+
+    /**
+     * Which signer? Ask a wallet row, not the feature flag.
+     *
+     * The treasury moved to Smart Wallets on 2026-12-28, but wallets created
+     * BEFORE that are still HD and still hold funds. Reading
+     * SMARTWALLET_ENABLED here would mis-sign for those: the flag says what
+     * new wallets get, not what a given row is.
+     *
+     * ANY treasury wallet on this chain answers the question, which is the
+     * point of what follows. Under Smart Wallets every currency on a chain
+     * shares one namespace address, so the USDT row and a TRX row would be
+     * the same address and the same key — there is nothing a native row could
+     * tell us that a token row cannot.
+     */
+    const { isSmartWallet } = await import('../smartwallet/compat/wallet-kind');
+
+    const anyTreasuryOnChain = await prisma.wallet.findFirst({
+        where: { userId: config.Admin_Id, currency: { chain } },
+        select: { derivationKey: true },
+    });
+    if (!anyTreasuryOnChain) {
+        return { ok: false, reason: `The treasury has no wallet at all on ${chain}. Create one, then retry.` };
+    }
+
+    const treasuryIsHd = !isSmartWallet(anyTreasuryOnChain);
+
+    /**
+     * ── Under Smart Wallets there is NO ${native} row, deliberately ──
+     *
+     * sendAsset() keys on userId + chain and asks the SDK to sign. It needs
+     * no Wallet row to find an address, and no Currency row either: the asset
+     * is just `token: 'NATIVE'`.
+     *
+     * So the TRX stays hidden — it sits at the treasury's Tron namespace
+     * address, beside the USDT, with no wallet row, no virtual account and no
+     * balance to reconcile. That is the right shape for it: gas is an
+     * operating expense, not an asset held on anyone's behalf, and a row
+     * would invite it onto a balance sheet where it does not belong.
+     *
+     * The consequence, stated so nobody discovers it in a reconciliation:
+     * TRX spent on gas appears in NO ledger. To see what it costs, read the
+     * address on-chain.
+     *
+     * The HD path still needs both rows, because it finds its key by
+     * derivation index off a wallet row. Those lookups therefore live inside
+     * that branch, not above it.
+     */
+    try {
+        if (treasuryIsHd) {
+            const nativeCurrency = await prisma.currency.findFirst({
+                where: { ISO: native, chain },
+                select: { id: true },
+            });
+            if (!nativeCurrency) {
+                return { ok: false, reason: `No ${native} currency row, which the HD treasury needs to find its sending wallet` };
+            }
+
+            const treasury = await prisma.wallet.findFirst({
+                where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
+                select: { id: true },
+            });
+            if (!treasury) {
+                return { ok: false, reason: `The HD treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
+            }
+
+            await sweepService.transferFromMaster({
+                chain,
+                currencyId: nativeCurrency.id,
+                toAddress,
+                amount: String(required),
+                ISO: native,
+            });
+        } else {
+            const { smartWalletStack } = await import('../smartwallet');
+            const stack = await smartWalletStack();
+            /**
+             * `reference` is ours, not Tatum's: SendAssetsBody carries no
+             * idempotency key, so a retried sweep would fund twice. Keyed on
+             * the recipient and the round amount, which is what makes a
+             * repeat of THIS funding a duplicate.
+             */
+            await stack.sender.sendAsset({
+                userId: config.Admin_Id,
+                chain: chain as never,
+                to: toAddress,
+                token: 'NATIVE',
+                amount: String(required),
+                reference: `gasfund:${chain}:${toAddress}:${required}`,
+            });
+        }
     } catch (err) {
         return { ok: false, reason: `Could not send ${native}: ${(err as Error)?.message?.slice(0, 200)}` };
     }

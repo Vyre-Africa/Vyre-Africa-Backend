@@ -15,6 +15,7 @@ import {
 } from '../compat/currencies';
 import { smartWalletAddresses } from '../compat/address';
 import { smartWalletSweeper, canSweepWithoutGas } from '../compat/sweep';
+import { walletKind, isSmartWallet } from '../compat/wallet-kind';
 import { clientStore, memoryClientPort } from '../store/clients';
 import { envKeyProvider } from '../store/shares';
 import { SmartWalletError } from '../core/errors';
@@ -313,6 +314,26 @@ async function main() {
         t('sponsorship comes from the chain table, not a list here',
           [canSweepWithoutGas('BASE'), canSweepWithoutGas('SOLANA'), canSweepWithoutGas('TRON')],
           [true, true, false]);
+    }
+
+    {
+        /**
+         * The treasury discriminator. Index 0 is the case that matters: it is
+         * a VALID HD index and it is falsy, so `!derivationKey` would call the
+         * oldest address on an xpub a Smart Wallet and sign it with a share
+         * that does not exist.
+         */
+        t('derivationKey 0 is HD, not smart', walletKind({ derivationKey: 0 }), 'hd');
+        t('a positive index is HD', walletKind({ derivationKey: 7 }), 'hd');
+        t('null is a Smart Wallet', walletKind({ derivationKey: null }), 'smart');
+        t('isSmartWallet agrees across all three',
+          [isSmartWallet({ derivationKey: 0 }),
+           isSmartWallet({ derivationKey: 7 }),
+           isSmartWallet({ derivationKey: null })],
+          [false, false, true]);
+        t('the falsy trap would have inverted index 0',
+          [!({ derivationKey: 0 }).derivationKey, isSmartWallet({ derivationKey: 0 })],
+          [true, false]);
     }
 
     console.log(`\n${pass} passed, ${fail} failed`);
