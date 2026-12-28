@@ -46,7 +46,13 @@ export type ProvisionJobData = {
 
 const SUBJECT_TYPE = 'WALLET_PROVISION';
 
-type Failure = { currencyId: string; iso: string; reason: string };
+/**
+ * `chain` is carried because the screen that reads this is organised by
+ * NETWORK, not by currency. "USDC failed" names nothing a user can act on
+ * when USDC exists on five chains; "Polygon didn't attach" names exactly
+ * one thing and exactly one retry.
+ */
+type Failure = { currencyId: string; iso: string; chain: string | null; reason: string };
 
 /**
  * Create the wallets for a request.
@@ -79,7 +85,8 @@ export async function runWalletProvision(data: ProvisionJobData): Promise<void> 
     });
     if (!requested) {
         await fail(jobRecordId, userId, [{
-            currencyId: requestedCurrencyId, iso: '?', reason: 'Currency not found',
+            currencyId: requestedCurrencyId, iso: '?', chain: null,
+            reason: 'Currency not found',
         }]);
         return;
     }
@@ -144,9 +151,12 @@ export async function runWalletProvision(data: ProvisionJobData): Promise<void> 
              * an investigation.
              */
             const reason = (err as Error)?.message ?? 'unknown';
-            failures.push({ currencyId: currency.id, iso: currency.ISO, reason });
+            failures.push({
+                currencyId: currency.id, iso: currency.ISO, chain: currency.chain, reason,
+            });
             logger.warn('[provision] a wallet failed', {
-                userId, jobRecordId, currencyId: currency.id, iso: currency.ISO, reason,
+                userId, jobRecordId, currencyId: currency.id,
+                iso: currency.ISO, chain: currency.chain, reason,
             });
         }
 

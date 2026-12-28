@@ -139,6 +139,72 @@ class WalletController {
         return res.status(200).json({ success: true, data: null });
       }
 
+      /**
+       * The per-NETWORK view, built here rather than stored.
+       *
+       * The job records counts and failures; the screen that reads it draws
+       * a card with a chip per network. Deriving the networks at read time
+       * keeps the job table as it is and keeps one source of truth: a chain
+       * is done when a WALLET EXISTS for it, not when a counter said so.
+       *
+       * Every failure here is swallowed. This is a progress endpoint polled
+       * every 2.5 seconds — if the extra detail cannot be worked out, the
+       * counts still answer the question the screen was built on, and a
+       * provisioning run should not look broken because its decoration
+       * failed.
+       */
+      let networks: Array<{ chain: string; iso: string; state: 'done' | 'failed' | 'pending'; reason?: string }> = [];
+      let address: string | null = null;
+      let requestedIso: string | null = null;
+
+      try {
+        const requested = await prisma.currency.findUnique({
+          where: { id: job.requestedCurrencyId },
+          select: { ISO: true, chain: true },
+        });
+        requestedIso = requested?.ISO ?? null;
+
+        if (requested?.chain) {
+          const { smartWalletsEnabled } = await import('../smartwallet');
+          const { currenciesToCreateFor, isServed } = await import('../smartwallet/compat/currencies');
+
+          const chains = smartWalletsEnabled() && isServed(requested.chain as never)
+            ? [...new Set(currenciesToCreateFor(requested.chain as never)
+                .map((g: any) => g.chain as string))]
+            : [requested.chain];
+
+          type PlannedRow = { id: string; ISO: string; chain: string | null };
+          const planned = await prisma.currency.findMany({
+            where: { chain: { in: chains } },
+            select: { id: true, ISO: true, chain: true },
+          }) as PlannedRow[];
+
+          type HeldRow = { currencyId: string | null; depositAddress: string | null };
+          const held = await prisma.wallet.findMany({
+            where: { userId: user.id, currencyId: { in: planned.map((c: PlannedRow) => c.id) } },
+            select: { currencyId: true, depositAddress: true },
+          }) as HeldRow[];
+          const heldIds = new Set(held.map((w: HeldRow) => w.currencyId));
+          address = held.find((w: HeldRow) => w.depositAddress)?.depositAddress ?? null;
+
+          const failedBy = new Map<string, string>();
+          for (const f of (job.failures as any[] | null) ?? []) {
+            if (f?.currencyId) failedBy.set(f.currencyId, f.reason ?? 'unknown');
+          }
+
+          networks = planned.map((c: PlannedRow) => ({
+            chain: c.chain as string,
+            iso: c.ISO,
+            state: heldIds.has(c.id) ? 'done' : failedBy.has(c.id) ? 'failed' : 'pending',
+            ...(failedBy.has(c.id) ? { reason: failedBy.get(c.id) } : {}),
+          }));
+        }
+      } catch (err: any) {
+        logger.warn('provisioningStatus could not build the network view', {
+          userId: user?.id, jobId: job.id, error: err?.message,
+        });
+      }
+
       return res.status(200).json({
         success: true,
         data: {
@@ -146,6 +212,11 @@ class WalletController {
           status: job.status,
           planned: job.planned,
           done: job.created + job.skipped,
+          /** What the card is titled, and the address it carries. */
+          iso: requestedIso,
+          address,
+          /** One entry per network, which is how the screen is laid out. */
+          networks,
           created: job.created,
           skipped: job.skipped,
           failed: job.failed,
