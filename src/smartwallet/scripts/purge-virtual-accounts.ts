@@ -43,8 +43,18 @@ const argv = nodeProcess.argv.slice(2);
 const has = (f: string) => argv.includes(`--${f}`);
 const EXECUTE = has('execute');
 const DUMP = has('dump');
-const INCLUDE_FIAT = has('include-fiat');
-const INCLUDE_LIVE = has('include-live');
+/**
+ * --everything: a true clean slate. Fiat included, live-backed accounts
+ * included, and the orders attached to the blocks are DELETED rather than
+ * unlinked, along with their logs and awaiting rows.
+ *
+ * Asked for deliberately on 2026-12-28 to start the ledger over. It takes
+ * real customer balances with it — 35,425.95 NGN among them — so it is one
+ * explicit flag rather than something reachable by combining two others.
+ */
+const EVERYTHING = has('everything');
+const INCLUDE_FIAT = has('include-fiat') || EVERYTHING;
+const INCLUDE_LIVE = has('include-live') || EVERYTHING;
 const RULE = '─'.repeat(72);
 
 /** Everything that is not a crypto asset. Matched case-insensitively. */
@@ -68,6 +78,9 @@ async function main() {
 
     console.log(RULE);
     console.log(`PURGE VIRTUAL ACCOUNTS — ${EXECUTE ? '🔴 EXECUTE' : 'REPORT ONLY'}`);
+    if (EVERYTHING) {
+        console.log('--everything: FIAT INCLUDED. Orders, their logs and awaiting rows deleted.');
+    }
     console.log(RULE);
 
     // ── 1. Who is in scope ───────────────────────────────────────────
@@ -193,15 +206,74 @@ async function main() {
         virtualAccount: targets.length,
     };
 
-    const ordersToUnlink = blockIds.length
-        ? await prisma.order.count({ where: { blockId: { in: blockIds } } })
+    const orderRows = blockIds.length
+        ? await prisma.order.findMany({ where: { blockId: { in: blockIds } }, select: { id: true } }) as Array<{ id: string }>
+        : [];
+    const orderIds = orderRows.map((o) => o.id);
+
+    // Unlinked by default; deleted under --everything. OrderLog and Awaiting
+    // both point at Order, so they go first either way when it is deleted.
+    const ordersToUnlink = EVERYTHING ? 0 : orderIds.length;
+    const ordersToDelete = EVERYTHING ? orderIds.length : 0;
+    const orderLogs = EVERYTHING && orderIds.length
+        ? await prisma.orderLog.count({ where: { orderId: { in: orderIds } } })
+        : 0;
+    const awaitings = EVERYTHING && orderIds.length
+        ? await prisma.awaiting.count({ where: { orderId: { in: orderIds } } })
+        : 0;
+
+    /**
+     * Ledger entries that straddle the line.
+     *
+     * Double entry means ONE row names BOTH sides. An off-ramp writes a
+     * single entry debiting the USDC account and crediting the NGN one. The
+     * USDC account is in scope; the NGN account is preserved — and the entry
+     * must still go, because debitAccountId is a required foreign key to an
+     * account about to be deleted. Keeping it is not an option the database
+     * offers.
+     *
+     * So a preserved balance survives as a NUMBER while the record of how it
+     * got there does not. That is a real loss, it is invisible in a count of
+     * rows, and it is the kind of thing found months later by someone trying
+     * to explain a figure. Counted separately and said out loud.
+     */
+    const preservedIds = [...skippedFiat, ...skippedLive].map((a) => a.id);
+    const crossing = preservedIds.length
+        ? await prisma.ledgerEntry.count({
+              where: {
+                  AND: [
+                      ledgerWhere,
+                      {
+                          OR: [
+                              { debitAccountId: { in: preservedIds } },
+                              { creditAccountId: { in: preservedIds } },
+                          ],
+                      },
+                  ],
+              },
+          })
         : 0;
 
     console.log('\n  Rows that would be deleted:');
     for (const [k, v] of Object.entries(counts)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+    if (crossing) {
+        console.log(`\n  ⚠ ${crossing} of those ${counts.ledgerEntry} ledger entries also name an account`);
+        console.log('    you are PRESERVING — almost certainly fiat. They are one half of a');
+        console.log('    double entry whose other half is being deleted, so they cannot be kept:');
+        console.log('    the account they point at is going away.');
+        console.log('');
+        console.log('    The preserved balances are not changed. Their HISTORY is what goes.');
+        console.log('    If that history matters, --dump archives these rows first.');
+    }
     if (ordersToUnlink) {
         console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
         console.log('  (blockId set to null), not deleted — an order is a business record.');
+    }
+    if (EVERYTHING && (ordersToDelete || orderLogs || awaitings)) {
+        console.log('\n  --everything also deletes:');
+        console.log(`    ${String(awaitings).padStart(6)}  awaiting`);
+        console.log(`    ${String(orderLogs).padStart(6)}  orderLog`);
+        console.log(`    ${String(ordersToDelete).padStart(6)}  order`);
     }
 
     // ── 3. Archive ───────────────────────────────────────────────────
@@ -215,6 +287,17 @@ async function main() {
             accounts: targets,
             skippedFiat, skippedLive,
             transactionIds: txIds,
+            /**
+             * The rows that cannot be reconstructed from anywhere else. The
+             * accounts are re-creatable; this history is not.
+             */
+            ledgerEntries: await prisma.ledgerEntry.findMany({ where: ledgerWhere }),
+            orders: orderIds.length
+                ? await prisma.order.findMany({ where: { id: { in: orderIds } } })
+                : [],
+            virtualTransactions: txIds.length
+                ? await prisma.virtualTransaction.findMany({ where: { id: { in: txIds } } })
+                : [],
         }, null, 2));
         console.log(`\n  Archive written: ${file}`);
     }
@@ -255,6 +338,26 @@ async function main() {
             }
             if (counts.ledgerEntry) {
                 done.ledgerEntry = (await tx.ledgerEntry.deleteMany({ where: ledgerWhere })).count;
+            }
+            /**
+             * Order order: OrderLog and Awaiting both point at Order, and
+             * Order points at Block. Children first or the foreign keys
+             * refuse, and the whole transaction rolls back.
+             */
+            if (awaitings) {
+                done.awaiting = (await tx.awaiting.deleteMany({
+                    where: { orderId: { in: orderIds } },
+                })).count;
+            }
+            if (orderLogs) {
+                done.orderLog = (await tx.orderLog.deleteMany({
+                    where: { orderId: { in: orderIds } },
+                })).count;
+            }
+            if (ordersToDelete) {
+                done.order = (await tx.order.deleteMany({
+                    where: { id: { in: orderIds } },
+                })).count;
             }
             if (ordersToUnlink) {
                 done.ordersUnlinked = (await tx.order.updateMany({
