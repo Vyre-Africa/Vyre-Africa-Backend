@@ -246,17 +246,77 @@ class stableCoinService
                     return copy;
                 };
 
+                /**
+                 * Tatum allows ONE subscription per address per chain.
+                 *
+                 * Its uniqueness key uses the chain's NATIVE currency, not
+                 * the token — the refusal reads "currency ETH_BASE", never
+                 * USDC — so a second subscription for the same address on
+                 * the same chain is refused however the token differs:
+                 *
+                 *   403 subscription.exists.on.address-and-currency
+                 *   ...address 0xe97a…, currency ETH_BASE and url … already
+                 *   exists (6b323a3ad76e3d5b55f847f3).
+                 *
+                 * This could not happen under HD, where every wallet had its
+                 * own address and so its own subscription. Smart Wallets
+                 * pool ONE address across all six EVM chains, so the first
+                 * token on a chain subscribes and every other token on that
+                 * chain is refused. The 2026-12-28 11:51 run showed it
+                 * precisely: exactly one wallet per chain succeeded.
+                 *
+                 * The existing subscription already covers this address on
+                 * this chain for every token, so the refusal is not an error
+                 * — it is Tatum saying the work is done. The id is in the
+                 * message, and we adopt it.
+                 *
+                 * The consequence lives in event.service: wallets now SHARE
+                 * a subscriptionId, so the webhook cannot identify a wallet
+                 * by it any more.
+                 */
+                const adoptExisting = (err: any): string | null => {
+                    if (err?.response?.status !== 403) return null;
+                    const body = err?.response?.data;
+                    if (body?.errorCode !== 'subscription.exists.on.address-and-currency') return null;
+                    const found = /already exists \(([a-zA-Z0-9]{8,})\)/.exec(String(body?.message ?? ''));
+                    if (!found) {
+                        // The code matched but the id did not. Say so rather
+                        // than inventing one — a wallet with no subscription
+                        // id receives no deposits.
+                        logger.warn('Tatum reports an existing subscription but no id could be read', {
+                            chain, address, message: String(body?.message ?? '').slice(0, 300),
+                        });
+                        return null;
+                    }
+                    return found[1];
+                };
+
+                /** One POST, with both refusals handled. */
+                const send = async (body: any): Promise<any> => {
+                    try {
+                        const response = await post(body);
+                        return response.data;
+                    } catch (err: any) {
+                        const existing = adoptExisting(err);
+                        if (existing) {
+                            logger.info('Reusing the subscription already covering this address', {
+                                chain, address, subscriptionId: existing,
+                            });
+                            return { id: existing, reused: true };
+                        }
+                        throw err;
+                    }
+                };
+
+                const full = { type: 'INCOMING_FUNGIBLE_TX', attr };
+                const plain = { type: 'INCOMING_FUNGIBLE_TX', attr: stripAdvanced(attr) };
+
                 if (stableCoinService.chainsWithoutAdvancedAttrs.has(chain)) {
-                    const response = await post({
-                        type: 'INCOMING_FUNGIBLE_TX',
-                        attr: stripAdvanced(attr),
-                    });
-                    return response.data;
+                    return await send(plain);
                 }
 
                 try {
-                    const response = await post({ type: 'INCOMING_FUNGIBLE_TX', attr });
-                    return response.data;
+                    return await send(full);
                 } catch (err: any) {
                     const body = err?.response?.data;
                     const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
@@ -274,11 +334,7 @@ class stableCoinService
                         note: 'Filtering falls to validateContract() in the webhook handler.',
                     });
 
-                    const response = await post({
-                        type: 'INCOMING_FUNGIBLE_TX',
-                        attr: stripAdvanced(attr),
-                    });
-                    return response.data;
+                    return await send(plain);
                 }
             })(),
 
