@@ -53,9 +53,36 @@ const DUMP = has('dump');
  * explicit flag rather than something reachable by combining two others.
  */
 const EVERYTHING = has('everything');
+/**
+ * Delete EVERY order, not just those reachable from the blocks in scope.
+ *
+ * Orders are not linked to a virtual account at all — they hang off User,
+ * Pair and Block. The wallet purge already took the blocks, so with zero
+ * blocks left there is no path from an account to an order, and
+ * --everything deletes none. That is a surprise worth a flag of its own
+ * rather than widening --everything to reach things it cannot see.
+ */
+const ORDERS_ALL = has('orders-all');
 const INCLUDE_FIAT = has('include-fiat') || EVERYTHING;
 const INCLUDE_LIVE = has('include-live') || EVERYTHING;
 const RULE = '─'.repeat(72);
+
+/**
+ * Refuse a flag this script does not know.
+ *
+ * `--everything` was passed to a copy that predated it, so it was ignored in
+ * silence and the run reported the DEFAULT scope — which looked like a
+ * considered answer rather than a flag that went nowhere. On a script whose
+ * job is deleting things, a misunderstood argument has to be loud.
+ */
+const KNOWN = ['execute', 'dump', 'include-fiat', 'include-live', 'everything', 'orders-all'];
+const unknown = argv.filter((a) => a.startsWith('--') && !KNOWN.includes(a.slice(2)));
+if (unknown.length) {
+    console.log(`\n  ✗ Unknown flag: ${unknown.join(' ')}`);
+    console.log(`    Known: ${KNOWN.map((k) => `--${k}`).join(' ')}`);
+    console.log('    If you expected this flag to exist, git pull — nothing was read.\n');
+    nodeProcess.exit(1);
+}
 
 /** Everything that is not a crypto asset. Matched case-insensitively. */
 const FIAT = ['NGN', 'USD', 'GHS', 'KES', 'ZAR', 'XAF', 'XOF', 'EUR', 'GBP', 'CAD'];
@@ -80,6 +107,9 @@ async function main() {
     console.log(`PURGE VIRTUAL ACCOUNTS — ${EXECUTE ? '🔴 EXECUTE' : 'REPORT ONLY'}`);
     if (EVERYTHING) {
         console.log('--everything: FIAT INCLUDED. Orders, their logs and awaiting rows deleted.');
+    }
+    if (ORDERS_ALL) {
+        console.log('--orders-all: EVERY order in the database, not only those in scope.');
     }
     console.log(RULE);
 
@@ -206,19 +236,21 @@ async function main() {
         virtualAccount: targets.length,
     };
 
-    const orderRows = blockIds.length
-        ? await prisma.order.findMany({ where: { blockId: { in: blockIds } }, select: { id: true } }) as Array<{ id: string }>
-        : [];
+    const orderRows = ORDERS_ALL
+        ? await prisma.order.findMany({ select: { id: true } }) as Array<{ id: string }>
+        : blockIds.length
+            ? await prisma.order.findMany({ where: { blockId: { in: blockIds } }, select: { id: true } }) as Array<{ id: string }>
+            : [];
     const orderIds = orderRows.map((o) => o.id);
 
     // Unlinked by default; deleted under --everything. OrderLog and Awaiting
     // both point at Order, so they go first either way when it is deleted.
-    const ordersToUnlink = EVERYTHING ? 0 : orderIds.length;
-    const ordersToDelete = EVERYTHING ? orderIds.length : 0;
-    const orderLogs = EVERYTHING && orderIds.length
+    const ordersToUnlink = (EVERYTHING || ORDERS_ALL) ? 0 : orderIds.length;
+    const ordersToDelete = (EVERYTHING || ORDERS_ALL) ? orderIds.length : 0;
+    const orderLogs = (EVERYTHING || ORDERS_ALL) && orderIds.length
         ? await prisma.orderLog.count({ where: { orderId: { in: orderIds } } })
         : 0;
-    const awaitings = EVERYTHING && orderIds.length
+    const awaitings = (EVERYTHING || ORDERS_ALL) && orderIds.length
         ? await prisma.awaiting.count({ where: { orderId: { in: orderIds } } })
         : 0;
 
@@ -254,8 +286,28 @@ async function main() {
           })
         : 0;
 
+    /**
+     * Totals for the whole database, beside the in-scope counts.
+     *
+     * "0 block" is ambiguous on its own: it could mean none are linked to
+     * these accounts, or none exist. Those call for different decisions, and
+     * the first one quietly made --everything a no-op for orders.
+     */
+    const totalBlocks = await prisma.block.count();
+    const totalOrders = await prisma.order.count();
+
     console.log('\n  Rows that would be deleted:');
     for (const [k, v] of Object.entries(counts)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+    if (totalBlocks !== counts.block || totalOrders !== ordersToDelete + ordersToUnlink) {
+        console.log('\n  For comparison, what exists in the whole database:');
+        console.log(`    ${String(totalBlocks).padStart(6)}  block      (${counts.block} reachable from these accounts)`);
+        console.log(`    ${String(totalOrders).padStart(6)}  order      (${ordersToDelete + ordersToUnlink} in scope)`);
+        if (totalOrders > 0 && ordersToDelete + ordersToUnlink === 0) {
+            console.log('\n    Orders hang off User, Pair and Block — never off a virtual');
+            console.log('    account. With no blocks left there is no path to them, so');
+            console.log('    --everything reaches none. Use --orders-all to delete them all.');
+        }
+    }
     if (crossing) {
         console.log(`\n  ⚠ ${crossing} of those ${counts.ledgerEntry} ledger entries also name an account`);
         console.log('    you are PRESERVING — almost certainly fiat. They are one half of a');
@@ -269,7 +321,7 @@ async function main() {
         console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
         console.log('  (blockId set to null), not deleted — an order is a business record.');
     }
-    if (EVERYTHING && (ordersToDelete || orderLogs || awaitings)) {
+    if ((EVERYTHING || ORDERS_ALL) && (ordersToDelete || orderLogs || awaitings)) {
         console.log('\n  --everything also deletes:');
         console.log(`    ${String(awaitings).padStart(6)}  awaiting`);
         console.log(`    ${String(orderLogs).padStart(6)}  orderLog`);

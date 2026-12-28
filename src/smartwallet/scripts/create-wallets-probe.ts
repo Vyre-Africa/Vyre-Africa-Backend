@@ -45,6 +45,19 @@ const CREATE = has('create');
 const KEEP_GOING = has('keep-going');
 const RULE = '─'.repeat(72);
 
+// Same reason as the purge script: a flag that silently does nothing looks
+// like an answer. Value-taking flags are skipped by checking the preceding
+// argument, so `--currency USDC` does not flag USDC as unknown.
+const KNOWN = ['create', 'keep-going', 'user', 'currency', 'chain'];
+const unknownFlags = argv.filter((a, i) =>
+    a.startsWith('--') && !KNOWN.includes(a.slice(2)) && !argv[i - 1]?.startsWith('--'),
+);
+if (unknownFlags.length) {
+    console.log(`\n  ✗ Unknown flag: ${unknownFlags.join(' ')}`);
+    console.log(`    Known: ${KNOWN.map((k) => `--${k}`).join(' ')}\n`);
+    nodeProcess.exit(1);
+}
+
 /** Print an error the way the logger now does: everything useful, no keys. */
 function explain(err: unknown): string[] {
     const out: string[] = [];
