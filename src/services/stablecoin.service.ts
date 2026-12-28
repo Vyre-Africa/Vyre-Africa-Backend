@@ -278,33 +278,74 @@ class stableCoinService
                     if (err?.response?.status !== 403) return null;
                     const body = err?.response?.data;
                     if (body?.errorCode !== 'subscription.exists.on.address-and-currency') return null;
+                    /**
+                     * The id is USUALLY in the message, in parentheses —
+                     * but not always. Measured 2026-12-28: four chains
+                     * returned "already exists (6b323f51…)" and
+                     * polygon-mainnet returned "already exists." with no id
+                     * at all. Same errorCode, same situation, different
+                     * message.
+                     *
+                     * So a missing id here is not a failure; it just means
+                     * asking Tatum directly instead. Returning '' says
+                     * "already exists, id unknown" — distinct from null,
+                     * which means this was not an already-exists refusal.
+                     */
                     const found = /already exists \(([a-zA-Z0-9]{8,})\)/.exec(String(body?.message ?? ''));
-                    if (!found) {
-                        // The code matched but the id did not. Say so rather
-                        // than inventing one — a wallet with no subscription
-                        // id receives no deposits.
-                        logger.warn('Tatum reports an existing subscription but no id could be read', {
-                            chain, address, message: String(body?.message ?? '').slice(0, 300),
-                        });
-                        return null;
-                    }
-                    return found[1];
+                    return found ? found[1] : '';
                 };
 
-                /** One POST, with both refusals handled. */
+                /**
+                 * Ask Tatum which subscription already covers this address
+                 * on this chain.
+                 *
+                 * Needed because the refusal does not always name it. Pages
+                 * through the account's subscriptions and matches on address
+                 * — case-insensitively, since Tatum lowercases EVM addresses
+                 * — and chain.
+                 */
+                const findExisting = async (): Promise<string | null> => {
+                    const wanted = address.toLowerCase();
+                    const pageSize = 50;
+                    for (let offset = 0; offset < 500; offset += pageSize) {
+                        const { data } = await this.tatumAxiosV4.get('/subscription', {
+                            params: { pageSize, offset },
+                        });
+                        const page: any[] = Array.isArray(data) ? data : (data?.data ?? []);
+                        const hit = page.find((sub) =>
+                            sub?.type === 'INCOMING_FUNGIBLE_TX' &&
+                            String(sub?.attr?.address ?? '').toLowerCase() === wanted &&
+                            sub?.attr?.chain === chain);
+                        if (hit?.id) return hit.id;
+                        if (page.length < pageSize) break;
+                    }
+                    return null;
+                };
+
+                /** One POST, with every refusal handled. */
                 const send = async (body: any): Promise<any> => {
                     try {
                         const response = await post(body);
                         return response.data;
                     } catch (err: any) {
                         const existing = adoptExisting(err);
-                        if (existing) {
-                            logger.info('Reusing the subscription already covering this address', {
-                                chain, address, subscriptionId: existing,
-                            });
-                            return { id: existing, reused: true };
+                        if (existing === null) throw err;   // not an already-exists refusal
+
+                        // '' means it exists but the message did not say which.
+                        const id = existing || await findExisting();
+                        if (!id) {
+                            throw new Error(
+                                `Tatum reports a subscription already covering ${address} on ${chain}, ` +
+                                'but it is not in the message and could not be found by listing them. ' +
+                                'Without its id this wallet would receive no deposits, so refusing ' +
+                                'rather than storing an empty one.',
+                            );
                         }
-                        throw err;
+                        logger.info('Reusing the subscription already covering this address', {
+                            chain, address, subscriptionId: id,
+                            source: existing ? 'error message' : 'subscription list',
+                        });
+                        return { id, reused: true };
                     }
                 };
 
