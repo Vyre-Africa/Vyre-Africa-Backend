@@ -23,7 +23,7 @@ import 'dotenv/config';
  * Smart Wallets on for the account. It has no wallet and can hold nothing.
  */
 import { nodeProcess } from '../core/env';
-import { rawApi } from '../core/sdk';
+import { custodian, tatumApiKey } from '../core/sdk';
 
 declare const console: { log(...a: unknown[]): void };
 
@@ -31,22 +31,48 @@ const RULE = '─'.repeat(72);
 
 async function main() {
     const prisma = (await import('../../config/prisma.client')).default as any;
-    const api = await rawApi();
-
     console.log(RULE);
     console.log('TATUM CLIENTS');
     console.log(RULE);
 
+    /**
+     * Use the SDK's listClients, not a raw REST path.
+     *
+     * The first version called GET /v4/wallets/clients directly and got an
+     * empty list back, then reported "0 at Tatum" while health-probe said 4.
+     * A probe that disagrees with the thing it is diagnosing is worse than
+     * no probe: it was one page from being believed.
+     *
+     * health-probe reads page.metadata.total through the custodian SDK, so
+     * this uses the same call and pages through it.
+     */
     let remote: any[] = [];
+    let total = 0;
     try {
-        const res = await api.get<any>('/v4/wallets/clients');
-        remote = Array.isArray(res) ? res : (res?.data ?? res?.clients ?? []);
+        tatumApiKey();
+        const c = await custodian() as unknown as {
+            listClients(o: { query: { take: number; skip?: number } }):
+                Promise<{ data?: any[]; metadata?: { total?: number } }>;
+        };
+        const PAGE = 50;
+        for (let skip = 0; skip < 500; skip += PAGE) {
+            const page = await c.listClients({ query: { take: PAGE, skip } });
+            total = page?.metadata?.total ?? total;
+            const batch = page?.data ?? [];
+            remote.push(...batch);
+            if (batch.length < PAGE) break;
+        }
     } catch (err: any) {
         console.log(`\n  ✗ Could not list clients — ${err?.response?.status ?? ''} ` +
             `${JSON.stringify(err?.response?.data ?? err?.message).slice(0, 300)}\n`);
         await prisma.$disconnect();
         nodeProcess.exit(1);
         return;
+    }
+
+    if (total && remote.length !== total) {
+        console.log(`\n  ⚠ Tatum reports ${total} client(s) but returned ${remote.length}.`);
+        console.log('    Listing what came back; treat the comparison below as partial.');
     }
 
     /**
@@ -94,7 +120,17 @@ async function main() {
         console.log('    Provisioning would think these users are done. They are not.\n');
     }
 
-    if (untracked.length === 0) {
+    if (remote.length === 0) {
+        /**
+         * Say nothing reassuring about an empty list. The first version
+         * printed "Every client at Tatum has a row here" directly under a
+         * warning that three rows named clients Tatum did not have — both
+         * true of an empty list, and together meaningless.
+         */
+        console.log('  Tatum returned no clients at all. That is not the same as');
+        console.log('  having none: compare against health-probe, which counts them');
+        console.log('  a different way. If it reports more, this listing is wrong.\n');
+    } else if (untracked.length === 0) {
         console.log('  Every client at Tatum has a row here.\n');
     } else if (untracked.length === 1) {
         console.log('  1 untracked — consistent with the activation client, which has');
