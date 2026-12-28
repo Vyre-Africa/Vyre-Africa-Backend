@@ -2163,6 +2163,26 @@ class eventService {
         const chain = key.slice(cut + 1);
         index.set(`${chain}:${contract}`, iso);
         index.set(`${chain}:${contract.toLowerCase()}`, iso);
+
+        /**
+         * Also index the KEY itself — 'TRON:USDT_TRON' → 'USDT'.
+         *
+         * Tron's INCOMING_FUNGIBLE_TX webhook delivers contractAddress as a
+         * symbolic ticker label rather than the on-chain contract. Tatum
+         * documents it ("Tron Mainnet: contractAddress Returning a Symbol")
+         * and a commented-out branch in validateContract records it as
+         * confirmed live: "USDT_TRON", not TR7NHq….
+         *
+         * It mattered less while the subscription's `conditions` filtered to
+         * the real contract at Tatum's end. Tron rejects `templateId`, so
+         * the advanced attributes are now dropped there — which means the
+         * label arrives unfiltered and must resolve here or the deposit is
+         * ignored as an unknown token.
+         *
+         * A contract address can never equal 'USDC_BASE', so indexing the
+         * key for every chain adds no ambiguity.
+         */
+        index.set(`${chain}:${key}`, iso);
       }
       eventService.contractIndex = index;
     }

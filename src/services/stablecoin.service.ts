@@ -361,9 +361,29 @@ class stableCoinService
                 } catch (err: any) {
                     const body = err?.response?.data;
                     const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+                    /**
+                     * Two refusal shapes, measured, for the same cause:
+                     *
+                     *   arb-one-mainnet
+                     *     "...with 'finality', 'conditions' or 'templateId'
+                     *      is not supported for arb-one-mainnet."
+                     *
+                     *   tron-mainnet
+                     *     errorCode validation.failed
+                     *     data: ["attr.property templateId should not exist"]
+                     *
+                     * The first version required "not supported for", so
+                     * Tron threw instead of retrying. Rather than collect
+                     * phrasings, the rule is now the thing they have in
+                     * common: a 400 that NAMES one of the advanced keys is a
+                     * 400 about that key, so drop them and try again.
+                     *
+                     * A 400 that mentions one for some other reason just
+                     * retries once and fails with its real error, which is
+                     * the same outcome as not retrying.
+                     */
                     const advancedUnsupported =
                         err?.response?.status === 400 &&
-                        /not supported for/i.test(text) &&
                         advancedKeys.some((k) => text.includes(k));
 
                     if (!advancedUnsupported) throw err;
