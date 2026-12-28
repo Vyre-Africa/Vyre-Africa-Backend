@@ -197,8 +197,49 @@ async function main() {
         ? await prisma.order.count({ where: { blockId: { in: blockIds } } })
         : 0;
 
+    /**
+     * Ledger entries that straddle the line.
+     *
+     * Double entry means ONE row names BOTH sides. An off-ramp writes a
+     * single entry debiting the USDC account and crediting the NGN one. The
+     * USDC account is in scope; the NGN account is preserved — and the entry
+     * must still go, because debitAccountId is a required foreign key to an
+     * account about to be deleted. Keeping it is not an option the database
+     * offers.
+     *
+     * So a preserved balance survives as a NUMBER while the record of how it
+     * got there does not. That is a real loss, it is invisible in a count of
+     * rows, and it is the kind of thing found months later by someone trying
+     * to explain a figure. Counted separately and said out loud.
+     */
+    const preservedIds = [...skippedFiat, ...skippedLive].map((a) => a.id);
+    const crossing = preservedIds.length
+        ? await prisma.ledgerEntry.count({
+              where: {
+                  AND: [
+                      ledgerWhere,
+                      {
+                          OR: [
+                              { debitAccountId: { in: preservedIds } },
+                              { creditAccountId: { in: preservedIds } },
+                          ],
+                      },
+                  ],
+              },
+          })
+        : 0;
+
     console.log('\n  Rows that would be deleted:');
     for (const [k, v] of Object.entries(counts)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+    if (crossing) {
+        console.log(`\n  ⚠ ${crossing} of those ${counts.ledgerEntry} ledger entries also name an account`);
+        console.log('    you are PRESERVING — almost certainly fiat. They are one half of a');
+        console.log('    double entry whose other half is being deleted, so they cannot be kept:');
+        console.log('    the account they point at is going away.');
+        console.log('');
+        console.log('    The preserved balances are not changed. Their HISTORY is what goes.');
+        console.log('    If that history matters, --dump archives these rows first.');
+    }
     if (ordersToUnlink) {
         console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
         console.log('  (blockId set to null), not deleted — an order is a business record.');
@@ -215,6 +256,14 @@ async function main() {
             accounts: targets,
             skippedFiat, skippedLive,
             transactionIds: txIds,
+            /**
+             * The rows that cannot be reconstructed from anywhere else. The
+             * accounts are re-creatable; this history is not.
+             */
+            ledgerEntries: await prisma.ledgerEntry.findMany({ where: ledgerWhere }),
+            virtualTransactions: txIds.length
+                ? await prisma.virtualTransaction.findMany({ where: { id: { in: txIds } } })
+                : [],
         }, null, 2));
         console.log(`\n  Archive written: ${file}`);
     }
