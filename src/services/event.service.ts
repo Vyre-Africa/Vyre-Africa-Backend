@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { CHAIN_CONFIG } from '../config/blockchain.config';
 
 /**
  * The largest single deposit this system will credit without a human.
@@ -2236,9 +2237,38 @@ class eventService {
 
     if (!eventService.contractIndex) {
       const index = new Map<string, string>();
+
+      /**
+       * Built from CHAIN_CONFIG, not from SUPPORTED_CONTRACTS.
+       *
+       * The same contract address was written down in three places: here,
+       * SUPPORTED_CONTRACTS, and the STABLECOIN_CONTRACTS set inside
+       * isAboveMinimumAmount. Three lists that must agree and nothing making
+       * them agree.
+       *
+       * CHAIN_CONFIG is the one that already matters: it is what the
+       * SUBSCRIPTION is created with. If the gate used a different list, a
+       * deposit could arrive through a subscription for a contract the gate
+       * had never heard of — filtered in by Tatum and filtered out by us.
+       *
+       * So the gate now reads the same source the subscription does, and a
+       * test asserts the other lists still agree with it rather than hoping.
+       */
+      for (const [key, cfg] of Object.entries(CHAIN_CONFIG as Record<string, any>)) {
+        if (!cfg?.isToken || !cfg?.tokenMint || !cfg?.blockchain || !cfg?.currency) continue;
+        const iso = String(cfg.currency);
+        const chain = String(cfg.blockchain);
+        const contract = String(cfg.tokenMint);
+        index.set(`${chain}:${contract}`, iso);
+        index.set(`${chain}:${contract.toLowerCase()}`, iso);
+        // Tron's webhook sends a symbol in place of the contract.
+        index.set(`${chain}:${key}`, iso);
+        if (cfg.tokenSymbol) index.set(`${chain}:${cfg.tokenSymbol}`, iso);
+      }
+
+      // Anything the hand-written list has that the config does not. Kept so
+      // removing an entry from CHAIN_CONFIG cannot silently narrow the gate.
       for (const [key, contract] of Object.entries(this.SUPPORTED_CONTRACTS)) {
-        // 'USDC_BASE' → iso 'USDC', chain 'BASE'. Split on the FIRST
-        // underscore only: a chain key can contain one.
         const cut = key.indexOf('_');
         if (cut < 0) continue;
         const iso = key.slice(0, cut);
