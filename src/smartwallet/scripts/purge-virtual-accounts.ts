@@ -62,7 +62,16 @@ const EVERYTHING = has('everything');
  * --everything deletes none. That is a surprise worth a flag of its own
  * rather than widening --everything to reach things it cannot see.
  */
-const ORDERS_ALL = has('orders-all');
+const ORDERS_ALL = has('orders-all') || has('everything');
+/**
+ * Every block, not only those reachable from the accounts in scope.
+ *
+ * 25 blocks survived the wallet purge with no path back to any virtual
+ * account — their walletId points at wallets that no longer exist. They are
+ * unreachable by definition, so only a flag that ignores reachability can
+ * take them.
+ */
+const BLOCKS_ALL = has('blocks-all') || has('everything');
 const INCLUDE_FIAT = has('include-fiat') || EVERYTHING;
 const INCLUDE_LIVE = has('include-live') || EVERYTHING;
 const RULE = '─'.repeat(72);
@@ -75,7 +84,7 @@ const RULE = '─'.repeat(72);
  * considered answer rather than a flag that went nowhere. On a script whose
  * job is deleting things, a misunderstood argument has to be loud.
  */
-const KNOWN = ['execute', 'dump', 'include-fiat', 'include-live', 'everything', 'orders-all'];
+const KNOWN = ['execute', 'dump', 'include-fiat', 'include-live', 'everything', 'orders-all', 'blocks-all'];
 const unknown = argv.filter((a) => a.startsWith('--') && !KNOWN.includes(a.slice(2)));
 if (unknown.length) {
     console.log(`\n  ✗ Unknown flag: ${unknown.join(' ')}`);
@@ -106,10 +115,14 @@ async function main() {
     console.log(RULE);
     console.log(`PURGE VIRTUAL ACCOUNTS — ${EXECUTE ? '🔴 EXECUTE' : 'REPORT ONLY'}`);
     if (EVERYTHING) {
-        console.log('--everything: FIAT INCLUDED. Orders, their logs and awaiting rows deleted.');
+        console.log('--everything: FIAT INCLUDED, plus EVERY order and EVERY block in the');
+        console.log('database — not only those reachable from these accounts.');
     }
-    if (ORDERS_ALL) {
+    if (ORDERS_ALL && !EVERYTHING) {
         console.log('--orders-all: EVERY order in the database, not only those in scope.');
+    }
+    if (BLOCKS_ALL && !EVERYTHING) {
+        console.log('--blocks-all: EVERY block in the database.');
     }
     console.log(RULE);
 
@@ -219,7 +232,7 @@ async function main() {
     // they are UNLINKED, not deleted — an order is a business record and
     // nothing here is a reason to lose one.
     const blockRows = await prisma.block.findMany({
-        where: blockWhere, select: { id: true },
+        where: BLOCKS_ALL ? {} : blockWhere, select: { id: true },
     }) as Array<{ id: string }>;
     const blockIds = blockRows.map((b) => b.id);
 
