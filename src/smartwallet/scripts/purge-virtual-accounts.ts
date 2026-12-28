@@ -1,0 +1,287 @@
+import 'dotenv/config';
+/* eslint-disable no-console */
+/**
+ * Delete the virtual accounts the wallet purge left behind.
+ *
+ *   npx ts-node src/smartwallet/scripts/purge-virtual-accounts.ts            # report only
+ *   npx ts-node src/smartwallet/scripts/purge-virtual-accounts.ts --dump     # + write a JSON archive
+ *   npx ts-node src/smartwallet/scripts/purge-virtual-accounts.ts --execute --dump
+ *
+ * The wallet purge on 2026-12-27 deleted Wallet rows and left every
+ * VirtualAccount standing, because nothing in the schema connects them —
+ * Wallet.id is set to account.id by convention, with no foreign key. So
+ * createAccount() keeps finding them (it is unique on
+ * userId+currency+type+blockchain) and provisioning reattaches to accounts
+ * from July and August carrying stale balances, while logging them as
+ * "Virtual account created".
+ *
+ * ── What this refuses to do ──────────────────────────────────────────
+ * FIAT accounts are excluded unless --include-fiat. They hold real customer
+ * money: the last purge had ~45,900 NGN in scope before that guard was
+ * added. An account still backed by a live Wallet row is excluded unless
+ * --include-live, because that one is in use rather than orphaned.
+ *
+ * ── Deletion order ───────────────────────────────────────────────────
+ * Nothing cascades — there is not one onDelete in any of these relations —
+ * so children go first or the whole transaction fails on a foreign key:
+ *
+ *   LiveActivity → LedgerEntry → Block → VirtualTransaction
+ *   → VirtualAccountAddress → VirtualAccount
+ *
+ * LedgerEntry and Block hang off BOTH VirtualAccount and VirtualTransaction,
+ * so they are deleted by either link, and VirtualTransaction cannot go until
+ * both are gone.
+ *
+ * One transaction, 120s. Half a purge is worse than none.
+ */
+import { nodeProcess } from '../core/env';
+import { writeFileSync } from 'fs';
+
+declare const console: { log(...a: unknown[]): void };
+
+const argv = nodeProcess.argv.slice(2);
+const has = (f: string) => argv.includes(`--${f}`);
+const EXECUTE = has('execute');
+const DUMP = has('dump');
+const INCLUDE_FIAT = has('include-fiat');
+const INCLUDE_LIVE = has('include-live');
+const RULE = '─'.repeat(72);
+
+/** Everything that is not a crypto asset. Matched case-insensitively. */
+const FIAT = ['NGN', 'USD', 'GHS', 'KES', 'ZAR', 'XAF', 'XOF', 'EUR', 'GBP', 'CAD'];
+
+async function main() {
+    type Delegate = {
+        count(a?: unknown): Promise<number>;
+        findMany(a?: unknown): Promise<unknown[]>;
+        deleteMany(a?: unknown): Promise<{ count: number }>;
+    };
+    type Db = Record<string, Delegate> & {
+        $transaction<T>(
+            fn: (tx: unknown) => Promise<T>,
+            opts?: { timeout?: number; maxWait?: number },
+        ): Promise<T>;
+        $disconnect(): Promise<void>;
+    };
+    const prisma = (await import('../../config/prisma.client')).default as never as Db;
+
+    console.log(RULE);
+    console.log(`PURGE VIRTUAL ACCOUNTS — ${EXECUTE ? '🔴 EXECUTE' : 'REPORT ONLY'}`);
+    console.log(RULE);
+
+    // ── 1. Who is in scope ───────────────────────────────────────────
+    const all = await prisma.virtualAccount.findMany({
+        select: {
+            id: true, userId: true, currency: true, blockchain: true, type: true,
+            status: true, label: true, balance: true, frozen: true, available: true,
+            createdAt: true,
+        },
+    }) as Array<Record<string, any>>;
+
+    // The link is by convention: Wallet.id === VirtualAccount.id, with no
+    // foreign key. So "is it live" is a lookup, not a join.
+    const liveWalletIds = new Set(
+        ((await prisma.wallet.findMany({ select: { id: true } })) as Array<{ id: string }>)
+            .map((w) => w.id),
+    );
+
+    const isFiat = (a: Record<string, any>) =>
+        FIAT.includes(String(a.currency ?? '').toUpperCase());
+
+    const skippedFiat = all.filter((a) => isFiat(a) && !INCLUDE_FIAT);
+    const skippedLive = all.filter(
+        (a) => liveWalletIds.has(a.id) && !INCLUDE_LIVE && !(isFiat(a) && !INCLUDE_FIAT),
+    );
+    const targets = all.filter(
+        (a) => !skippedFiat.includes(a) && !skippedLive.includes(a),
+    );
+
+    const num = (v: any) => Number(v ?? 0);
+    const funded = targets.filter(
+        (a) => num(a.balance) !== 0 || num(a.available) !== 0 || num(a.frozen) !== 0,
+    );
+
+    console.log(`\n  ${all.length} virtual account(s) exist.`);
+    console.log(`  ${targets.length} in scope · ${skippedFiat.length} fiat skipped · ${skippedLive.length} backed by a live wallet, skipped`);
+
+    if (skippedFiat.length) {
+        console.log('\n  FIAT, excluded (real customer money — pass --include-fiat to override):');
+        for (const a of skippedFiat) {
+            console.log(`    ${a.currency.padEnd(6)} balance=${a.balance} available=${a.available} frozen=${a.frozen}  ${a.id}`);
+        }
+    }
+    if (skippedLive.length) {
+        console.log('\n  Backed by a live Wallet row, excluded (--include-live to override):');
+        for (const a of skippedLive) {
+            console.log(`    ${String(a.currency).padEnd(6)} ${String(a.blockchain ?? '-').padEnd(9)} ${a.id}`);
+        }
+    }
+
+    if (funded.length) {
+        console.log(`\n  ⚠ ${funded.length} of the accounts to delete carry a NON-ZERO balance:`);
+        for (const a of funded) {
+            console.log(
+                `    ${String(a.currency).padEnd(6)} ${String(a.blockchain ?? '-').padEnd(9)}` +
+                ` balance=${a.balance} available=${a.available} frozen=${a.frozen}` +
+                `  created ${new Date(a.createdAt).toISOString().slice(0, 10)}`,
+            );
+        }
+        console.log('    These are ledger balances, not chain balances. Deleting them');
+        console.log('    does not move or destroy any coin — but it does destroy the');
+        console.log('    record of what the ledger thought was there.');
+    }
+
+    if (targets.length === 0) {
+        console.log('\n  Nothing to do.\n');
+        await prisma.$disconnect();
+        return;
+    }
+
+    const ids = targets.map((a) => a.id);
+
+    // ── 2. What hangs off them ───────────────────────────────────────
+    const byAccount = { in: ids };
+    const txRows = await prisma.virtualTransaction.findMany({
+        where: { OR: [{ fromAccountId: byAccount }, { toAccountId: byAccount }] },
+        select: { id: true },
+    }) as Array<{ id: string }>;
+    const txIds = txRows.map((t) => t.id);
+
+    const counts = {
+        liveActivity: txIds.length
+            ? await prisma.liveActivity.count({ where: { virtualTransactionId: { in: txIds } } })
+            : 0,
+        ledgerEntry: await prisma.ledgerEntry.count({
+            where: {
+                OR: [
+                    { debitAccountId: byAccount },
+                    { creditAccountId: byAccount },
+                    ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
+                ],
+            },
+        }),
+        block: await prisma.block.count({
+            where: {
+                OR: [
+                    { virtualAccountId: byAccount },
+                    ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
+                ],
+            },
+        }),
+        virtualTransaction: txIds.length,
+        virtualAccountAddress: await prisma.virtualAccountAddress.count({
+            where: { virtualAccountId: byAccount },
+        }),
+        virtualAccount: targets.length,
+    };
+
+    console.log('\n  Rows that would be deleted:');
+    for (const [k, v] of Object.entries(counts)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+
+    // ── 3. Archive ───────────────────────────────────────────────────
+    if (DUMP) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const file = `virtual-accounts-${stamp}.json`;
+        writeFileSync(file, JSON.stringify({
+            takenAt: new Date().toISOString(),
+            flags: { INCLUDE_FIAT, INCLUDE_LIVE },
+            counts,
+            accounts: targets,
+            skippedFiat, skippedLive,
+            transactionIds: txIds,
+        }, null, 2));
+        console.log(`\n  Archive written: ${file}`);
+    }
+
+    if (!EXECUTE) {
+        console.log('\n  Nothing was deleted.');
+        console.log('  Next:  --dump                write the archive');
+        console.log('         --execute --dump     delete\n');
+        await prisma.$disconnect();
+        return;
+    }
+    if (!DUMP) {
+        console.log('\n  ✗ --execute requires --dump in the SAME run.');
+        console.log('    There is no undo and these rows carry balances.\n');
+        await prisma.$disconnect();
+        nodeProcess.exit(1);
+        return;
+    }
+
+    // ── 4. Delete ────────────────────────────────────────────────────
+    console.log('\n  Deleting…');
+    const done: Record<string, number> = {};
+    try {
+        await prisma.$transaction(async (txc) => {
+            const tx = txc as Record<string, Delegate>;
+
+            /**
+             * Each statement is guarded on the count the report took. Prisma
+             * validates an operation whether or not it matches a row, so an
+             * unguarded call against an empty set still fails on a bad
+             * argument — which is how the last purge died on
+             * bankDetails.walletId.
+             */
+            if (counts.liveActivity) {
+                done.liveActivity = (await tx.liveActivity.deleteMany({
+                    where: { virtualTransactionId: { in: txIds } },
+                })).count;
+            }
+            if (counts.ledgerEntry) {
+                done.ledgerEntry = (await tx.ledgerEntry.deleteMany({
+                    where: {
+                        OR: [
+                            { debitAccountId: byAccount },
+                            { creditAccountId: byAccount },
+                            ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
+                        ],
+                    },
+                })).count;
+            }
+            if (counts.block) {
+                done.block = (await tx.block.deleteMany({
+                    where: {
+                        OR: [
+                            { virtualAccountId: byAccount },
+                            ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
+                        ],
+                    },
+                })).count;
+            }
+            if (counts.virtualTransaction) {
+                done.virtualTransaction = (await tx.virtualTransaction.deleteMany({
+                    where: { id: { in: txIds } },
+                })).count;
+            }
+            if (counts.virtualAccountAddress) {
+                done.virtualAccountAddress = (await tx.virtualAccountAddress.deleteMany({
+                    where: { virtualAccountId: byAccount },
+                })).count;
+            }
+            done.virtualAccount = (await tx.virtualAccount.deleteMany({
+                where: { id: byAccount },
+            })).count;
+        }, {
+            // The last purge died at Prisma's 5s default on statement seven
+            // of nine. Atomicity is the point: the alternative to one
+            // transaction is a purge that half-succeeds.
+            timeout: 120_000,
+            maxWait: 10_000,
+        });
+    } catch (err) {
+        console.log('\n  ✗ THE TRANSACTION ROLLED BACK. NOTHING WAS DELETED.');
+        console.log(`    ${(err as Error)?.message?.split('\n').slice(0, 6).join('\n    ')}`);
+        await prisma.$disconnect();
+        nodeProcess.exit(1);
+        return;
+    }
+
+    console.log('\n  ✓ Done:');
+    for (const [k, v] of Object.entries(done)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+    console.log('\n  Provisioning will now create fresh accounts rather than');
+    console.log('  reattaching to these.\n');
+
+    await prisma.$disconnect();
+}
+
+void main();
