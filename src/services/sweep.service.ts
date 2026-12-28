@@ -868,13 +868,13 @@ async function fundNativeForSweep(args: {
         return { ok: false, reason: `No Tatum endpoint configured for ${chain}` };
     }
 
-    const readBalance = async (): Promise<number> => {
+    const readBalanceAt = async (addr: string): Promise<number> => {
         try {
             // Tatum's shapes differ per chain and have moved before, so every
             // candidate is tried rather than one assumed. An unreadable
             // balance returns NaN and is treated as unknown, not as zero —
             // zero would fund a wallet that may already be funded.
-            const data = await tatumGet(`${endpoint.replace('/address', '')}/account/${toAddress}`);
+            const data = await tatumGet(`${endpoint.replace('/address', '')}/account/${addr}`);
             const raw = data?.balance ?? data?.trx ?? data?.available ?? null;
             if (raw === null || raw === undefined) return NaN;
             const n = parseFloat(String(raw));
@@ -886,9 +886,73 @@ async function fundNativeForSweep(args: {
         }
     };
 
+    const readBalance = () => readBalanceAt(toAddress);
+
     const before = await readBalance();
     if (Number.isFinite(before) && before >= floor) {
         return { ok: true, reason: `already holds ${before} ${native}` };
+    }
+
+    /**
+     * How much gas is left, before spending some of it.
+     *
+     * The reserve sits at the treasury's namespace address with no row and no
+     * ledger entry, so nothing else in the system would ever mention it
+     * running low — sweeps would just start failing, one user at a time, with
+     * a provider error that names no cause.
+     *
+     * Checked HERE rather than on a schedule because this is the moment the
+     * answer matters and the moment it changes. Reported in sweeps remaining,
+     * not coins, because that is the number you can act on.
+     */
+    try {
+        const { gasReserve, blocksSweep } = await import('../smartwallet/ops/gas-reserve');
+        const { smartWalletStack } = await import('../smartwallet');
+        const stack = await smartWalletStack();
+        const record = await stack.clients.get(config.Admin_Id);
+        const { namespaceFor } = await import('../smartwallet/config/chains');
+        const treasuryAddress = record?.addresses?.[namespaceFor(chain as never)];
+
+        if (treasuryAddress) {
+            const reserve = gasReserve({
+                chain: chain as never,
+                address: treasuryAddress,
+                // null, not NaN: gas-reserve treats null as UNREADABLE and
+                // refuses to call it empty. Passing NaN through would reach
+                // the same branch, but only by accident.
+                balance: await readBalanceAt(treasuryAddress)
+                    .then((b) => (Number.isFinite(b) ? b : null)),
+                perSweep: required,
+            });
+
+            if (reserve.status === 'ok') {
+                logger.info('Treasury gas reserve', reserve);
+            } else {
+                // warn, not info: these are the ones somebody has to see.
+                logger.warn(`Treasury gas reserve: ${reserve.summary}`, reserve);
+            }
+
+            /**
+             * Only `empty` refuses. A critical reserve still covers the
+             * transfer being asked for, and blocking it would strand a user's
+             * funds to protect a threshold. An unreadable balance proceeds
+             * too — the send tests the money better than a failed read does.
+             */
+            if (blocksSweep(reserve)) {
+                return {
+                    ok: false,
+                    reason:
+                        `The treasury has no ${native} left on ${chain} (${treasuryAddress}). ` +
+                        `Fund it, then retry — nothing was sent.`,
+                };
+            }
+        }
+    } catch (err) {
+        // Never let the WATCHING of the reserve stop the SPENDING of it.
+        logger.warn('Could not read the treasury gas reserve', {
+            chain,
+            error: (err as Error)?.message?.slice(0, 200),
+        });
     }
 
     /**
