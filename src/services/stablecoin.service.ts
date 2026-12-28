@@ -70,7 +70,15 @@ import { requireTreasuryWallet } from './treasury';
     });
 
 class stableCoinService
-{    
+{
+    /**
+     * Chains known to reject `conditions` / `templateId` / `finality` on a
+     * subscription. Learned at runtime from Tatum's own 400 rather than
+     * maintained by hand — see subscribeAddress. Per process, so a restart
+     * re-learns it, which is the point: Tatum can change the answer.
+     */
+    private static chainsWithoutAdvancedAttrs = new Set<string>();
+
     private tatumAxios: AxiosInstance;
     private tatumAxiosV4: AxiosInstance;
 
@@ -200,12 +208,78 @@ class stableCoinService
                     attr.templateId = 'enriched';
                 }
 
-                const response = await this.tatumAxiosV4.post('/subscription', {
-                    type: 'INCOMING_FUNGIBLE_TX',
-                    attr
-                });
+                /**
+                 * `conditions` and `templateId` are not supported on every
+                 * chain, and Tatum says so only by rejecting the request:
+                 *
+                 *   400 Subscription type INCOMING_FUNGIBLE_TX with
+                 *   'finality', 'conditions' or 'templateId' is not
+                 *   supported for arb-one-mainnet.
+                 *
+                 * base-mainnet accepts them; arb-one-mainnet does not. Which
+                 * of the rest do is undocumented and can change, so the list
+                 * is DISCOVERED rather than hardcoded: try with them, and on
+                 * that specific rejection retry without. The answer is
+                 * remembered per chain for the life of the process, so the
+                 * extra round trip happens once.
+                 *
+                 * Dropping them is safe, not a compromise. The condition was
+                 * `contractAddress == <token>`, and without it the webhook
+                 * receives every fungible transfer to the address — but each
+                 * wallet has its OWN subscription id, the handler resolves
+                 * the wallet by that id, and validateContract() then rejects
+                 * any token that is not the one that wallet holds. The
+                 * filtering moves from Tatum to us; it does not disappear.
+                 *
+                 * What it does cost is credits: Tatum charges per
+                 * notification sent, so an unfiltered subscription pays for
+                 * spam-token transfers too. Worth revisiting if the bill
+                 * shows it.
+                 */
+                const post = (body: any) =>
+                    this.tatumAxiosV4.post('/subscription', body);
 
-                return response.data;
+                const advancedKeys = ['conditions', 'templateId', 'finality'];
+                const stripAdvanced = (a: any) => {
+                    const copy = { ...a };
+                    for (const k of advancedKeys) delete copy[k];
+                    return copy;
+                };
+
+                if (stableCoinService.chainsWithoutAdvancedAttrs.has(chain)) {
+                    const response = await post({
+                        type: 'INCOMING_FUNGIBLE_TX',
+                        attr: stripAdvanced(attr),
+                    });
+                    return response.data;
+                }
+
+                try {
+                    const response = await post({ type: 'INCOMING_FUNGIBLE_TX', attr });
+                    return response.data;
+                } catch (err: any) {
+                    const body = err?.response?.data;
+                    const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+                    const advancedUnsupported =
+                        err?.response?.status === 400 &&
+                        /not supported for/i.test(text) &&
+                        advancedKeys.some((k) => text.includes(k));
+
+                    if (!advancedUnsupported) throw err;
+
+                    stableCoinService.chainsWithoutAdvancedAttrs.add(chain);
+                    logger.info('Chain rejects advanced subscription attrs; retrying without', {
+                        chain,
+                        dropped: advancedKeys.filter((k) => k in attr),
+                        note: 'Filtering falls to validateContract() in the webhook handler.',
+                    });
+
+                    const response = await post({
+                        type: 'INCOMING_FUNGIBLE_TX',
+                        attr: stripAdvanced(attr),
+                    });
+                    return response.data;
+                }
             })(),
 
             // ── Moralis (backup) ──────────────────────────────────
