@@ -207,32 +207,61 @@ async function main() {
     console.log(`\n  Provisioning ${currency.ISO}/${currency.chain} plans ${plan.length} wallet(s):`);
     console.log(`    ${plan.map((p) => p.chainKey).join(', ')}`);
 
-    // Map chain keys back to Currency rows — the plan speaks CHAIN_CONFIG
-    // keys, the database speaks row ids, and conflating those two is a
-    // mistake this codebase has already made once.
+    /**
+     * Resolve the plan EXACTLY as walletProvision.service does.
+     *
+     * It does not map chain keys to currencies at all. It takes the set of
+     * CHAINS in the group and fetches every Currency row on them:
+     *
+     *     where: { chain: { in: [...new Set(group.map(g => g.chain))] } }
+     *
+     * My first version matched CHAIN_CONFIG entries to rows by
+     * `tokenSymbol ?? currency`, which is wrong twice over: tokenSymbol is
+     * the CONFIG KEY ('USDC_BASE'), not an ISO, and the job never does that
+     * lookup anyway. It reported 16 of 18 chains "unseeded" on a database
+     * where they are seeded — a confident wrong answer, which is worse than
+     * no answer. The app's own "of 11" was the giveaway: 11 Currency rows
+     * across six chains, not 18 config entries.
+     *
+     * A probe that answers a different question from the code it is probing
+     * is not a probe.
+     */
+    const groupChains = [...new Set(plan.map((p: any) => p.chain as string))];
+    const rows = await prisma.currency.findMany({
+        where: { chain: { in: groupChains } },
+        select: { id: true, ISO: true, chain: true, isStablecoin: true },
+    });
+    const planned: any[] = [currency, ...rows.filter((r: any) => r.id !== currency.id)];
+
+    console.log(`\n  Chains in this namespace: ${groupChains.join(', ')}`);
+    console.log(`  Currency rows on those chains: ${planned.length}`);
+    console.log(`    ${planned.map((r: any) => `${r.ISO}/${r.chain}`).join(', ')}`);
+
+    /**
+     * Separately: config entries with no row. A real seeding gap, reported
+     * as information rather than as an obstacle — the job will not try to
+     * create these, so they are not failures, just currencies a user cannot
+     * reach.
+     */
     const { CHAIN_CONFIG } = await import('../../config/blockchain.config');
-    const wanted: Array<{ chainKey: string; row: any | null }> = [];
+    const unseeded: string[] = [];
     for (const p of plan) {
         const cfg = (CHAIN_CONFIG as any)[p.chainKey];
-        const row = cfg
-            ? await prisma.currency.findFirst({
-                  where: { ISO: cfg.tokenSymbol ?? cfg.currency, chain: cfg.blockchain },
-                  select: { id: true, ISO: true, chain: true, isStablecoin: true },
-              })
-            : null;
-        wanted.push({ chainKey: p.chainKey, row });
+        if (!cfg) continue;
+        // cfg.currency is the ISO. cfg.tokenSymbol is the CONFIG KEY.
+        const iso = String(cfg.currency);
+        const hit = rows.some((r: any) => r.ISO === iso && r.chain === cfg.blockchain);
+        if (!hit) unseeded.push(`${p.chainKey} (looked for ISO ${iso} on ${cfg.blockchain})`);
     }
-
-    const missing = wanted.filter((w) => !w.row);
-    if (missing.length) {
-        console.log(`\n  ⚠ ${missing.length} planned chain(s) have NO Currency row and will be skipped:`);
-        for (const m of missing) console.log(`    ${m.chainKey}`);
-        console.log('    That is a seeding gap, not a provisioning failure.');
+    if (unseeded.length) {
+        console.log(`\n  ${unseeded.length} config entr(ies) have no Currency row:`);
+        for (const u of unseeded) console.log(`    ${u}`);
+        console.log('    The job plans from rows, not config, so it will not try these.');
     }
 
     const haveIds = new Set(existing.map((w: any) => w.currencyId));
-    const todo = wanted.filter((w) => w.row && !haveIds.has(w.row.id));
-    console.log(`\n  ${todo.length} to create · ${wanted.length - todo.length - missing.length} already exist · ${missing.length} unseeded`);
+    const todo = planned.filter((r: any) => !haveIds.has(r.id));
+    console.log(`\n  ${todo.length} to create · ${planned.length - todo.length} already exist`);
 
     if (!CREATE) {
         console.log('\n  Nothing created. Add --create to do it.\n');
@@ -248,11 +277,11 @@ async function main() {
     // ── Create ───────────────────────────────────────────────────────
     console.log(`\n${RULE}`);
     let ok = 0, failed = 0;
-    for (const w of todo) {
-        const label = `${w.row.ISO}/${w.row.chain}`;
+    for (const row of todo) {
+        const label = `${row.ISO}/${row.chain}`;
         const started = Date.now();
         try {
-            await walletService.createOneWallet(w.row, userId);
+            await walletService.createOneWallet(row, userId);
             ok++;
             console.log(`  ✓ ${label.padEnd(16)} ${Date.now() - started}ms`);
         } catch (err) {
