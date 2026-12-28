@@ -28,7 +28,7 @@ import { nodeProcess, envAny } from '../core/env';
 declare const console: { log(...a: unknown[]): void };
 
 const argv = nodeProcess.argv.slice(2);
-const KNOWN = ['address', 'try'];
+const KNOWN = ['address', 'try', 'cancel-orphans', 'execute'];
 const bad = argv.filter((a, i) =>
     a.startsWith('--') && !KNOWN.includes(a.slice(2)) && !argv[i - 1]?.startsWith('--'));
 if (bad.length) {
@@ -37,8 +37,21 @@ if (bad.length) {
     nodeProcess.exit(1);
 }
 const val = (f: string) => { const i = argv.indexOf(`--${f}`); return i >= 0 ? argv[i + 1] : undefined; };
+const has = (f: string) => argv.includes(`--${f}`);
 const RULE = '─'.repeat(72);
 
+/**
+ * A subscription is an ORPHAN when no wallet has its address.
+ *
+ * Measured 2026-12-28: subscriptions 6a12631b… and 6a0a72a2… were still
+ * delivering events for 0xb45f7163… and 0xdaa7a8c2… — HD addresses whose
+ * wallets were deleted in the purge. They are the source of the scam-token
+ * notifications: the addresses are long dead, the subscriptions are not,
+ * and every event costs credits whether or not anything is credited.
+ *
+ * Gating stops a bad event being CREDITED. Only cancelling stops it being
+ * SENT.
+ */
 async function main() {
     const key = envAny('TATUM_LIVE_KEY', 'TATUM_API_KEY');
     if (!key) {
@@ -122,6 +135,59 @@ async function main() {
         }
         console.log('\n    An error naming the ADDRESS means the chain was accepted.');
         console.log('    An error naming the CHAIN means that identifier is wrong.');
+    }
+
+    // ── 4. Cancel the ones no wallet points at ───────────────────────
+    if (has('cancel-orphans')) {
+        const prisma = (await import('../../config/prisma.client')).default as any;
+        try {
+            const { data } = await api.get('/subscription', { params: { pageSize: 100 } });
+            const subs: any[] = Array.isArray(data) ? data : (data?.data ?? []);
+
+            const live = new Set(
+                ((await prisma.wallet.findMany({
+                    where: { depositAddress: { not: null } },
+                    select: { depositAddress: true },
+                })) as Array<{ depositAddress: string }>)
+                    .map((w) => w.depositAddress.toLowerCase()),
+            );
+
+            const orphans = subs.filter((sub) => {
+                const addr = String(sub?.attr?.address ?? '').toLowerCase();
+                // An address-less subscription is not an orphan, it is
+                // something this script does not understand. Leave it.
+                return addr ? !live.has(addr) : false;
+            });
+
+            console.log(`  ${subs.length} subscription(s) · ${live.size} live wallet address(es)`);
+            console.log(`  ${orphans.length} point at an address no wallet has:\n`);
+            for (const o of orphans) {
+                console.log(`    ${String(o.type).padEnd(22)} ${String(o.attr?.chain ?? '-').padEnd(18)} ${o.attr?.address}  id=${o.id}`);
+            }
+
+            if (!has('execute')) {
+                console.log('\n  Nothing cancelled. Add --execute to cancel them.');
+                console.log('  Each one costs credits per day and delivers events for a');
+                console.log('  dead address — which is where the scam-token notifications');
+                console.log('  were coming from.\n');
+            } else {
+                console.log('\n  Cancelling:');
+                let ok = 0, failed = 0;
+                for (const o of orphans) {
+                    try {
+                        await api.delete(`/subscription/${o.id}`);
+                        ok++;
+                        console.log(`    ✓ ${o.id}  ${o.attr?.address}`);
+                    } catch (err: any) {
+                        failed++;
+                        console.log(`    ✗ ${o.id} — ${err?.response?.status} ${JSON.stringify(err?.response?.data ?? '').slice(0, 140)}`);
+                    }
+                }
+                console.log(`\n  ${ok} cancelled · ${failed} failed\n`);
+            }
+        } finally {
+            await prisma.$disconnect();
+        }
     }
 
     console.log('');
