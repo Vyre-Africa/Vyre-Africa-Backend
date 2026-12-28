@@ -1446,6 +1446,53 @@ class VirtualAccountService {
         });
     }
 
+    /**
+     * Connect an address whose key we do not hold.
+     *
+     * A Smart Wallet address is 2-of-2 MPC: there is no private key to
+     * store, and inventing a placeholder for encryptedPrivateKey would make
+     * a wallet look signable that is not.
+     *
+     * connectHDAddress cannot be reused for it because it requires an xpub,
+     * and a KEYPAIR chain has none — Solana's config carries neither
+     * mnemonic nor xpub.
+     */
+    async connectSuppliedAddress(
+        virtualAccountId: string,
+        blockchain: string,
+        address: string,
+        chainConfig?: ChainConfig,
+        metadata?: any
+    ) {
+        const existing = await prisma.virtualAccountAddress.findUnique({
+            where: {
+                address_blockchain_tokenMint: {
+                    address,
+                    blockchain,
+                    tokenMint: chainConfig?.tokenMint ?? ''
+                }
+            }
+        });
+        if (existing) return existing;
+
+        return await prisma.virtualAccountAddress.create({
+            data: {
+                virtualAccountId,
+                blockchain,
+                address,
+                // No xpub, no index, no key. All three absent is the record
+                // that this address is signed for elsewhere.
+                index: null,
+                isActive: true,
+                isToken: chainConfig?.isToken ?? false,
+                tokenMint: chainConfig?.tokenMint,
+                tokenSymbol: chainConfig?.tokenSymbol,
+                tokenStandard: chainConfig?.tokenStandard,
+                metadata
+            }
+        });
+    }
+
     async connectKeypairAddress(
         virtualAccountId: string,
         blockchain: string,
@@ -1506,7 +1553,30 @@ class VirtualAccountService {
         if (!account) throw new Error('Virtual account not found');
 
         const config = CHAIN_CONFIG[chainKey.toUpperCase()];
-        console.log('chainconfig',config)
+        /**
+         * NEVER log this object whole.
+         *
+         * CHAIN_CONFIG entries carry `mnemonic` and `xpub` — the HD master
+         * secret for the chain. `console.log('chainconfig', config)` printed
+         * both for BASE and ARBITRUM into a terminal on 2026-12-28, and into
+         * logs/combined.log, which is on disk and in any backup of it.
+         *
+         * Every HD address the chain has ever derived comes from that
+         * mnemonic. The fields below are the ones that are actually useful
+         * when something goes wrong here; the rest were noise carrying a
+         * credential.
+         */
+        logger.debug('chain config resolved', {
+            chainKey,
+            blockchain: config.blockchain,
+            walletType: config.walletType,
+            isToken: config.isToken,
+            tokenSymbol: config.tokenSymbol,
+            tokenStandard: config.tokenStandard,
+            decimals: config.decimals,
+            hasMnemonic: Boolean(config.mnemonic),
+            hasXpub: Boolean(config.xpub),
+        });
         if (!config) throw new Error(`Unsupported chain: ${chainKey}`);
 
         const { blockchain, walletType } = config;
@@ -1597,6 +1667,31 @@ class VirtualAccountService {
             if (existingAddress) {
                 return {
                     address: existingAddress.address,
+                    blockchain,
+                    walletType: 'KEYPAIR',
+                    isToken: config.isToken ?? false,
+                    tokenSymbol: config.tokenSymbol
+                };
+            }
+
+            /**
+             * A SUPPLIED address is a Smart Wallet address — connect it.
+             *
+             * This branch ignored the `address` parameter entirely and
+             * generated a fresh keypair every time. On 2026-12-28 that gave
+             * the treasury two DIFFERENT Solana addresses for USDC and USDT,
+             * where every EVM wallet shared one, and neither was the Smart
+             * Wallet's solana namespace address.
+             *
+             * The consequence is worse than the inconsistency: deposits land
+             * on keys the SDK holds no share for, so the Smart Wallet sender
+             * cannot sweep them. The migration updated the HD branch, which
+             * has had `if (address)` since, and left this one as it was.
+             */
+            if (address) {
+                await this.connectSuppliedAddress(virtualAccountId, blockchain, address, config);
+                return {
+                    address,
                     blockchain,
                     walletType: 'KEYPAIR',
                     isToken: config.isToken ?? false,

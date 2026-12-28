@@ -70,7 +70,15 @@ import { requireTreasuryWallet } from './treasury';
     });
 
 class stableCoinService
-{    
+{
+    /**
+     * Chains known to reject `conditions` / `templateId` / `finality` on a
+     * subscription. Learned at runtime from Tatum's own 400 rather than
+     * maintained by hand — see subscribeAddress. Per process, so a restart
+     * re-learns it, which is the point: Tatum can change the answer.
+     */
+    private static chainsWithoutAdvancedAttrs = new Set<string>();
+
     private tatumAxios: AxiosInstance;
     private tatumAxiosV4: AxiosInstance;
 
@@ -200,12 +208,195 @@ class stableCoinService
                     attr.templateId = 'enriched';
                 }
 
-                const response = await this.tatumAxiosV4.post('/subscription', {
-                    type: 'INCOMING_FUNGIBLE_TX',
-                    attr
-                });
+                /**
+                 * `conditions` and `templateId` are not supported on every
+                 * chain, and Tatum says so only by rejecting the request:
+                 *
+                 *   400 Subscription type INCOMING_FUNGIBLE_TX with
+                 *   'finality', 'conditions' or 'templateId' is not
+                 *   supported for arb-one-mainnet.
+                 *
+                 * base-mainnet accepts them; arb-one-mainnet does not. Which
+                 * of the rest do is undocumented and can change, so the list
+                 * is DISCOVERED rather than hardcoded: try with them, and on
+                 * that specific rejection retry without. The answer is
+                 * remembered per chain for the life of the process, so the
+                 * extra round trip happens once.
+                 *
+                 * Dropping them is safe, not a compromise. The condition was
+                 * `contractAddress == <token>`, and without it the webhook
+                 * receives every fungible transfer to the address — but each
+                 * wallet has its OWN subscription id, the handler resolves
+                 * the wallet by that id, and validateContract() then rejects
+                 * any token that is not the one that wallet holds. The
+                 * filtering moves from Tatum to us; it does not disappear.
+                 *
+                 * What it does cost is credits: Tatum charges per
+                 * notification sent, so an unfiltered subscription pays for
+                 * spam-token transfers too. Worth revisiting if the bill
+                 * shows it.
+                 */
+                const post = (body: any) =>
+                    this.tatumAxiosV4.post('/subscription', body);
 
-                return response.data;
+                const advancedKeys = ['conditions', 'templateId', 'finality'];
+                const stripAdvanced = (a: any) => {
+                    const copy = { ...a };
+                    for (const k of advancedKeys) delete copy[k];
+                    return copy;
+                };
+
+                /**
+                 * Tatum allows ONE subscription per address per chain.
+                 *
+                 * Its uniqueness key uses the chain's NATIVE currency, not
+                 * the token — the refusal reads "currency ETH_BASE", never
+                 * USDC — so a second subscription for the same address on
+                 * the same chain is refused however the token differs:
+                 *
+                 *   403 subscription.exists.on.address-and-currency
+                 *   ...address 0xe97a…, currency ETH_BASE and url … already
+                 *   exists (6b323a3ad76e3d5b55f847f3).
+                 *
+                 * This could not happen under HD, where every wallet had its
+                 * own address and so its own subscription. Smart Wallets
+                 * pool ONE address across all six EVM chains, so the first
+                 * token on a chain subscribes and every other token on that
+                 * chain is refused. The 2026-12-28 11:51 run showed it
+                 * precisely: exactly one wallet per chain succeeded.
+                 *
+                 * The existing subscription already covers this address on
+                 * this chain for every token, so the refusal is not an error
+                 * — it is Tatum saying the work is done. The id is in the
+                 * message, and we adopt it.
+                 *
+                 * The consequence lives in event.service: wallets now SHARE
+                 * a subscriptionId, so the webhook cannot identify a wallet
+                 * by it any more.
+                 */
+                const adoptExisting = (err: any): string | null => {
+                    if (err?.response?.status !== 403) return null;
+                    const body = err?.response?.data;
+                    if (body?.errorCode !== 'subscription.exists.on.address-and-currency') return null;
+                    /**
+                     * The id is USUALLY in the message, in parentheses —
+                     * but not always. Measured 2026-12-28: four chains
+                     * returned "already exists (6b323f51…)" and
+                     * polygon-mainnet returned "already exists." with no id
+                     * at all. Same errorCode, same situation, different
+                     * message.
+                     *
+                     * So a missing id here is not a failure; it just means
+                     * asking Tatum directly instead. Returning '' says
+                     * "already exists, id unknown" — distinct from null,
+                     * which means this was not an already-exists refusal.
+                     */
+                    const found = /already exists \(([a-zA-Z0-9]{8,})\)/.exec(String(body?.message ?? ''));
+                    return found ? found[1] : '';
+                };
+
+                /**
+                 * Ask Tatum which subscription already covers this address
+                 * on this chain.
+                 *
+                 * Needed because the refusal does not always name it. Pages
+                 * through the account's subscriptions and matches on address
+                 * — case-insensitively, since Tatum lowercases EVM addresses
+                 * — and chain.
+                 */
+                const findExisting = async (): Promise<string | null> => {
+                    const wanted = address.toLowerCase();
+                    const pageSize = 50;
+                    for (let offset = 0; offset < 500; offset += pageSize) {
+                        const { data } = await this.tatumAxiosV4.get('/subscription', {
+                            params: { pageSize, offset },
+                        });
+                        const page: any[] = Array.isArray(data) ? data : (data?.data ?? []);
+                        const hit = page.find((sub) =>
+                            sub?.type === 'INCOMING_FUNGIBLE_TX' &&
+                            String(sub?.attr?.address ?? '').toLowerCase() === wanted &&
+                            sub?.attr?.chain === chain);
+                        if (hit?.id) return hit.id;
+                        if (page.length < pageSize) break;
+                    }
+                    return null;
+                };
+
+                /** One POST, with every refusal handled. */
+                const send = async (body: any): Promise<any> => {
+                    try {
+                        const response = await post(body);
+                        return response.data;
+                    } catch (err: any) {
+                        const existing = adoptExisting(err);
+                        if (existing === null) throw err;   // not an already-exists refusal
+
+                        // '' means it exists but the message did not say which.
+                        const id = existing || await findExisting();
+                        if (!id) {
+                            throw new Error(
+                                `Tatum reports a subscription already covering ${address} on ${chain}, ` +
+                                'but it is not in the message and could not be found by listing them. ' +
+                                'Without its id this wallet would receive no deposits, so refusing ' +
+                                'rather than storing an empty one.',
+                            );
+                        }
+                        logger.info('Reusing the subscription already covering this address', {
+                            chain, address, subscriptionId: id,
+                            source: existing ? 'error message' : 'subscription list',
+                        });
+                        return { id, reused: true };
+                    }
+                };
+
+                const full = { type: 'INCOMING_FUNGIBLE_TX', attr };
+                const plain = { type: 'INCOMING_FUNGIBLE_TX', attr: stripAdvanced(attr) };
+
+                if (stableCoinService.chainsWithoutAdvancedAttrs.has(chain)) {
+                    return await send(plain);
+                }
+
+                try {
+                    return await send(full);
+                } catch (err: any) {
+                    const body = err?.response?.data;
+                    const text = typeof body === 'string' ? body : JSON.stringify(body ?? '');
+                    /**
+                     * Two refusal shapes, measured, for the same cause:
+                     *
+                     *   arb-one-mainnet
+                     *     "...with 'finality', 'conditions' or 'templateId'
+                     *      is not supported for arb-one-mainnet."
+                     *
+                     *   tron-mainnet
+                     *     errorCode validation.failed
+                     *     data: ["attr.property templateId should not exist"]
+                     *
+                     * The first version required "not supported for", so
+                     * Tron threw instead of retrying. Rather than collect
+                     * phrasings, the rule is now the thing they have in
+                     * common: a 400 that NAMES one of the advanced keys is a
+                     * 400 about that key, so drop them and try again.
+                     *
+                     * A 400 that mentions one for some other reason just
+                     * retries once and fails with its real error, which is
+                     * the same outcome as not retrying.
+                     */
+                    const advancedUnsupported =
+                        err?.response?.status === 400 &&
+                        advancedKeys.some((k) => text.includes(k));
+
+                    if (!advancedUnsupported) throw err;
+
+                    stableCoinService.chainsWithoutAdvancedAttrs.add(chain);
+                    logger.info('Chain rejects advanced subscription attrs; retrying without', {
+                        chain,
+                        dropped: advancedKeys.filter((k) => k in attr),
+                        note: 'Filtering falls to validateContract() in the webhook handler.',
+                    });
+
+                    return await send(plain);
+                }
             })(),
 
             // ── Moralis (backup) ──────────────────────────────────
@@ -218,9 +409,18 @@ class stableCoinService
                 subscriptionId: tatumResult.value?.id
             });
         } else {
+            /**
+             * `message` alone is "Request failed with status code 400",
+             * which names no cause. Tatum puts the reason in the response
+             * BODY, and discarding it cost a morning: ten wallets failed and
+             * the only word for it was "400".
+             */
             logger.warn('Tatum subscription failed', {
                 address,
-                error: tatumResult.reason?.message
+                blockchain,
+                error: tatumResult.reason?.message,
+                status: tatumResult.reason?.response?.status,
+                body: tatumResult.reason?.response?.data,
             });
         }
 
@@ -235,7 +435,17 @@ class stableCoinService
 
         // Tatum failure is fatal — it's the primary subscription
         if (tatumResult.status === 'rejected') {
-            throw new Error(`Failed to subscribe address: ${tatumResult.reason?.message}`);
+            // Carry the provider's own words up with the throw. Whatever
+            // catches this logs a message, not a response object.
+            const reason: any = tatumResult.reason;
+            const body = reason?.response?.data;
+            const detail = body
+                ? ` — ${typeof body === 'string' ? body : JSON.stringify(body)}`.slice(0, 500)
+                : '';
+            throw new Error(
+                `Failed to subscribe address ${address} on ${blockchain}: ` +
+                `${reason?.message}${detail}`,
+            );
         }
 
         return tatumResult.value;

@@ -447,10 +447,61 @@ class eventService {
       // 1. Find wallet with relations
       
 
+      /**
+       * Which wallet is this deposit for?
+       *
+       * It used to be `where: { subscriptionId }`, and that was right while
+       * every wallet had its own address and so its own subscription.
+       *
+       * Smart Wallets pool ONE address across all six EVM chains, and Tatum
+       * allows one subscription per address per chain — its uniqueness key
+       * is the chain's NATIVE currency, not the token. So USDC/BASE and
+       * USDT/BASE now SHARE a subscription id. Looking up by that id
+       * returns whichever of them happens to hold it, validateContract()
+       * then sees a token mismatch, and a real deposit is silently ignored.
+       *
+       * The address, the chain and the contract together name exactly one
+       * wallet, and all three are in the payload. So resolve on those.
+       *
+       * subscriptionId is kept in the logs — it is still how a webhook is
+       * traced back to Tatum's dashboard — but it no longer decides
+       * anything.
+       */
+      const chainKeyForLookup = this.WEBHOOK_CHAIN_MAP[chain];
+      const expectedIso = this.isoForContract(contractAddress, chainKeyForLookup);
+
+      if (!chainKeyForLookup) {
+        logger.warn('Ignored — unknown webhook chain', { chain, txId });
+        return { status: 'ignored', reason: 'unknown_chain' };
+      }
+      if (!expectedIso) {
+        logger.warn('Ignored — contract is not one we hold', {
+          contractAddress, chain: chainKeyForLookup, txId,
+        });
+        return { status: 'ignored', reason: 'unsupported_token' };
+      }
+
+      /**
+       * EVM addresses are case-insensitive; we store them checksummed and
+       * Tatum sends them lowercased — its own refusal message reads
+       * 0xe97ad448108ee1bc…, where the wallet row holds 0xe97ad448108eE1Bc….
+       * An exact match would miss EVERY EVM deposit, and miss it silently as
+       * "no matching wallet".
+       *
+       * Solana mints and Tron addresses are case-sensitive Base58, so they
+       * are matched exactly. Lowercasing those would be the mirror-image
+       * bug.
+       */
+      const EVM_CHAINS = new Set(['ETHEREUM', 'BASE', 'BSC', 'POLYGON', 'ARBITRUM', 'OPTIMISM']);
+      const addressFilter = EVM_CHAINS.has(chainKeyForLookup)
+        ? { equals: address, mode: 'insensitive' as const }
+        : address;
+
       const [wallet, adminWallet] = await Promise.all([
         prisma.wallet.findFirst({
               where: {
-                subscriptionId
+                depositAddress: addressFilter,
+                currency: { ISO: expectedIso, chain: chainKeyForLookup },
               },
               include: {
                 currency: {
@@ -483,7 +534,9 @@ class eventService {
       console.log('wallet',wallet)
 
       if (!wallet) {
-        logger.warn('Ignored — no matching wallet', { subscriptionId, txId })
+        logger.warn('Ignored — no matching wallet', {
+          address, chain: chainKeyForLookup, iso: expectedIso, subscriptionId, txId,
+        })
         return { status: 'ignored', reason: 'wallet_not_found' }
       }
 
@@ -2080,6 +2133,66 @@ class eventService {
   //   return null
 
   // }
+
+  /**
+   * Which asset is this contract, on this chain?
+   *
+   * The inverse of SUPPORTED_CONTRACTS, which is keyed `ISO_CHAIN`. Built
+   * once rather than scanned per webhook, and it answers null for anything
+   * we do not hold — a spam token, a chain we do not serve — which is what
+   * replaces the Tatum-side `conditions` filter that not every chain
+   * accepts.
+   *
+   * EVM contract addresses are compared lowercased; Solana mint addresses
+   * are case-sensitive Base58 and are NOT lowercased. Getting that backwards
+   * would silently drop every Solana deposit.
+   */
+  private static contractIndex: Map<string, string> | null = null;
+
+  private isoForContract(contractAddress?: string, chainKey?: string): string | null {
+    if (!contractAddress || !chainKey) return null;
+
+    if (!eventService.contractIndex) {
+      const index = new Map<string, string>();
+      for (const [key, contract] of Object.entries(this.SUPPORTED_CONTRACTS)) {
+        // 'USDC_BASE' → iso 'USDC', chain 'BASE'. Split on the FIRST
+        // underscore only: a chain key can contain one.
+        const cut = key.indexOf('_');
+        if (cut < 0) continue;
+        const iso = key.slice(0, cut);
+        const chain = key.slice(cut + 1);
+        index.set(`${chain}:${contract}`, iso);
+        index.set(`${chain}:${contract.toLowerCase()}`, iso);
+
+        /**
+         * Also index the KEY itself — 'TRON:USDT_TRON' → 'USDT'.
+         *
+         * Tron's INCOMING_FUNGIBLE_TX webhook delivers contractAddress as a
+         * symbolic ticker label rather than the on-chain contract. Tatum
+         * documents it ("Tron Mainnet: contractAddress Returning a Symbol")
+         * and a commented-out branch in validateContract records it as
+         * confirmed live: "USDT_TRON", not TR7NHq….
+         *
+         * It mattered less while the subscription's `conditions` filtered to
+         * the real contract at Tatum's end. Tron rejects `templateId`, so
+         * the advanced attributes are now dropped there — which means the
+         * label arrives unfiltered and must resolve here or the deposit is
+         * ignored as an unknown token.
+         *
+         * A contract address can never equal 'USDC_BASE', so indexing the
+         * key for every chain adds no ambiguity.
+         */
+        index.set(`${chain}:${key}`, iso);
+      }
+      eventService.contractIndex = index;
+    }
+
+    return (
+      eventService.contractIndex.get(`${chainKey}:${contractAddress}`) ??
+      eventService.contractIndex.get(`${chainKey}:${contractAddress.toLowerCase()}`) ??
+      null
+    );
+  }
 
   private validateContract(contractAddress: string, chain: string, wallet: any, txId: string) {
     const chainKey = this.WEBHOOK_CHAIN_MAP[chain]
