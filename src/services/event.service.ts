@@ -1,4 +1,19 @@
 import { Request, Response } from 'express';
+
+/**
+ * The largest single deposit this system will credit without a human.
+ *
+ * Not a risk limit — a SANITY limit. Its job is to catch a number that is
+ * wrong by six or eighteen orders of magnitude, which is what raw token
+ * units look like when they reach a field expecting a decimal amount.
+ *
+ * Deliberately generous: a real deposit above this is refused and logged at
+ * error, and somebody looks at it. That is the correct handling for both a
+ * scaling bug and a genuinely large transfer.
+ *
+ * Override with MAX_PLAUSIBLE_DEPOSIT when a real one needs to go through.
+ */
+const MAX_PLAUSIBLE_DEPOSIT = Number(process.env.MAX_PLAUSIBLE_DEPOSIT ?? 500_000);
 import { Prisma } from '@prisma/client';
 import prisma from '../config/prisma.client';
 import { OrderType, AwaitingStatus, Awaiting, Wallet, Currency } from '@prisma/client';
@@ -345,9 +360,15 @@ class eventService {
 
     try {
 
-      // ── Gate 0: Only process INCOMING_FUNGIBLE_TX ─────────────
-      if (eventType && eventType !== 'INCOMING_FUNGIBLE_TX') {
-          logger.info('Ignored — not an incoming fungible tx', { eventType, txId });
+      /**
+       * ── Gate 0: Only process INCOMING_FUNGIBLE_TX ─────────────
+       *
+       * `if (eventType && ...)` let a payload with NO eventType through.
+       * An absent field is not a reason to trust something; it is a reason
+       * to distrust it. Fails closed now.
+       */
+      if (eventType !== 'INCOMING_FUNGIBLE_TX') {
+          logger.info('Ignored — not an incoming fungible tx', { eventType: eventType ?? '(absent)', txId });
           return { status: 'ignored', reason: 'unsupported_subscription_type' };
       }
 
@@ -363,6 +384,67 @@ class eventService {
       if (senderIsKnownUser) {
           logger.info('Ignored — sender is a known user address', { counterAddress, txId });
           return { status: 'ignored', reason: 'known_user_address' };
+      }
+
+      /**
+       * ── Gate 3: THE TOKEN MUST BE ONE WE HOLD ─────────────────────
+       *
+       * This is the gate that was missing, and its absence is why scam
+       * tokens reached the notification.
+       *
+       * The allowlist existed, but it was consulted twenty lines later by
+       * isAboveMinimumAmount — as a THRESHOLD SELECTOR, not a filter:
+       *
+       *     const minAmount = isStablecoin ? 1 : 0.0001;
+       *
+       * so an UNKNOWN token was treated MORE permissively than a real one.
+       * A scam token sending 1,000,000 units passed the gate meant to stop
+       * it, and only a database lookup and validateContract later did
+       * anything object.
+       *
+       * Now the allowlist is the FIRST question asked, before any database
+       * work: this chain, this contract — is it an asset we hold? If not,
+       * the event is over. Nothing downstream can be fooled by what never
+       * reaches it, and we stop paying for a Prisma round trip per scam
+       * token.
+       *
+       * Logged at info with the contract, so the dropped ones stay visible
+       * rather than becoming a silence nobody can audit.
+       */
+      const chainKeyGate = this.WEBHOOK_CHAIN_MAP[chain];
+      const assetGate = this.isoForContract(contractAddress, chainKeyGate);
+      if (!assetGate) {
+        logger.info('Ignored — token is not one we hold', {
+          contractAddress, chain, chainKey: chainKeyGate ?? '(unknown chain)', amount, txId,
+        });
+        return { status: 'ignored', reason: 'unsupported_token' };
+      }
+
+      /**
+       * ── Gate 3b: the amount must be plausible ─────────────────────
+       *
+       * Taken at face value with no decimals normalisation, and the parser
+       * reads `body.amount ?? body.value` across two different Tatum
+       * templates. If either ever carries RAW token units, one USDT arrives
+       * as 1000000 — and a notification saying a million dollars landed is
+       * the LEAST of it, because the same number is what gets credited.
+       *
+       * A ceiling cannot tell a real large deposit from a scaling bug, so
+       * it does not try: anything above it is refused and logged at ERROR,
+       * which is the right outcome for both. A genuine deposit that large
+       * should be looked at by a person anyway.
+       */
+      const amountNum = parseFloat(String(amount));
+      if (!Number.isFinite(amountNum)) {
+        logger.warn('Ignored — amount is not a number', { amount, txId });
+        return { status: 'ignored', reason: 'malformed_amount' };
+      }
+      if (amountNum > MAX_PLAUSIBLE_DEPOSIT) {
+        logger.error('REFUSED — deposit above the plausible ceiling, not credited', {
+          amount, amountNum, ceiling: MAX_PLAUSIBLE_DEPOSIT, contractAddress, chain, txId,
+          note: 'Either a real deposit needing a human, or raw token units reaching us as a decimal amount.',
+        });
+        return { status: 'ignored', reason: 'implausible_amount' };
       }
 
       // ── Gate 7: Ignore amounts below minimum threshold ────────────
@@ -2488,9 +2570,26 @@ class eventService {
         SOLANA_STABLECOIN_MINTS.has(contractAddress) // exact case, no .toLowerCase()
     );
 
-    const minAmount = isStablecoin ? 1 : 0.0001;
+    /**
+     * By the time this runs, Gate 3 has already established the token is
+     * one we hold — so `isStablecoin` is true for every caller that
+     * matters, and the 0.0001 branch is a leftover.
+     *
+     * It is kept, but NOT as the permissive fallback it used to be. When
+     * this was the only allowlist check, an unknown token got the LOWER
+     * threshold: the function that was supposed to stop scam tokens waved
+     * them through faster than real ones. If an unknown contract reaches
+     * here now, something upstream has changed and the safe answer is no.
+     */
+    if (!isStablecoin) {
+        logger.warn('Minimum-amount check reached with an unknown contract — refusing', {
+            contractAddress,
+            note: 'Gate 3 should have stopped this. Check the allowlist and WEBHOOK_CHAIN_MAP.',
+        });
+        return false;
+    }
 
-    return parseFloat(amount) >= minAmount;
+    return parseFloat(amount) >= 1;
   }
 
   // private isAboveMinimumAmount(amount: string, contractAddress?: string, chainKey?: string): boolean {

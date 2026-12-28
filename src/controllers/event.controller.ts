@@ -6,7 +6,7 @@ import prisma from '../config/prisma.client';
 import config from '../config/env.config';
 import walletService from '../services/wallet.service';
 import * as crypto from 'crypto';
-import {createHmac} from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { generateRefCode, generateSignature, isValidSignature } from '../utils';
 import fernService from '../services/fern.service';
 import { verifyWebhook } from '@clerk/express/webhooks'
@@ -467,11 +467,48 @@ class EventController {
             return res.status(401).json({ error: 'Invalid signature' });
         }
 
+        /**
+         * Without the secret, createHmac throws a TypeError — so this fails
+         * CLOSED already, which is the important part. But it fails as a
+         * 500 with an opaque stack, at the moment a real deposit arrives,
+         * and the cause is a missing environment variable nobody will guess
+         * from the trace.
+         *
+         * Checked explicitly so the log says what is wrong. Still a 401:
+         * an unverifiable request is an unverified request, whatever the
+         * reason verification could not happen.
+         */
+        if (!config.HMACSECRET) {
+            logger.error('Tatum webhook cannot be verified: HMACSECRET is not set', {
+                note: 'Every webhook is being rejected until it is. Deposits will not credit.',
+            });
+            return res.status(401).json({ error: 'Invalid signature' });
+        }
+
         const base64Hash = createHmac('sha512', config.HMACSECRET as string)
             .update(rawBody)
             .digest('base64');
 
-        if (xPayloadHash !== base64Hash) {
+        /**
+         * Timing-safe compare.
+         *
+         * `!==` on strings short-circuits at the first differing byte, so
+         * the time it takes leaks how much of a guess was right. Remote
+         * timing attacks over the internet are difficult and this endpoint
+         * is not a juicy target, but the fix is three lines and the failure
+         * mode is forged deposits.
+         *
+         * Buffers of different length cannot be compared by timingSafeEqual
+         * — it throws — so length is checked first. That check is itself
+         * not constant-time, which is fine: the length of an HMAC is not a
+         * secret.
+         */
+        const expected = Buffer.from(base64Hash, 'utf8');
+        const supplied = Buffer.from(xPayloadHash, 'utf8');
+        const signatureOk =
+            expected.length === supplied.length && timingSafeEqual(expected, supplied);
+
+        if (!signatureOk) {
             logger.warn('Tatum webhook signature verification failed');
             return res.status(401).json({ error: 'Invalid signature' });
         }
@@ -481,8 +518,9 @@ class EventController {
         // once signature verification has passed above.
         const body = JSON.parse(rawBody.toString('utf8'));
 
-        console.log('body', body);
-        console.log(`x-payload-hash and base64Hash are equal? ${xPayloadHash !== base64Hash ? 'NO' : 'YES'}`);
+        // The body is logged by the handler with the fields that matter.
+        // Printing it whole here duplicated that and put counterparty
+        // addresses in the console for every event.
 
         // Tatum's 'enriched' template (now used for TRON, and possibly
         // other newly-recreated subscriptions) uses a DIFFERENT field
