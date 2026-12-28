@@ -263,8 +263,28 @@ async function main() {
     const orderLogs = (EVERYTHING || ORDERS_ALL) && orderIds.length
         ? await prisma.orderLog.count({ where: { orderId: { in: orderIds } } })
         : 0;
-    const awaitings = (EVERYTHING || ORDERS_ALL) && orderIds.length
-        ? await prisma.awaiting.count({ where: { orderId: { in: orderIds } } })
+    const awaitingRows = (EVERYTHING || ORDERS_ALL) && orderIds.length
+        ? await prisma.awaiting.findMany({
+              where: { orderId: { in: orderIds } }, select: { id: true },
+          }) as Array<{ id: string }>
+        : [];
+    const awaitingIds = awaitingRows.map((a) => a.id);
+    const awaitings = awaitingIds.length;
+
+    /**
+     * postDetails.awaitingId → Awaiting.
+     *
+     * Found by scanning the schema for EVERY foreign key into the delete
+     * set, rather than the ones I happened to look at — which is how
+     * Block.Order was missed earlier. Without this the awaiting delete fails
+     * on a foreign key and rolls the whole transaction back.
+     *
+     * awaitingId is nullable, so these could be unlinked. They are deleted:
+     * a postDetail is the payout instruction attached to an awaiting row,
+     * and orphaned from it, it describes nothing.
+     */
+    const postDetails = awaitingIds.length
+        ? await prisma.postDetails.count({ where: { awaitingId: { in: awaitingIds } } })
         : 0;
 
     /**
@@ -334,8 +354,9 @@ async function main() {
         console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
         console.log('  (blockId set to null), not deleted — an order is a business record.');
     }
-    if ((EVERYTHING || ORDERS_ALL) && (ordersToDelete || orderLogs || awaitings)) {
+    if ((EVERYTHING || ORDERS_ALL) && (ordersToDelete || orderLogs || awaitings || postDetails)) {
         console.log('\n  --everything also deletes:');
+        console.log(`    ${String(postDetails).padStart(6)}  postDetails`);
         console.log(`    ${String(awaitings).padStart(6)}  awaiting`);
         console.log(`    ${String(orderLogs).padStart(6)}  orderLog`);
         console.log(`    ${String(ordersToDelete).padStart(6)}  order`);
@@ -409,9 +430,15 @@ async function main() {
              * Order points at Block. Children first or the foreign keys
              * refuse, and the whole transaction rolls back.
              */
+            // postDetails points at Awaiting, so it goes first.
+            if (postDetails) {
+                done.postDetails = (await tx.postDetails.deleteMany({
+                    where: { awaitingId: { in: awaitingIds } },
+                })).count;
+            }
             if (awaitings) {
                 done.awaiting = (await tx.awaiting.deleteMany({
-                    where: { orderId: { in: orderIds } },
+                    where: { id: { in: awaitingIds } },
                 })).count;
             }
             if (orderLogs) {
