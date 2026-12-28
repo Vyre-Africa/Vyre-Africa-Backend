@@ -55,6 +55,7 @@ async function main() {
         count(a?: unknown): Promise<number>;
         findMany(a?: unknown): Promise<unknown[]>;
         deleteMany(a?: unknown): Promise<{ count: number }>;
+        updateMany(a?: unknown): Promise<{ count: number }>;
     };
     type Db = Record<string, Delegate> & {
         $transaction<T>(
@@ -147,27 +148,44 @@ async function main() {
     }) as Array<{ id: string }>;
     const txIds = txRows.map((t) => t.id);
 
+    /**
+     * Field names, checked against the schema rather than guessed:
+     *   LedgerEntry → transactionId          (VirtualTransaction)
+     *   Block       → virtualTransactionId   (NOT transactionId)
+     *   LiveActivity→ virtualTransactionId
+     *
+     * The first run of this script used `transactionId` on Block, which the
+     * model does not have, and died on the count. The two models name the
+     * same relation differently and a combined grep made them look alike.
+     */
+    const blockWhere = {
+        OR: [
+            { virtualAccountId: byAccount },
+            ...(txIds.length ? [{ virtualTransactionId: { in: txIds } }] : []),
+        ],
+    };
+    const ledgerWhere = {
+        OR: [
+            { debitAccountId: byAccount },
+            { creditAccountId: byAccount },
+            ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
+        ],
+    };
+
+    // Blocks have Orders hanging off them. Order.blockId is optional, so
+    // they are UNLINKED, not deleted — an order is a business record and
+    // nothing here is a reason to lose one.
+    const blockRows = await prisma.block.findMany({
+        where: blockWhere, select: { id: true },
+    }) as Array<{ id: string }>;
+    const blockIds = blockRows.map((b) => b.id);
+
     const counts = {
         liveActivity: txIds.length
             ? await prisma.liveActivity.count({ where: { virtualTransactionId: { in: txIds } } })
             : 0,
-        ledgerEntry: await prisma.ledgerEntry.count({
-            where: {
-                OR: [
-                    { debitAccountId: byAccount },
-                    { creditAccountId: byAccount },
-                    ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
-                ],
-            },
-        }),
-        block: await prisma.block.count({
-            where: {
-                OR: [
-                    { virtualAccountId: byAccount },
-                    ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
-                ],
-            },
-        }),
+        ledgerEntry: await prisma.ledgerEntry.count({ where: ledgerWhere }),
+        block: blockIds.length,
         virtualTransaction: txIds.length,
         virtualAccountAddress: await prisma.virtualAccountAddress.count({
             where: { virtualAccountId: byAccount },
@@ -175,8 +193,16 @@ async function main() {
         virtualAccount: targets.length,
     };
 
+    const ordersToUnlink = blockIds.length
+        ? await prisma.order.count({ where: { blockId: { in: blockIds } } })
+        : 0;
+
     console.log('\n  Rows that would be deleted:');
     for (const [k, v] of Object.entries(counts)) console.log(`    ${String(v).padStart(6)}  ${k}`);
+    if (ordersToUnlink) {
+        console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
+        console.log('  (blockId set to null), not deleted — an order is a business record.');
+    }
 
     // ── 3. Archive ───────────────────────────────────────────────────
     if (DUMP) {
@@ -228,25 +254,16 @@ async function main() {
                 })).count;
             }
             if (counts.ledgerEntry) {
-                done.ledgerEntry = (await tx.ledgerEntry.deleteMany({
-                    where: {
-                        OR: [
-                            { debitAccountId: byAccount },
-                            { creditAccountId: byAccount },
-                            ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
-                        ],
-                    },
+                done.ledgerEntry = (await tx.ledgerEntry.deleteMany({ where: ledgerWhere })).count;
+            }
+            if (ordersToUnlink) {
+                done.ordersUnlinked = (await tx.order.updateMany({
+                    where: { blockId: { in: blockIds } },
+                    data: { blockId: null },
                 })).count;
             }
             if (counts.block) {
-                done.block = (await tx.block.deleteMany({
-                    where: {
-                        OR: [
-                            { virtualAccountId: byAccount },
-                            ...(txIds.length ? [{ transactionId: { in: txIds } }] : []),
-                        ],
-                    },
-                })).count;
+                done.block = (await tx.block.deleteMany({ where: { id: { in: blockIds } } })).count;
             }
             if (counts.virtualTransaction) {
                 done.virtualTransaction = (await tx.virtualTransaction.deleteMany({
@@ -284,4 +301,23 @@ async function main() {
     await prisma.$disconnect();
 }
 
-void main();
+void main().catch((err) => {
+    /**
+     * The first run of this script died in the COUNTING phase on a field
+     * that does not exist, and it surfaced as an unhandled rejection: 170
+     * lines of Prisma internals, no statement of what had happened.
+     *
+     * Nothing destructive runs before the transaction, so reaching here
+     * always means nothing was deleted — say so plainly, because that is
+     * the only question worth answering when a purge script crashes.
+     */
+    console.log('\n  ✗ The script failed before completing. NOTHING WAS DELETED.');
+    const msg = (err as Error)?.message ?? String(err);
+    // Prisma prints the entire offending query, which here is thousands of
+    // ids. The last line is the sentence that says what was wrong.
+    const lines = msg.split('\n').map((l) => l.trim()).filter(Boolean);
+    console.log(`    ${lines[0]}`);
+    if (lines.length > 1) console.log(`    ${lines[lines.length - 1]}`);
+    console.log('');
+    nodeProcess.exit(1);
+});
