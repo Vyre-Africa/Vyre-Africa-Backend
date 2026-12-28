@@ -1,18 +1,27 @@
 /// <reference path="../../types/zeptomail.d.ts" />
+/// <reference path="../../types/globals.d.ts" />
+/// <reference path="../../types/jwt.d.ts" />
+/// <reference path="../../types/express.d.ts" />
 /**
- * That reference is load-bearing, not decoration.
+ * Those references are load-bearing, not decoration.
  *
- * This script imports wallet.service, which reaches mail.service, which
- * imports `zeptomail` — a package shipping no types. src/types/zeptomail.d.ts
- * declares it, and `tsc` finds that file through tsconfig's implicit
- * include. ts-node does NOT: it defaults to files:false and starts from the
- * entry point, so ambient declarations never load and the run dies on TS7016
- * before reaching a line of this script.
+ * This script imports wallet.service, which pulls in most of the codebase:
+ * mail.service imports `zeptomail` (no types of its own), utils.ts uses the
+ * ambient `VerificationResult` and `Auth0JwtPayload`, and so on.
  *
- * Every other script here avoids it only by not importing the service layer.
- * The alternative is "ts-node": { "files": true } in tsconfig, which type-
- * checks the whole project on every script start — correct, slower, and a
- * bigger change than this needs.
+ * `tsc` finds all four declaration files through tsconfig's implicit
+ * include, which is why a clean typecheck says nothing about this. ts-node
+ * does NOT: it defaults to files:false and starts from the entry point, so
+ * ambient declarations never load and the run dies before reaching a line of
+ * this script.
+ *
+ * ALL FOUR are listed rather than the one that happened to fail first. They
+ * surfaced one at a time — zeptomail, then jwt — and fixing them one at a
+ * time is just waiting for the next.
+ *
+ * Every other script here avoids this only by not importing the service
+ * layer. The alternative is "ts-node": { "files": true } in tsconfig, which
+ * type-checks the whole project on every script start.
  */
 import 'dotenv/config';
 /* eslint-disable no-console */
