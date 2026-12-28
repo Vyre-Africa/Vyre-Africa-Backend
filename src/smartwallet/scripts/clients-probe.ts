@@ -50,17 +50,32 @@ async function main() {
     let total = 0;
     try {
         tatumApiKey();
+        /**
+         * Shape read from the SDK's own types, not guessed:
+         *
+         *   ListClientsQuery    { cursor?: string; take?: number }
+         *   ListClientsResponse { results?: ClientDetails[];
+         *                         metadata?: { cursor, take, total } }
+         *
+         * The array is `results`, not `data`, and paging is by CURSOR, not
+         * an offset. Guessing `data` and `skip` returned an empty list while
+         * metadata.total said 5 — the listing silently found nothing and the
+         * comparison beneath it was then meaningless.
+         */
         const c = await custodian() as unknown as {
-            listClients(o: { query: { take: number; skip?: number } }):
-                Promise<{ data?: any[]; metadata?: { total?: number } }>;
+            listClients(o: { query: { take: number; cursor?: string } }): Promise<{
+                results?: any[];
+                metadata?: { cursor?: string | null; total?: number };
+            }>;
         };
-        const PAGE = 50;
-        for (let skip = 0; skip < 500; skip += PAGE) {
-            const page = await c.listClients({ query: { take: PAGE, skip } });
+        const PAGE = 100;   // the SDK caps take at 100
+        let cursor: string | undefined;
+        for (let guard = 0; guard < 20; guard++) {
+            const page = await c.listClients({ query: { take: PAGE, ...(cursor ? { cursor } : {}) } });
             total = page?.metadata?.total ?? total;
-            const batch = page?.data ?? [];
-            remote.push(...batch);
-            if (batch.length < PAGE) break;
+            remote.push(...(page?.results ?? []));
+            cursor = page?.metadata?.cursor ?? undefined;
+            if (!cursor) break;
         }
     } catch (err: any) {
         console.log(`\n  ✗ Could not list clients — ${err?.response?.status ?? ''} ` +
@@ -113,7 +128,13 @@ async function main() {
     // Rows here with no client at Tatum — the opposite failure, and worse:
     // a wallet we believe in that does not exist.
     const remoteIds = new Set(remote.map((c) => c?.id ?? c?.clientId));
-    const orphanRows = local.filter((r) => !remoteIds.has(r.clientId));
+    /**
+     * Only compare against a listing that actually returned something. With
+     * an empty list every local row looks orphaned, which is how this
+     * printed "3 rows name a client Tatum does not have" about three rows
+     * that were fine.
+     */
+    const orphanRows = remote.length ? local.filter((r) => !remoteIds.has(r.clientId)) : [];
     if (orphanRows.length) {
         console.log(`  ⚠ ${orphanRows.length} row(s) here name a client Tatum does not have:`);
         for (const r of orphanRows) console.log(`      ${r.clientId}  ${r.userId}`);
