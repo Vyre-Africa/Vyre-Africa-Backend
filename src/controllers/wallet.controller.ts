@@ -156,7 +156,7 @@ class WalletController {
       let networks: Array<{ chain: string; iso: string; state: 'done' | 'failed' | 'pending'; reason?: string }> = [];
       let address: string | null = null;
       let requestedIso: string | null = null;
-      let currencies: string[] = [];
+      let currencies: Array<{ iso: string; imgUrl: string | null }> = [];
 
       try {
         const requested = await prisma.currency.findUnique({
@@ -174,10 +174,10 @@ class WalletController {
                 .map((g: any) => g.chain as string))]
             : [requested.chain];
 
-          type PlannedRow = { id: string; ISO: string; chain: string | null };
+          type PlannedRow = { id: string; ISO: string; chain: string | null; imgUrl: string | null };
           const planned = await prisma.currency.findMany({
             where: { chain: { in: chains } },
-            select: { id: true, ISO: true, chain: true },
+            select: { id: true, ISO: true, chain: true, imgUrl: true },
           }) as PlannedRow[];
 
           type HeldRow = { currencyId: string | null; depositAddress: string | null };
@@ -226,8 +226,19 @@ class WalletController {
             };
           });
 
-          /** The distinct currencies this run covers — all on one address. */
-          currencies = [...new Set((planned as PlannedRow[]).map((c) => c.ISO))];
+          /**
+           * The distinct currencies this run covers — all on one address.
+           *
+           * Carries `imgUrl` so the screen can draw the real token logo, the
+           * same mark the wallets deck uses, rather than a letter in a
+           * circle. The deck reads it from `currency.imgUrl`; this is the
+           * same column, so the two cannot drift.
+           */
+          const seen = new Map<string, string | null>();
+          for (const c of planned as PlannedRow[]) {
+            if (!seen.has(c.ISO)) seen.set(c.ISO, c.imgUrl ?? null);
+          }
+          currencies = [...seen.entries()].map(([iso, imgUrl]) => ({ iso, imgUrl }));
         }
       } catch (err: any) {
         logger.warn('provisioningStatus could not build the network view', {
