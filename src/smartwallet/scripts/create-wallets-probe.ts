@@ -238,6 +238,38 @@ async function main() {
     console.log(`    ${planned.map((r: any) => `${r.ISO}/${r.chain}`).join(', ')}`);
 
     /**
+     * Duplicate Currency rows for the same asset on the same chain.
+     *
+     * Found by reading this probe's own output: USDT/BASE listed twice.
+     * The job plans from rows, so a duplicated row means TWO wallets for one
+     * asset — the balance splits across them, the catalogue shows it twice,
+     * and sweeps run against whichever the lookup happens to return.
+     *
+     * It also explains a pair of lines in the 2026-12-28 08:35 log that read
+     * as a retry and were not: "Creating USDT wallet on BASE" twice in a
+     * row, both resolving to virtual account cmy70usgi002a5lbbxekvzmao,
+     * because VirtualAccount is unique on userId+currency+type+blockchain
+     * while Currency is not unique on ISO+chain.
+     */
+    const byAsset = new Map<string, any[]>();
+    for (const r of planned as any[]) {
+        const k = `${r.ISO}/${r.chain}`;
+        byAsset.set(k, [...(byAsset.get(k) ?? []), r]);
+    }
+    const dupes = [...byAsset.entries()].filter(([, rs]) => rs.length > 1);
+    if (dupes.length) {
+        console.log(`\n  ⚠ ${dupes.length} asset(s) have MORE THAN ONE Currency row:`);
+        for (const [k, rs] of dupes) {
+            console.log(`    ${k} — ${rs.length} rows:`);
+            for (const r of rs) console.log(`      ${r.id}  isStablecoin=${r.isStablecoin}`);
+        }
+        console.log('    Each row gets its own wallet, so the balance splits across them');
+        console.log('    and the catalogue shows the asset twice. One of them should go —');
+        console.log('    check which is referenced by Pair, PayoutRoute or the app before');
+        console.log('    deleting either.');
+    }
+
+    /**
      * Separately: config entries with no row. A real seeding gap, reported
      * as information rather than as an obstacle — the job will not try to
      * create these, so they are not failures, just currencies a user cannot
