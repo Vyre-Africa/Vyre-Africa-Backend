@@ -901,7 +901,7 @@ async function fundNativeForSweep(args: {
 
     const treasury = await prisma.wallet.findFirst({
         where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
-        select: { id: true },
+        select: { id: true, derivationKey: true },
     });
     if (!treasury) {
         /**
@@ -912,14 +912,50 @@ async function fundNativeForSweep(args: {
         return { ok: false, reason: `The treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
     }
 
+    /**
+     * Which signer? Ask the wallet, not the config.
+     *
+     * The treasury moved to Smart Wallets on 2026-12-28, but wallets created
+     * BEFORE that are still HD and still hold funds. Reading
+     * SMARTWALLET_ENABLED here would mis-sign for those: the flag says what
+     * new wallets get, not what this row is.
+     *
+     * derivationKey is the tell. An HD wallet has an index into the master
+     * mnemonic; a Smart Wallet has nothing to derive and leaves it null.
+     * transferFromMaster itself refuses a null one — "No admin wallet for
+     * chain: TRON", which names neither the cause nor the remedy — so the
+     * branch happens here, where it can.
+     */
+    const { isSmartWallet } = await import('../smartwallet/compat/wallet-kind');
+    const treasuryIsHd = !isSmartWallet(treasury);
+
     try {
-        await sweepService.transferFromMaster({
-            chain,
-            currencyId: nativeCurrency.id,
-            toAddress,
-            amount: String(required),
-            ISO: native,
-        });
+        if (treasuryIsHd) {
+            await sweepService.transferFromMaster({
+                chain,
+                currencyId: nativeCurrency.id,
+                toAddress,
+                amount: String(required),
+                ISO: native,
+            });
+        } else {
+            const { smartWalletStack } = await import('../smartwallet');
+            const stack = await smartWalletStack();
+            /**
+             * `reference` is ours, not Tatum's: SendAssetsBody carries no
+             * idempotency key, so a retried sweep would fund twice. Keyed on
+             * the recipient and the round amount, which is what makes a
+             * repeat of THIS funding a duplicate.
+             */
+            await stack.sender.sendAsset({
+                userId: config.Admin_Id,
+                chain: chain as never,
+                to: toAddress,
+                token: 'NATIVE',
+                amount: String(required),
+                reference: `gasfund:${chain}:${toAddress}:${required}`,
+            });
+        }
     } catch (err) {
         return { ok: false, reason: `Could not send ${native}: ${(err as Error)?.message?.slice(0, 200)}` };
     }

@@ -410,23 +410,22 @@ class nativeCoinService
                 let suppliedAddress: string | undefined;
 
                 /**
-                 * The treasury stays on HD.
+                 * The treasury is a Smart Wallet too — see the long note in
+                 * stablecoin.service.ts for what that buys and what it costs.
                  *
-                 * stablecoin.service.ts computes `isAdminWallet` and excludes
-                 * it from the gas pump; this file never had the check at all,
-                 * so the admin's NATIVE wallets go through the gas pump today.
-                 * That contradicts the deadlock the comment there describes
-                 * and is left exactly as it is — fixing it belongs in its own
-                 * change, not inside one that moves every user address.
+                 * This matters most HERE, because this file creates the
+                 * NATIVE wallets. The treasury's TRX now lands at the same
+                 * Tron address as its USDT, which is the whole point: one
+                 * address per namespace holding the native coin and every
+                 * token on that chain, instead of HD's fresh address per
+                 * currency.
                  *
-                 * The Smart Wallet branch gets the check regardless, because
-                 * the admin wallet is the treasury user deposits are swept
-                 * into, and moving pooled funds to 2-of-2 MPC is a custody
-                 * decision of its own.
+                 * Note the gas-pump branch below never had an admin check, so
+                 * with Smart Wallets DISABLED the treasury's native wallets
+                 * still go through the gas pump. Pre-existing, and left
+                 * alone: that path is being retired, not repaired.
                  */
-                const isAdminWallet = userId === config.Admin_Id;
-
-                if (smartWalletsEnabled() && !isAdminWallet) {
+                if (smartWalletsEnabled()) {
                     const stack = await smartWalletStack();
                     // Throws rather than falling back to HD: a wallet row
                     // holding an address whose key lives somewhere this

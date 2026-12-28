@@ -302,14 +302,44 @@ class stableCoinService
             // admin always falls through to a plain HD-derived address below,
             // same as any wallet on a non-gas-pump chain.
             //
-            // The same exclusion is applied to Smart Wallets, for a DIFFERENT
-            // reason. There is no deadlock — a Smart Wallet needs no owner
-            // address to derive from — but the admin wallet is the TREASURY
-            // that user deposits are swept into, and moving it to 2-of-2 MPC
-            // is a custody decision about pooled funds, not a side effect of
-            // changing where user addresses come from. It stays on HD until
-            // that is decided on its own terms.
-            if (smartWalletsEnabled() && !isAdminWallet) {
+            /**
+             * The TREASURY is a Smart Wallet too — decided 2026-12-28.
+             *
+             * It was excluded here, on the grounds that moving pooled funds
+             * to 2-of-2 MPC is a custody decision and not a side effect of
+             * changing user addressing. That decision has now been taken
+             * deliberately, so the exclusion is gone.
+             *
+             * What it buys: ONE address per namespace holding every asset on
+             * that chain. HD derived a fresh address per currency —
+             * getNextIndex() increments per (xpub, blockchain) — so the
+             * treasury had a separate Tron address for USDT and for TRX, each
+             * needing its own TRX to send. A Smart Wallet namespace address
+             * holds the native coin and every token together, which is how
+             * Tron works and how the float should be managed.
+             *
+             * What it buys on EVM: gas sponsorship. Sponsorship is
+             * account-level, so the treasury's own client gets it — measured
+             * live, a Base send from a wallet holding zero ETH cost
+             * 0 ETH. Treasury EVM withdrawals stop burning treasury gas.
+             *
+             * What it COSTS, accepted knowingly: Tron outbound. The HD path
+             * sets `feeLimit: 100` (TRX) on TRC-20 transfers. Smart Wallet
+             * sends get Tatum's 7.2321 TRX, and `SendAssetsBody` has no field
+             * to raise it — verified against the .d.ts. A USDT transfer to an
+             * address that has never held USDT costs ~13.6 TRX, so those
+             * withdrawals fail with Out of Energy AND burn the TRX on the way
+             * down. Remedy, needing no code: stake TRX elsewhere and delegate
+             * energy to this address, so sends consume energy rather than
+             * burning TRX and the cap never binds.
+             *
+             * Consequences handled elsewhere: anything that signed for the
+             * treasury by deriving from the master mnemonic now finds
+             * derivationKey null. See fundNativeForSweep and
+             * transferCryptoToExternal — both branch on that, rather than
+             * throwing "No admin wallet for chain".
+             */
+            if (smartWalletsEnabled()) {
                 const stack = await smartWalletStack();
                 /**
                  * Provisions the user's wallet on first use (~31s, measured)
