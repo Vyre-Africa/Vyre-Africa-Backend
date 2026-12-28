@@ -57,6 +57,23 @@ const INCLUDE_FIAT = has('include-fiat') || EVERYTHING;
 const INCLUDE_LIVE = has('include-live') || EVERYTHING;
 const RULE = '─'.repeat(72);
 
+/**
+ * Refuse a flag this script does not know.
+ *
+ * `--everything` was passed to a copy that predated it, so it was ignored in
+ * silence and the run reported the DEFAULT scope — which looked like a
+ * considered answer rather than a flag that went nowhere. On a script whose
+ * job is deleting things, a misunderstood argument has to be loud.
+ */
+const KNOWN = ['execute', 'dump', 'include-fiat', 'include-live', 'everything'];
+const unknown = argv.filter((a) => a.startsWith('--') && !KNOWN.includes(a.slice(2)));
+if (unknown.length) {
+    console.log(`\n  ✗ Unknown flag: ${unknown.join(' ')}`);
+    console.log(`    Known: ${KNOWN.map((k) => `--${k}`).join(' ')}`);
+    console.log('    If you expected this flag to exist, git pull — nothing was read.\n');
+    nodeProcess.exit(1);
+}
+
 /** Everything that is not a crypto asset. Matched case-insensitively. */
 const FIAT = ['NGN', 'USD', 'GHS', 'KES', 'ZAR', 'XAF', 'XOF', 'EUR', 'GBP', 'CAD'];
 
