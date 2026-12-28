@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import logger from '../config/logger';
 import { Prisma } from '@prisma/client';
 import prisma from '../config/prisma.client';
 import config from '../config/env.config';
@@ -1660,9 +1661,26 @@ class VirtualAccountService {
 
         const wallet = await prisma.wallet.findUnique({
             where: { id: virtualAccountId },
-            select: { depositAddress: true }
+            select: { depositAddress: true, derivationKey: true }
         });
         if (!wallet?.depositAddress) throw new Error('No deposit address found for this wallet');
+
+        /**
+         * HD or Smart Wallet? Ask the row, not the feature flag.
+         *
+         * An HD wallet carries an index into the master mnemonic.  A Smart
+         * Wallet has nothing to derive and leaves derivationKey null, so its
+         * key cannot be reconstructed here at all — it is 2-of-2 MPC and only
+         * the SDK can sign for it.
+         *
+         * Reading SMARTWALLET_ENABLED instead would be wrong: the flag says
+         * what NEW wallets get, while this function runs against wallets
+         * created at any time, including HD ones still holding funds.
+         *
+         * Same tell as fundNativeForSweep. One discriminator, both places.
+         */
+        const { isSmartWallet: walletIsSmart } = await import('../smartwallet/compat/wallet-kind');
+        const isSmartWallet = walletIsSmart(wallet);
 
 
         const addressRecord = await prisma.virtualAccountAddress.findFirst({
@@ -1763,9 +1781,17 @@ class VirtualAccountService {
             //     fee
             // );
 
-            const txHash = config.isToken
-              ? await this.broadcastTokenToTatum(config, addressRecord, toAddress, decimalAmount)
-              : await this.broadcastNativeToTatum(config, addressRecord, toAddress, decimalAmount, fee);
+            const txHash = isSmartWallet
+              ? await this.broadcastViaSmartWallet(
+                    account.userId,
+                    chainKey,
+                    config,
+                    toAddress,
+                    decimalAmount
+                )
+              : config.isToken
+                ? await this.broadcastTokenToTatum(config, addressRecord, toAddress, decimalAmount)
+                : await this.broadcastNativeToTatum(config, addressRecord, toAddress, decimalAmount, fee);
 
             // ── Step 3: Complete transaction on success ──────────────
             await prisma.$transaction(async (tx) => {
@@ -2164,6 +2190,89 @@ class VirtualAccountService {
   }
 
   // ── Token Transfer ───────────────────────────────────────────
+
+    /**
+     * Broadcast from a Smart Wallet treasury.
+     *
+     * The HD path reconstructs a private key from the master mnemonic and
+     * signs locally. A Smart Wallet is 2-of-2 MPC: the key does not exist in
+     * one place and cannot be assembled here, so the SDK signs and we ask it
+     * to.
+     *
+     * ── What the returned hash IS ────────────────────────────────────
+     * On EVM with account abstraction — which this account has, globally —
+     * sendAssets() returns the USER OPERATION hash, not the onchain
+     * transaction hash. Measured 2026-12-23: a live Base send returned
+     * 0x39d1b1bc…, while the transaction that carried it was 0x93275be6….
+     * Putting the first in a txHash column gives support a hash that no
+     * block explorer will find.
+     *
+     * So the kind is recorded with the hash rather than assumed. Resolving
+     * one to the other is what smartwallet/tx/chain-reader.ts does, and it
+     * needs the operation to be included first — which is why that happens
+     * on confirmation, not here.
+     *
+     * ── Tron ─────────────────────────────────────────────────────────
+     * The HD path sets feeLimit: 100 (TRX). This path cannot: Tatum fixes it
+     * at 7.2321 TRX and SendAssetsBody has no field for it, verified against
+     * the .d.ts. A USDT transfer to an address that has never held USDT
+     * needs ~13.6 TRX, so it fails — and burns the TRX on the way down.
+     *
+     * Accepted knowingly when the treasury moved to Smart Wallets. What is
+     * NOT acceptable is that failure arriving as an opaque provider error,
+     * so it is named here. The remedy needs no code: stake TRX elsewhere and
+     * delegate energy to the treasury's Tron address, and sends consume
+     * energy rather than burning TRX, so the cap stops binding.
+     */
+    private async broadcastViaSmartWallet(
+        userId: string,
+        chainKey: string,
+        config: any,
+        toAddress: string,
+        amount: Decimal
+    ): Promise<string> {
+        const { smartWalletStack } = await import('../smartwallet');
+        const stack = await smartWalletStack();
+
+        const token: string = config.isToken ? config.tokenMint : 'NATIVE';
+        if (config.isToken && !config.tokenMint) {
+            throw new Error(`No token contract configured for ${chainKey}`);
+        }
+
+        let result;
+        try {
+            result = await stack.sender.sendAsset({
+                userId,
+                chain: (config.blockchain ?? chainKey) as never,
+                to: toAddress,
+                token,
+                amount: amount.toString(),
+                // Ours, not Tatum's: SendAssetsBody has no idempotency key,
+                // so a retry at this layer would send a SECOND withdrawal.
+                reference: `cwd:${chainKey}:${toAddress}:${amount.toString()}`,
+            });
+        } catch (err) {
+            const msg = (err as Error)?.message ?? '';
+            if ((config.blockchain ?? chainKey).toUpperCase().includes('TRON') && config.isToken) {
+                throw new Error(
+                    `${msg} — on Tron, Smart Wallet sends are capped at 7.2321 TRX of energy ` +
+                    `and a USDT transfer to an address that has never held USDT needs ~13.6 TRX. ` +
+                    `Delegate energy to the treasury's Tron address to lift the cap.`
+                );
+            }
+            throw err;
+        }
+
+        if (result.hashKind === 'userOperation') {
+            logger.info('Smart Wallet withdrawal returned a user operation', {
+                userOpHash: result.hash,
+                chain: result.chain,
+                note: 'Not an onchain hash. Resolve via chain-reader on confirmation.',
+            });
+        }
+
+        return result.hash;
+    }
 
     private async broadcastTokenToTatum(
       config: ChainConfig,
