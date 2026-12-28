@@ -218,9 +218,18 @@ class stableCoinService
                 subscriptionId: tatumResult.value?.id
             });
         } else {
+            /**
+             * `message` alone is "Request failed with status code 400",
+             * which names no cause. Tatum puts the reason in the response
+             * BODY, and discarding it cost a morning: ten wallets failed and
+             * the only word for it was "400".
+             */
             logger.warn('Tatum subscription failed', {
                 address,
-                error: tatumResult.reason?.message
+                blockchain,
+                error: tatumResult.reason?.message,
+                status: tatumResult.reason?.response?.status,
+                body: tatumResult.reason?.response?.data,
             });
         }
 
@@ -235,7 +244,17 @@ class stableCoinService
 
         // Tatum failure is fatal — it's the primary subscription
         if (tatumResult.status === 'rejected') {
-            throw new Error(`Failed to subscribe address: ${tatumResult.reason?.message}`);
+            // Carry the provider's own words up with the throw. Whatever
+            // catches this logs a message, not a response object.
+            const reason: any = tatumResult.reason;
+            const body = reason?.response?.data;
+            const detail = body
+                ? ` — ${typeof body === 'string' ? body : JSON.stringify(body)}`.slice(0, 500)
+                : '';
+            throw new Error(
+                `Failed to subscribe address ${address} on ${blockchain}: ` +
+                `${reason?.message}${detail}`,
+            );
         }
 
         return tatumResult.value;
