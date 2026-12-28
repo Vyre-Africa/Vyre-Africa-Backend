@@ -34,7 +34,7 @@ import axios from 'axios';
 declare const console: { log(...a: unknown[]): void };
 
 const argv = nodeProcess.argv.slice(2);
-const KNOWN = ['execute', 'dump', 'user', 'cancel-subscriptions'];
+const KNOWN = ['execute', 'dump', 'user', 'cancel-subscriptions', 'include-fiat'];
 const badFlags = argv.filter((a, i) =>
     a.startsWith('--') && !KNOWN.includes(a.slice(2)) && !argv[i - 1]?.startsWith('--'));
 if (badFlags.length) {
@@ -47,6 +47,19 @@ const val = (f: string) => { const i = argv.indexOf(`--${f}`); return i >= 0 ? a
 const EXECUTE = has('execute');
 const DUMP = has('dump');
 const CANCEL_SUBS = has('cancel-subscriptions');
+/**
+ * Fiat wallets are excluded by default.
+ *
+ * The first run of this script put the treasury's NGN wallet in scope —
+ * depositAddress null, accountBalance 35425.95 — alongside the EVM wallets
+ * it was written to clear. It predates all of this and has nothing to do
+ * with wallet creation; its virtual account was already taken by the
+ * earlier purge, leaving the Wallet row as the last record of that balance.
+ *
+ * The same guard on the virtual-account purge caught the same money. Twice
+ * is a pattern: fiat does not get swept up in a crypto reset.
+ */
+const INCLUDE_FIAT = has('include-fiat');
 const RULE = '─'.repeat(72);
 
 async function main() {
@@ -75,16 +88,31 @@ async function main() {
         return;
     }
 
-    const wallets = await prisma.wallet.findMany({
+    const allWallets = await prisma.wallet.findMany({
         where: { userId },
         select: {
             id: true, currencyId: true, depositAddress: true, derivationKey: true,
             subscriptionId: true, accountBalance: true, availableBalance: true,
+            currency: { select: { ISO: true, type: true, chain: true } },
         },
     }) as Array<Record<string, any>>;
 
+    // No chain means fiat, whatever `type` says — and `type` can be absent.
+    const isFiat = (w: any) =>
+        w.currency?.type === 'FIAT' || !w.currency?.chain;
+
+    const skippedFiat = INCLUDE_FIAT ? [] : allWallets.filter(isFiat);
+    const wallets = allWallets.filter((w) => !skippedFiat.includes(w));
+
     console.log(`\n  user   ${userId}${userId === config.Admin_Id ? '  (treasury)' : ''}`);
-    console.log(`  wallets ${wallets.length}`);
+    console.log(`  wallets ${allWallets.length} total · ${wallets.length} in scope · ${skippedFiat.length} fiat skipped`);
+
+    if (skippedFiat.length) {
+        console.log('\n  FIAT, excluded (--include-fiat to override):');
+        for (const w of skippedFiat) {
+            console.log(`    ${String(w.currency?.ISO ?? '?').padEnd(5)} account=${w.accountBalance} available=${w.availableBalance}  ${w.id}`);
+        }
+    }
 
     if (wallets.length === 0) {
         console.log('\n  Nothing to do — already clean.\n');
