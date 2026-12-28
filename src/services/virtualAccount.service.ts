@@ -1506,7 +1506,30 @@ class VirtualAccountService {
         if (!account) throw new Error('Virtual account not found');
 
         const config = CHAIN_CONFIG[chainKey.toUpperCase()];
-        console.log('chainconfig',config)
+        /**
+         * NEVER log this object whole.
+         *
+         * CHAIN_CONFIG entries carry `mnemonic` and `xpub` — the HD master
+         * secret for the chain. `console.log('chainconfig', config)` printed
+         * both for BASE and ARBITRUM into a terminal on 2026-12-28, and into
+         * logs/combined.log, which is on disk and in any backup of it.
+         *
+         * Every HD address the chain has ever derived comes from that
+         * mnemonic. The fields below are the ones that are actually useful
+         * when something goes wrong here; the rest were noise carrying a
+         * credential.
+         */
+        logger.debug('chain config resolved', {
+            chainKey,
+            blockchain: config.blockchain,
+            walletType: config.walletType,
+            isToken: config.isToken,
+            tokenSymbol: config.tokenSymbol,
+            tokenStandard: config.tokenStandard,
+            decimals: config.decimals,
+            hasMnemonic: Boolean(config.mnemonic),
+            hasXpub: Boolean(config.xpub),
+        });
         if (!config) throw new Error(`Unsupported chain: ${chainKey}`);
 
         const { blockchain, walletType } = config;
