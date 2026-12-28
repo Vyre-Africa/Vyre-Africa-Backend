@@ -361,7 +361,11 @@ router.post(
   '/wallet/create/:currencyId',
   requireAuthWithCORS(),
   authMiddleware,
-  requireKycTier(2),
+  // Tier 1, matching the card routes below and every other gated action.
+  // It was 2, while the mobile gate said 1 — so a tier-1 user passed the
+  // screen's own check, tapped Create, and got a 403 telling them to verify
+  // AFTER acting. Two was the outlier and the client was right.
+  requireKycTier(1),
   walletController.createWallet
 )
 
