@@ -891,46 +891,71 @@ async function fundNativeForSweep(args: {
         return { ok: true, reason: `already holds ${before} ${native}` };
     }
 
-    const nativeCurrency = await prisma.currency.findFirst({
-        where: { ISO: native, chain },
-        select: { id: true },
-    });
-    if (!nativeCurrency) {
-        return { ok: false, reason: `No ${native} currency row, so the treasury has no wallet to send from` };
-    }
-
-    const treasury = await prisma.wallet.findFirst({
-        where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
-        select: { id: true, derivationKey: true },
-    });
-    if (!treasury) {
-        /**
-         * The admin's own native wallet is the source. Every admin wallet
-         * went in the purge, so this is expected until they are recreated —
-         * and it must REFUSE rather than improvise a sender.
-         */
-        return { ok: false, reason: `The treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
-    }
-
     /**
-     * Which signer? Ask the wallet, not the config.
+     * Which signer? Ask a wallet row, not the feature flag.
      *
      * The treasury moved to Smart Wallets on 2026-12-28, but wallets created
      * BEFORE that are still HD and still hold funds. Reading
      * SMARTWALLET_ENABLED here would mis-sign for those: the flag says what
-     * new wallets get, not what this row is.
+     * new wallets get, not what a given row is.
      *
-     * derivationKey is the tell. An HD wallet has an index into the master
-     * mnemonic; a Smart Wallet has nothing to derive and leaves it null.
-     * transferFromMaster itself refuses a null one — "No admin wallet for
-     * chain: TRON", which names neither the cause nor the remedy — so the
-     * branch happens here, where it can.
+     * ANY treasury wallet on this chain answers the question, which is the
+     * point of what follows. Under Smart Wallets every currency on a chain
+     * shares one namespace address, so the USDT row and a TRX row would be
+     * the same address and the same key — there is nothing a native row could
+     * tell us that a token row cannot.
      */
     const { isSmartWallet } = await import('../smartwallet/compat/wallet-kind');
-    const treasuryIsHd = !isSmartWallet(treasury);
 
+    const anyTreasuryOnChain = await prisma.wallet.findFirst({
+        where: { userId: config.Admin_Id, currency: { chain } },
+        select: { derivationKey: true },
+    });
+    if (!anyTreasuryOnChain) {
+        return { ok: false, reason: `The treasury has no wallet at all on ${chain}. Create one, then retry.` };
+    }
+
+    const treasuryIsHd = !isSmartWallet(anyTreasuryOnChain);
+
+    /**
+     * ── Under Smart Wallets there is NO ${native} row, deliberately ──
+     *
+     * sendAsset() keys on userId + chain and asks the SDK to sign. It needs
+     * no Wallet row to find an address, and no Currency row either: the asset
+     * is just `token: 'NATIVE'`.
+     *
+     * So the TRX stays hidden — it sits at the treasury's Tron namespace
+     * address, beside the USDT, with no wallet row, no virtual account and no
+     * balance to reconcile. That is the right shape for it: gas is an
+     * operating expense, not an asset held on anyone's behalf, and a row
+     * would invite it onto a balance sheet where it does not belong.
+     *
+     * The consequence, stated so nobody discovers it in a reconciliation:
+     * TRX spent on gas appears in NO ledger. To see what it costs, read the
+     * address on-chain.
+     *
+     * The HD path still needs both rows, because it finds its key by
+     * derivation index off a wallet row. Those lookups therefore live inside
+     * that branch, not above it.
+     */
     try {
         if (treasuryIsHd) {
+            const nativeCurrency = await prisma.currency.findFirst({
+                where: { ISO: native, chain },
+                select: { id: true },
+            });
+            if (!nativeCurrency) {
+                return { ok: false, reason: `No ${native} currency row, which the HD treasury needs to find its sending wallet` };
+            }
+
+            const treasury = await prisma.wallet.findFirst({
+                where: { userId: config.Admin_Id, currencyId: nativeCurrency.id },
+                select: { id: true },
+            });
+            if (!treasury) {
+                return { ok: false, reason: `The HD treasury has no ${native} wallet on ${chain}. Create it, then retry.` };
+            }
+
             await sweepService.transferFromMaster({
                 chain,
                 currencyId: nativeCurrency.id,
