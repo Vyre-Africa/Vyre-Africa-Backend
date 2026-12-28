@@ -1,3 +1,19 @@
+/// <reference path="../../types/zeptomail.d.ts" />
+/**
+ * That reference is load-bearing, not decoration.
+ *
+ * This script imports wallet.service, which reaches mail.service, which
+ * imports `zeptomail` — a package shipping no types. src/types/zeptomail.d.ts
+ * declares it, and `tsc` finds that file through tsconfig's implicit
+ * include. ts-node does NOT: it defaults to files:false and starts from the
+ * entry point, so ambient declarations never load and the run dies on TS7016
+ * before reaching a line of this script.
+ *
+ * Every other script here avoids it only by not importing the service layer.
+ * The alternative is "ts-node": { "files": true } in tsconfig, which type-
+ * checks the whole project on every script start — correct, slower, and a
+ * bigger change than this needs.
+ */
 import 'dotenv/config';
 /* eslint-disable no-console */
 /**
