@@ -43,8 +43,18 @@ const argv = nodeProcess.argv.slice(2);
 const has = (f: string) => argv.includes(`--${f}`);
 const EXECUTE = has('execute');
 const DUMP = has('dump');
-const INCLUDE_FIAT = has('include-fiat');
-const INCLUDE_LIVE = has('include-live');
+/**
+ * --everything: a true clean slate. Fiat included, live-backed accounts
+ * included, and the orders attached to the blocks are DELETED rather than
+ * unlinked, along with their logs and awaiting rows.
+ *
+ * Asked for deliberately on 2026-12-28 to start the ledger over. It takes
+ * real customer balances with it — 35,425.95 NGN among them — so it is one
+ * explicit flag rather than something reachable by combining two others.
+ */
+const EVERYTHING = has('everything');
+const INCLUDE_FIAT = has('include-fiat') || EVERYTHING;
+const INCLUDE_LIVE = has('include-live') || EVERYTHING;
 const RULE = '─'.repeat(72);
 
 /** Everything that is not a crypto asset. Matched case-insensitively. */
@@ -68,6 +78,9 @@ async function main() {
 
     console.log(RULE);
     console.log(`PURGE VIRTUAL ACCOUNTS — ${EXECUTE ? '🔴 EXECUTE' : 'REPORT ONLY'}`);
+    if (EVERYTHING) {
+        console.log('--everything: FIAT INCLUDED. Orders, their logs and awaiting rows deleted.');
+    }
     console.log(RULE);
 
     // ── 1. Who is in scope ───────────────────────────────────────────
@@ -193,8 +206,20 @@ async function main() {
         virtualAccount: targets.length,
     };
 
-    const ordersToUnlink = blockIds.length
-        ? await prisma.order.count({ where: { blockId: { in: blockIds } } })
+    const orderRows = blockIds.length
+        ? await prisma.order.findMany({ where: { blockId: { in: blockIds } }, select: { id: true } }) as Array<{ id: string }>
+        : [];
+    const orderIds = orderRows.map((o) => o.id);
+
+    // Unlinked by default; deleted under --everything. OrderLog and Awaiting
+    // both point at Order, so they go first either way when it is deleted.
+    const ordersToUnlink = EVERYTHING ? 0 : orderIds.length;
+    const ordersToDelete = EVERYTHING ? orderIds.length : 0;
+    const orderLogs = EVERYTHING && orderIds.length
+        ? await prisma.orderLog.count({ where: { orderId: { in: orderIds } } })
+        : 0;
+    const awaitings = EVERYTHING && orderIds.length
+        ? await prisma.awaiting.count({ where: { orderId: { in: orderIds } } })
         : 0;
 
     /**
@@ -244,6 +269,12 @@ async function main() {
         console.log(`\n  ${ordersToUnlink} order(s) point at those blocks. They will be UNLINKED`);
         console.log('  (blockId set to null), not deleted — an order is a business record.');
     }
+    if (EVERYTHING && (ordersToDelete || orderLogs || awaitings)) {
+        console.log('\n  --everything also deletes:');
+        console.log(`    ${String(awaitings).padStart(6)}  awaiting`);
+        console.log(`    ${String(orderLogs).padStart(6)}  orderLog`);
+        console.log(`    ${String(ordersToDelete).padStart(6)}  order`);
+    }
 
     // ── 3. Archive ───────────────────────────────────────────────────
     if (DUMP) {
@@ -261,6 +292,9 @@ async function main() {
              * accounts are re-creatable; this history is not.
              */
             ledgerEntries: await prisma.ledgerEntry.findMany({ where: ledgerWhere }),
+            orders: orderIds.length
+                ? await prisma.order.findMany({ where: { id: { in: orderIds } } })
+                : [],
             virtualTransactions: txIds.length
                 ? await prisma.virtualTransaction.findMany({ where: { id: { in: txIds } } })
                 : [],
@@ -304,6 +338,26 @@ async function main() {
             }
             if (counts.ledgerEntry) {
                 done.ledgerEntry = (await tx.ledgerEntry.deleteMany({ where: ledgerWhere })).count;
+            }
+            /**
+             * Order order: OrderLog and Awaiting both point at Order, and
+             * Order points at Block. Children first or the foreign keys
+             * refuse, and the whole transaction rolls back.
+             */
+            if (awaitings) {
+                done.awaiting = (await tx.awaiting.deleteMany({
+                    where: { orderId: { in: orderIds } },
+                })).count;
+            }
+            if (orderLogs) {
+                done.orderLog = (await tx.orderLog.deleteMany({
+                    where: { orderId: { in: orderIds } },
+                })).count;
+            }
+            if (ordersToDelete) {
+                done.order = (await tx.order.deleteMany({
+                    where: { id: { in: orderIds } },
+                })).count;
             }
             if (ordersToUnlink) {
                 done.ordersUnlinked = (await tx.order.updateMany({
