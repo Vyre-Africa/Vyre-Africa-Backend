@@ -1729,7 +1729,22 @@ class VirtualAccountService {
         toAddress: string,
         amount: string,
         chainKey: string,
-        metadata?: any
+        metadata?: any,
+        /**
+         * The fee the CALLER has already quoted to the customer.
+         *
+         * Two fee systems used to run here at once: a per-chain table whose
+         * number was shown, logged and emailed, and a FeeConfig row that was
+         * silently added to the debit. On 2026-12-29 a customer was told 0.10
+         * and charged 1.00 on a 3 USDC withdrawal.
+         *
+         * A caller that has quoted a fee passes it, and that number is the
+         * one charged — quoted and charged become the same value by
+         * construction rather than by two places agreeing. Omitting it keeps
+         * the FeeConfig lookup, so callers that never quoted one (native
+         * withdrawals, internal offramp) are unaffected.
+         */
+        fee?: string | number | Decimal,
     }): Promise<{
         txHash: string;
         reference: string;
@@ -1797,8 +1812,11 @@ class VirtualAccountService {
         // });
         // if (!addressRecord) throw new Error(`No ${config.blockchain} address found for this account`);
 
-        // Calculate fee
-        const fee = await this.calculateFee('CRYPTO_WITHDRAWAL', decimalAmount, account.currency);
+        // The caller's quoted fee wins; the table is the fallback for callers
+        // that quote nothing of their own.
+        const fee = payload.fee !== undefined
+            ? toDecimal(payload.fee)
+            : await this.calculateFee('CRYPTO_WITHDRAWAL', decimalAmount, account.currency);
         const totalDebit = decimalAmount.plus(fee);
 
         // Check balance
