@@ -1960,6 +1960,38 @@ class VirtualAccountService {
 
         } catch (error: any) {
 
+            /**
+             * Say what actually went wrong, before rolling back.
+             *
+             * A SmartWalletError carries OUR customer copy as its message and
+             * keeps the provider's own words, redacted, in `meta.detail` —
+             * deliberately, so a 401 at Tatum is not shown to a customer as
+             * their problem. The cost is that `error.message` alone says
+             * nothing to whoever is debugging: a withdrawal failed on 2026-12-29
+             * with "This transfer could not be processed", eleven lines of
+             * stack, and no cause anywhere in the log.
+             *
+             * `meta` is where the answer already was. This reads it.
+             */
+            const smartWalletCode = error?.name === 'SmartWalletError' ? error.code : undefined;
+            const technicalReason = [
+                smartWalletCode,
+                error?.meta?.detail,
+                error?.meta?.providerStatus ? `status ${error.meta.providerStatus}` : undefined,
+            ].filter(Boolean).join(' · ') || (error?.response?.data?.message || error?.message);
+
+            logger.error('Crypto withdrawal failed', {
+                virtualAccountId,
+                chainKey,
+                toAddress,
+                amount: decimalAmount.toString(),
+                code: smartWalletCode,
+                meta: error?.meta,
+                providerStatus: error?.meta?.providerStatus ?? error?.response?.status,
+                providerBody: error?.response?.data,
+                error,
+            });
+
             // ── Step 4: Rollback on Tatum failure ────────────────────
             await prisma.$transaction(async (tx) => {
 
@@ -1989,7 +2021,15 @@ class VirtualAccountService {
                     where: { id: transaction.id },
                     data: {
                         status: 'FAILED',
-                        failureReason: error?.response?.data?.message || error.message
+                        /**
+                         * The TECHNICAL reason, not the customer copy. The
+                         * presenter runs `humanFailure()` over this for
+                         * display and keeps the original as
+                         * `failureReasonRaw`, so storing the real cause here
+                         * costs the customer nothing and is the only record
+                         * of why, once the log has rotated.
+                         */
+                        failureReason: technicalReason,
                     }
                 });
 
