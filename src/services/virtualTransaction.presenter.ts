@@ -283,10 +283,28 @@ function readCounterparty(tx: any, direction: TxDirection): UserTransaction['cou
     }
 
     if (type === 'CRYPTO_WITHDRAWAL' || type === 'CRYPTO_DEPOSIT') {
+        /**
+         * `walletAddress` means two different things by direction.
+         *
+         * A withdrawal stores the DESTINATION there, which is the
+         * counterparty. A deposit stores OUR OWN receiving address and puts
+         * the real sender in `metadata.sender` — so reading walletAddress for
+         * both showed people "received from <their own address>".
+         *
+         * Where a deposit has no sender recorded — anything written before
+         * that metadata existed — this shows no address at all rather than
+         * the wrong one. describe() then names the currency instead, which is
+         * the honest answer to a question we cannot answer.
+         */
+        const meta = (tx.metadata ?? {}) as any;
+        const other = type === 'CRYPTO_DEPOSIT'
+            ? (meta.sender ?? meta.senderAddress ?? meta.from ?? null)
+            : tx.walletAddress;
+
         return {
             kind: 'ADDRESS',
             detail: tx.blockchain ?? undefined,
-            masked: maskTail(tx.walletAddress, 6),
+            masked: other ? maskTail(other, 6) : undefined,
         };
     }
 
