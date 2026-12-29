@@ -20,6 +20,7 @@ import mobileProductController from '../controllers/mobile/mobile.product.contro
 import mobileUserController from '../controllers/mobile/mobile.user.controller';
 import mobileAdvertController from '../controllers/mobile/mobile.advert.controller';
 import walletController from '../controllers/wallet.controller';
+import balanceController from '../controllers/balance.controller';
 import swapController from '../controllers/swap.controller';
 import swapValidator from '../validators/swap.validator';
 import eventController from '../controllers/event.controller';
@@ -570,6 +571,28 @@ router.get(
    requireAuthWithCORS(),
   authMiddleware,
   walletController.fetchPortfolio,
+);
+
+/**
+ * Balances, from the one service that computes them.
+ *
+ * /user/portfolio stays mounted and unchanged until the app has moved over —
+ * the home screen and the wallets header both read it today, and taking it
+ * away before they move would blank the balance on every phone that has not
+ * updated.
+ */
+router.get(
+  '/user/balance',
+  requireAuthWithCORS(),
+  authMiddleware,
+  balanceController.getBalance,
+);
+
+router.get(
+  '/user/balance/total',
+  requireAuthWithCORS(),
+  authMiddleware,
+  balanceController.getTotal,
 );
 
 router.get(
