@@ -1729,7 +1729,22 @@ class VirtualAccountService {
         toAddress: string,
         amount: string,
         chainKey: string,
-        metadata?: any
+        metadata?: any,
+        /**
+         * The fee the CALLER has already quoted to the customer.
+         *
+         * Two fee systems used to run here at once: a per-chain table whose
+         * number was shown, logged and emailed, and a FeeConfig row that was
+         * silently added to the debit. On 2026-12-29 a customer was told 0.10
+         * and charged 1.00 on a 3 USDC withdrawal.
+         *
+         * A caller that has quoted a fee passes it, and that number is the
+         * one charged — quoted and charged become the same value by
+         * construction rather than by two places agreeing. Omitting it keeps
+         * the FeeConfig lookup, so callers that never quoted one (native
+         * withdrawals, internal offramp) are unaffected.
+         */
+        fee?: string | number | Decimal,
     }): Promise<{
         txHash: string;
         reference: string;
@@ -1797,8 +1812,11 @@ class VirtualAccountService {
         // });
         // if (!addressRecord) throw new Error(`No ${config.blockchain} address found for this account`);
 
-        // Calculate fee
-        const fee = await this.calculateFee('CRYPTO_WITHDRAWAL', decimalAmount, account.currency);
+        // The caller's quoted fee wins; the table is the fallback for callers
+        // that quote nothing of their own.
+        const fee = payload.fee !== undefined
+            ? toDecimal(payload.fee)
+            : await this.calculateFee('CRYPTO_WITHDRAWAL', decimalAmount, account.currency);
         const totalDebit = decimalAmount.plus(fee);
 
         // Check balance
@@ -1960,6 +1978,38 @@ class VirtualAccountService {
 
         } catch (error: any) {
 
+            /**
+             * Say what actually went wrong, before rolling back.
+             *
+             * A SmartWalletError carries OUR customer copy as its message and
+             * keeps the provider's own words, redacted, in `meta.detail` —
+             * deliberately, so a 401 at Tatum is not shown to a customer as
+             * their problem. The cost is that `error.message` alone says
+             * nothing to whoever is debugging: a withdrawal failed on 2026-12-29
+             * with "This transfer could not be processed", eleven lines of
+             * stack, and no cause anywhere in the log.
+             *
+             * `meta` is where the answer already was. This reads it.
+             */
+            const smartWalletCode = error?.name === 'SmartWalletError' ? error.code : undefined;
+            const technicalReason = [
+                smartWalletCode,
+                error?.meta?.detail,
+                error?.meta?.providerStatus ? `status ${error.meta.providerStatus}` : undefined,
+            ].filter(Boolean).join(' · ') || (error?.response?.data?.message || error?.message);
+
+            logger.error('Crypto withdrawal failed', {
+                virtualAccountId,
+                chainKey,
+                toAddress,
+                amount: decimalAmount.toString(),
+                code: smartWalletCode,
+                meta: error?.meta,
+                providerStatus: error?.meta?.providerStatus ?? error?.response?.status,
+                providerBody: error?.response?.data,
+                error,
+            });
+
             // ── Step 4: Rollback on Tatum failure ────────────────────
             await prisma.$transaction(async (tx) => {
 
@@ -1989,7 +2039,15 @@ class VirtualAccountService {
                     where: { id: transaction.id },
                     data: {
                         status: 'FAILED',
-                        failureReason: error?.response?.data?.message || error.message
+                        /**
+                         * The TECHNICAL reason, not the customer copy. The
+                         * presenter runs `humanFailure()` over this for
+                         * display and keeps the original as
+                         * `failureReasonRaw`, so storing the real cause here
+                         * costs the customer nothing and is the only record
+                         * of why, once the log has rotated.
+                         */
+                        failureReason: technicalReason,
                     }
                 });
 

@@ -156,6 +156,7 @@ class WalletController {
       let networks: Array<{ chain: string; iso: string; state: 'done' | 'failed' | 'pending'; reason?: string }> = [];
       let address: string | null = null;
       let requestedIso: string | null = null;
+      let currencies: Array<{ iso: string; imgUrl: string | null }> = [];
 
       try {
         const requested = await prisma.currency.findUnique({
@@ -173,10 +174,10 @@ class WalletController {
                 .map((g: any) => g.chain as string))]
             : [requested.chain];
 
-          type PlannedRow = { id: string; ISO: string; chain: string | null };
+          type PlannedRow = { id: string; ISO: string; chain: string | null; imgUrl: string | null };
           const planned = await prisma.currency.findMany({
             where: { chain: { in: chains } },
-            select: { id: true, ISO: true, chain: true },
+            select: { id: true, ISO: true, chain: true, imgUrl: true },
           }) as PlannedRow[];
 
           type HeldRow = { currencyId: string | null; depositAddress: string | null };
@@ -192,12 +193,52 @@ class WalletController {
             if (f?.currencyId) failedBy.set(f.currencyId, f.reason ?? 'unknown');
           }
 
-          networks = planned.map((c: PlannedRow) => ({
-            chain: c.chain as string,
-            iso: c.ISO,
-            state: heldIds.has(c.id) ? 'done' : failedBy.has(c.id) ? 'failed' : 'pending',
-            ...(failedBy.has(c.id) ? { reason: failedBy.get(c.id) } : {}),
-          }));
+          /**
+           * One entry per CHAIN, not per currency row.
+           *
+           * A plan of USDC and USDT across five chains is ten rows but five
+           * networks, and the first build of this screen reported "10
+           * networks" over a card listing BASE twice. The count has to mean
+           * what the word says.
+           *
+           * A chain is done when every currency on it is done; failed if any
+           * failed; pending otherwise. Partial is not a state the screen
+           * offers, and calling a half-built chain done would be the
+           * flattering lie — failed sends them to retry, which is right.
+           */
+          const byChain = new Map<string, PlannedRow[]>();
+          for (const c of planned as PlannedRow[]) {
+            const key = (c.chain as string) ?? '';
+            const at = byChain.get(key);
+            if (at) at.push(c); else byChain.set(key, [c]);
+          }
+
+          networks = [...byChain.entries()].map(([chain, rows]) => {
+            const failedRow = rows.find((r) => failedBy.has(r.id));
+            const state: 'done' | 'failed' | 'pending' = failedRow
+              ? 'failed'
+              : rows.every((r) => heldIds.has(r.id)) ? 'done' : 'pending';
+            return {
+              chain,
+              iso: rows.map((r) => r.ISO).join(', '),
+              state,
+              ...(failedRow ? { reason: failedBy.get(failedRow.id) } : {}),
+            };
+          });
+
+          /**
+           * The distinct currencies this run covers — all on one address.
+           *
+           * Carries `imgUrl` so the screen can draw the real token logo, the
+           * same mark the wallets deck uses, rather than a letter in a
+           * circle. The deck reads it from `currency.imgUrl`; this is the
+           * same column, so the two cannot drift.
+           */
+          const seen = new Map<string, string | null>();
+          for (const c of planned as PlannedRow[]) {
+            if (!seen.has(c.ISO)) seen.set(c.ISO, c.imgUrl ?? null);
+          }
+          currencies = [...seen.entries()].map(([iso, imgUrl]) => ({ iso, imgUrl }));
         }
       } catch (err: any) {
         logger.warn('provisioningStatus could not build the network view', {
@@ -217,6 +258,7 @@ class WalletController {
           address,
           /** One entry per network, which is how the screen is laid out. */
           networks,
+          currencies,
           created: job.created,
           skipped: job.skipped,
           failed: job.failed,

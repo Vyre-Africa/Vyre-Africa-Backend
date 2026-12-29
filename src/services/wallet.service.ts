@@ -242,8 +242,13 @@ class WalletService
                     // Fetch exchange rate
                     try {
                         const rateData = await this.getRate(wallet.currency?.ISO as string, targetCurrency);
-                        const exchangeRate = new Decimal(rateData.value);
-                        rate = exchangeRate.toFixed(2);
+                        // Full precision for the arithmetic; the 2dp form is
+                        // for the caller to display, and must not be what we
+                        // multiply by.
+                        const exchangeRate = new Decimal(
+                            (rateData as any).rawValue ?? rateData.value,
+                        );
+                        rate = exchangeRate.toString();
                     } catch (error) {
                         logger.error('Failed to fetch rate for fiat wallet', {
                             walletId: wallet.id,
@@ -381,8 +386,11 @@ class WalletService
                 // Fetch exchange rate from crypto to target fiat
                 try {
                     const rateData = await this.getRate(wallet?.currency?.ISO as string, targetCurrency);
-                    const exchangeRate = new Decimal(rateData.value);
-                    rate = exchangeRate.toFixed(2);
+                    // Full precision for the arithmetic; see the fiat branch.
+                    const exchangeRate = new Decimal(
+                        (rateData as any).rawValue ?? rateData.value,
+                    );
+                    rate = exchangeRate.toString();
                 } catch (error) {
                     logger.error('Failed to fetch rate for crypto wallet', {
                         walletId: wallet.id,
@@ -491,7 +499,18 @@ class WalletService
                 this.getRate(targetCurrency, 'USD') // Fetch default rate for logging;
             ]);
 
-            const defaultRateDecimal = new Decimal(defaultRate.value);
+            /**
+             * `rawValue`, not `value`.
+             *
+             * getRate returns both: `value` rounded to two decimals for
+             * display, and `rawValue` at full precision. This read `value`,
+             * and NGN→USD is about 0.00065 — which to two decimals is 0.00.
+             * Both figures below were therefore exactly zero, in every
+             * response, for every user.
+             */
+            const defaultRateDecimal = new Decimal(
+                (defaultRate as any).rawValue ?? defaultRate.value,
+            );
 
             const totalValue = new Decimal(fiatResult.totalValue)
                 .add(new Decimal(cryptoResult.totalValue));
@@ -503,7 +522,16 @@ class WalletService
                 .add(new Decimal(cryptoResult.lockedValue));
 
             const totalInDefaultCurrency = totalAccountBalance.mul(defaultRateDecimal);
-            const lockedInDefaultCurrency = totalAccountBalance.mul(defaultRateDecimal);
+            /**
+             * `totalLockedValue`, not `totalAccountBalance`.
+             *
+             * This line was a copy of the one above it, so the locked figure
+             * reported the WHOLE balance as held behind a pending action. It
+             * read as plausible — a number, in the right currency, of the
+             * right magnitude — which is why it survived: nothing about it
+             * looked wrong unless you knew what it was meant to be.
+             */
+            const lockedInDefaultCurrency = totalLockedValue.mul(defaultRateDecimal);
 
             logger.info('All wallets aggregated', {
                 userId,
