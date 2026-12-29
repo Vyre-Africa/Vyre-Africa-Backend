@@ -3098,6 +3098,28 @@ class eventService {
  
       const currencyISO = record.currency.ISO;
       const amount = record.expectedCryptoAmount.toString();
+
+      /**
+       * The buyer IS the treasury.
+       *
+       * Funding settles by moving the bought coin from the admin account to
+       * the buyer's. When the admin funds their own wallet — a treasury
+       * top-up, or testing from the admin account — source and destination
+       * are one account, p2pTransfer refuses with "Cannot transfer to
+       * yourself", and this used to be recorded as a FAILURE with "funds
+       * held by admin but user not credited".
+       *
+       * That alert was the dangerous part: the deposit has already landed
+       * in the destination, so acting on it means moving money that is
+       * already correct, and double-crediting the treasury. A self-funding
+       * is COMPLETE the moment the deposit lands; there is nothing to
+       * transfer, which is not the same as nothing having happened.
+       *
+       * The deposit itself is verified first — below, by the balance check
+       * that follows — so this does not mark anything settled before the
+       * coin actually arrived.
+       */
+      const buyerIsTreasury = record.userId === config.Admin_Id;
  
       // ── Has the deposit reached admin yet? ────────────────────────
       let adminAccount;
@@ -3136,6 +3158,25 @@ class eventService {
           return;
       }
  
+      if (buyerIsTreasury) {
+          /**
+           * The balance check above has confirmed the coin is here, and
+           * "here" is already the destination. Settle it without a
+           * transfer, and say in the record why there is no transfer
+           * reference against it — a COMPLETED funding with no movement
+           * would otherwise look like a bug to whoever reads it next.
+           */
+          await prisma.walletFundingRequest.update({
+              where: { id: record.id },
+              data: { status: 'COMPLETED', completedAt: new Date() },
+          });
+
+          logger.info('Wallet funding settled — buyer is the treasury, no transfer needed', {
+              requestId, amount, currency: currencyISO, chain: record.chain,
+          });
+          return;
+      }
+
       try {
           const result = await virtualAccountService.p2pTransfer({
               fromUserId:  config.Admin_Id,

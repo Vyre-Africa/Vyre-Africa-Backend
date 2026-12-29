@@ -678,8 +678,21 @@ class stableCoinService
             }
             
             const withdrawalFeeDecimal = new Decimal(transferfeeService.calculateFee(chain));
-            // const netAmountDecimal = amountDecimal.minus(withdrawalFeeDecimal);
-            const netAmountDecimal = amountDecimal.minus(0);
+
+            /**
+             * The fee comes OUT of what is sent.
+             *
+             * `minus(0)` meant the quoted fee was displayed and emailed but
+             * never applied, while a second FeeConfig fee was added to the
+             * debit out of sight — quoted 0.10, charged 1.00.
+             *
+             * Deducting here, and passing the same number to the debit below,
+             * means a customer asking for 3 receives 2.90 and loses exactly
+             * 3.00. It also makes "withdraw everything" possible: with the fee
+             * added on top, a balance of 4.62 can never be withdrawn as 4.62,
+             * and working out 4.52 is not the customer's job.
+             */
+            const netAmountDecimal = amountDecimal.minus(withdrawalFeeDecimal);
 
 
             // const netAmountDecimal = amountDecimal
@@ -751,6 +764,7 @@ class stableCoinService
                     toAddress: address,
                     amount: DecimalUtil.roundForDisplay(netAmountDecimal,stablecoin),
                     chainKey,
+                    fee: withdrawalFeeDecimal,
                     metadata: {
                         availableBalance: availableBalance.toString(),
                         accountBalance: accountBalance.toString(),
@@ -767,6 +781,7 @@ class stableCoinService
                     toAddress: address,
                     amount: DecimalUtil.roundForDisplay(netAmountDecimal,stablecoin),
                     chainKey,
+                    fee: withdrawalFeeDecimal,
                     metadata: {
                         availableBalance: availableBalance.toString(),
                         accountBalance: accountBalance.toString(),

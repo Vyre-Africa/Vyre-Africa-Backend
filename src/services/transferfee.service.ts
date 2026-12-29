@@ -10,8 +10,16 @@ interface NetworkConfig {
 }
 
 class TransferfeeService {
-  private gasBuffer = 1.5; // 50% buffer for gas fluctuations
-  private serviceFee = 0.50; // Small service fee
+  /**
+   * `gasBuffer = 1.5` and `serviceFee = 0.50` used to sit here, documented as
+   * a 50% gas buffer and a service fee. Neither was ever read: calculateFee
+   * returns `base` and stops. They are removed rather than kept, because a
+   * field that describes a charge the system does not make will eventually be
+   * believed by someone pricing a withdrawal.
+   *
+   * `max` is a real cap and stays, though with every `base` at 0.10 it never
+   * binds today.
+   */
 
    // Network-specific base fees in USD
   private networkBaseFees: Record<Network, NetworkConfig> = {
