@@ -1,0 +1,131 @@
+/**
+ * Yellow Card signing — pinned.
+ *
+ * The signature is the one part of this integration that can be verified
+ * without credentials, and the one most likely to be wrong: the message is
+ * `timestamp + path + METHOD`, with the method LAST, which is not the order
+ * most signed APIs use. A wrong construction answers only "invalid apiKey
+ * signature combination", which reads as a bad key and sends people off to
+ * rotate a working one.
+ *
+ * These assert the exact bytes. If a refactor reorders the parts, this
+ * fails here rather than as a 401 against a live account.
+ *
+ * Run: npx ts-node src/smartwallet/scripts/yellowcard.test.ts
+ */
+
+import crypto from 'crypto';
+import {
+    signingMessage, sign, isApiUsable, type YcChannel,
+} from '../../payouts/providers/yellowcard/client';
+
+let passed = 0;
+let failed = 0;
+
+function t(name: string, got: unknown, want: unknown) {
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (ok) { passed++; return; }
+    failed++;
+    console.log(`  ✗ ${name}\n      want ${JSON.stringify(want)}\n      got  ${JSON.stringify(got)}`);
+}
+
+const TS = '2026-12-30T00:00:00.000Z';
+
+// ── The order, which is the whole point ──────────────────────────────
+{
+    t('GET: timestamp, path, METHOD',
+        signingMessage(TS, '/business/channels', 'GET'),
+        `${TS}/business/channelsGET`);
+
+    // Method is uppercased, so a caller passing 'get' cannot produce a
+    // different signature from one passing 'GET'.
+    t('method is uppercased',
+        signingMessage(TS, '/business/channels', 'get'),
+        signingMessage(TS, '/business/channels', 'GET'));
+
+    // The orders that are NOT it. Each of these is a plausible mistake and
+    // each produces a 401 that blames the key.
+    const right = signingMessage(TS, '/business/send', 'POST');
+    t('not method-first', right === `POST${TS}/business/send`, false);
+    t('not path-first', right === `/business/send${TS}POST`, false);
+}
+
+// ── The body hash ────────────────────────────────────────────────────
+{
+    const body = '{"sequenceId":"demo-1"}';
+    const expected = crypto.createHash('sha256').update(body, 'utf8').digest('base64');
+
+    t('POST appends base64(sha256(body))',
+        signingMessage(TS, '/business/send', 'POST', body),
+        `${TS}/business/sendPOST${expected}`);
+
+    // sha256 is hex by default in most code people copy; base64 is what
+    // the docs specify, and the two are never interchangeable.
+    const hex = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+    t('base64, not hex', expected === hex, false);
+
+    // No body means no hash — not the hash of an empty string, which is a
+    // real and different value.
+    const emptyHash = crypto.createHash('sha256').update('', 'utf8').digest('base64');
+    t('GET omits the hash entirely',
+        signingMessage(TS, '/business/channels', 'GET').endsWith(emptyHash), false);
+
+    // An EMPTY body string is falsy and must behave as "no body", or a
+    // POST with no payload signs differently from how it is sent.
+    t('empty body is no body',
+        signingMessage(TS, '/business/send', 'POST', ''),
+        signingMessage(TS, '/business/send', 'POST'));
+}
+
+// ── Byte sensitivity ─────────────────────────────────────────────────
+//
+// The hash is over the exact bytes sent. These prove the signature moves
+// when the body does, which is why the client serialises ONCE and sends
+// that same string rather than letting axios re-serialise the object.
+{
+    const a = signingMessage(TS, '/business/send', 'POST', '{"a":1,"b":2}');
+    const b = signingMessage(TS, '/business/send', 'POST', '{"b":2,"a":1}');
+    t('key order changes the signature', a === b, false);
+
+    const c = signingMessage(TS, '/business/send', 'POST', '{"a":1}');
+    const d = signingMessage(TS, '/business/send', 'POST', '{ "a": 1 }');
+    t('whitespace changes the signature', c === d, false);
+}
+
+// ── The HMAC itself ──────────────────────────────────────────────────
+{
+    const msg = signingMessage(TS, '/business/channels', 'GET');
+    const got = sign(msg, 'test-secret');
+
+    // Computed independently here rather than copied from the function's
+    // own output, so this would catch sign() switching algorithm or
+    // encoding.
+    const want = crypto.createHmac('sha256', 'test-secret').update(msg, 'utf8').digest('base64');
+    t('HMAC-SHA256, base64', got, want);
+    t('a different secret differs', sign(msg, 'other-secret') === got, false);
+}
+
+// ── Channel liveness ─────────────────────────────────────────────────
+//
+// `apiStatus` governs API use; `widgetStatus` governs their hosted widget.
+// Reading the wrong one means submitting into a rail that is down.
+{
+    const ch = (o: Partial<YcChannel>): YcChannel => ({
+        id: 'x', country: 'NG', currency: 'NGN', rampType: 'withdraw',
+        channelType: 'bank', status: 'active', ...o,
+    } as YcChannel);
+
+    t('apiStatus wins over status',
+        isApiUsable(ch({ status: 'active', apiStatus: 'inactive' })), false);
+    t('and when it is the live one',
+        isApiUsable(ch({ status: 'inactive', apiStatus: 'active' })), true);
+    t('widgetStatus is ignored',
+        isApiUsable(ch({ status: 'active', apiStatus: 'active', widgetStatus: 'inactive' })), true);
+    t('falls back to status when absent',
+        isApiUsable(ch({ status: 'active' })), true);
+    t('absence is not activeness',
+        isApiUsable(ch({ status: 'inactive' })), false);
+}
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) process.exit(1);
