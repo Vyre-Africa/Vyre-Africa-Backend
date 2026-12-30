@@ -188,6 +188,18 @@ export interface PayoutCustomer {
      * something the caller already knew.
      */
     email: string;
+
+    /**
+     * International format, e.g. +2348031234567.
+     *
+     * Measured at Yellow Card on 2026-12-30: a send was refused with
+     * `PaymentValidationError — missing phone in sender`. Kora has never
+     * asked for one, which is why this field did not exist.
+     *
+     * Optional on the type so existing Kora callers are unaffected; the
+     * Yellow Card mapper refuses without it.
+     */
+    phone?: string;
 }
 
 export interface PayoutRequest {

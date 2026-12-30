@@ -50,7 +50,7 @@ const argv: string[] = nodeProcess.argv.slice(2);
 
 const FLAGS = [
     'currency', 'amount', 'account', 'bank', 'momo', 'operator',
-    'country', 'reference', 'narration', 'send', 'status', 'name',
+    'country', 'reference', 'narration', 'send', 'status', 'name', 'phone',
 ];
 
 const unknown = argv.filter((a) => a.startsWith('--') && !FLAGS.includes(a.slice(2)));
@@ -131,6 +131,7 @@ async function main() {
         customer: {
             name: process.env.YELLOWCARD_SENDER_NAME || 'Vyre Africa Ltd',
             email: process.env.YELLOWCARD_SENDER_EMAIL || 'payouts@vyre.africa',
+            phone: val('phone') || process.env.YELLOWCARD_SENDER_PHONE,
         },
         destination: momo
             ? {
@@ -154,6 +155,7 @@ async function main() {
     console.log(`  amount       ${amount} ${currency}   (sent as localAmount, NOT amount)`);
     console.log(`  destination  ${momo ?? account}`);
     console.log(`  account name ${val('name') ?? '(none — Yellow Card will refuse)'}`);
+    console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone — will refuse)'}`);
 
     // ── Is there a rail? ─────────────────────────────────────────────
 
