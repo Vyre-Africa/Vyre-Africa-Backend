@@ -658,6 +658,16 @@ const TS = '2026-12-30T00:00:00.000Z';
     // hold "068" where Yellow Card says "EQUITY".
     t('bankId matches too', findNetworkIn(nets, '068', 'bank')?.id, 'net-equity');
 
+    // A live KE bank list crashed the probe with "value.toUpperCase is not
+    // a function": bankId is documented with the example "011" and comes
+    // back as a NUMBER for some networks. A type from an external API is a
+    // claim, not a guarantee.
+    const numeric = [{ ...BANK, id: 'net-num', code: null, bankId: 68 }] as any;
+    t('a numeric bankId does not crash', findNetworkIn(numeric, '68', 'bank')?.id, 'net-num');
+    t('nor a null code', findNetworkIn(numeric, 'anything', 'bank'), null);
+    t('nor an undefined name', findNetworkIn(
+        [{ ...BANK, id: 'n', name: undefined, code: 'X' }] as any, 'X', 'bank')?.id, 'n');
+
     t('no hint, no match', findNetworkIn(nets, undefined, 'momo'), null);
     t('punctuation alone is not a hint', findNetworkIn(nets, '---', 'momo'), null);
 

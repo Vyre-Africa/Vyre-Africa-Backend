@@ -463,7 +463,10 @@ export const yellowcardProvider: PayoutProvider = {
             .map((n) => ({
                 name: n.name,
                 code: n.code ?? n.id,
-                altCode: n.bankId ?? null,
+                // Stringified: bankId arrives as a number for some
+                // networks despite being documented as "011".
+                altCode: n.bankId === undefined || n.bankId === null
+                    ? null : String(n.bankId),
             }));
     },
 };
