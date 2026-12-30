@@ -127,5 +127,80 @@ const TS = '2026-12-30T00:00:00.000Z';
         isApiUsable(ch({ status: 'inactive' })), false);
 }
 
+// ── Settlement: float, direct, or refuse to guess ────────────────────
+{
+    const { configuredMode, decideSettlement, balancesByCurrency, SettlementUndecidable } =
+        require('../../payouts/providers/yellowcard/settlement');
+
+    const bal = (o: Record<string, string>) => new Map(Object.entries(o));
+
+    // The mode itself. A typo in an env var that governs how money moves
+    // must be loud — "flaot" quietly meaning auto is how a corridor ends
+    // up funded a way nobody chose.
+    t('defaults to auto', configuredMode(undefined as any) !== undefined, true);
+    t('float pins', configuredMode('float'), 'float');
+    t('case and space tolerated', configuredMode('  DIRECT '), 'direct');
+
+    let threw = false;
+    try { configuredMode('flaot'); } catch (e) { threw = e instanceof SettlementUndecidable; }
+    t('a typo throws rather than defaulting', threw, true);
+
+    // Pinned modes do not consult the balance at all.
+    t('direct is direct',
+        decideSettlement('direct', { debitCurrency: null, debitAmount: null, balances: bal({}) }).choice,
+        'direct');
+    t('float stays float even with nothing in it',
+        decideSettlement('float', { debitCurrency: 'NGN', debitAmount: '1000', balances: bal({ NGN: '0' }) }).choice,
+        'float');
+
+    // auto, with the quote naming the wallet.
+    t('auto uses float when it covers',
+        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '5000' }) }).choice,
+        'float');
+    t('auto falls back when short',
+        decideSettlement('auto', { debitCurrency: 'NGN', debitAmount: '160000', balances: bal({ NGN: '5000' }) }).choice,
+        'direct');
+    t('exactly enough is enough',
+        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '100' }) }).choice,
+        'float');
+
+    // The USD case the sandbox account made real: USD 5000, every other
+    // currency zero. Checking the NGN wallet for a Nigerian payout would
+    // report no float while the money to make it sat in USD — so the
+    // QUOTE decides which wallet, not an assumption about the corridor.
+    t('a NGN payout debited in USD checks USD',
+        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '5000', NGN: '0' }) }).checked?.currency,
+        'USD');
+
+    // Refusals. Both branches move money, so a missing input is not a
+    // reason to pick one.
+    const undecidable = (check: any) => {
+        try { decideSettlement('auto', check); return false; }
+        catch (e) { return e instanceof SettlementUndecidable; }
+    };
+    t('no debit field named → refuse',
+        undecidable({ debitCurrency: null, debitAmount: null, balances: bal({ USD: '5000' }) }), true);
+    t('balance absent → refuse, not zero',
+        undecidable({ debitCurrency: 'NGN', debitAmount: '10', balances: bal({ USD: '5000' }) }), true);
+    t('unparseable balance → refuse',
+        undecidable({ debitCurrency: 'USD', debitAmount: '10', balances: bal({ USD: 'n/a' }) }), true);
+
+    // A zero balance IS a balance, and means direct — unlike an absent one.
+    t('zero is decidable',
+        decideSettlement('auto', { debitCurrency: 'NGN', debitAmount: '10', balances: bal({ NGN: '0' }) }).choice,
+        'direct');
+
+    // The sandbox returned USD_FIAT beside a real USD. A map holding both
+    // invites a lookup against the wrong one.
+    const parsed = balancesByCurrency([
+        { available: 5000, currency: 'USD' },
+        { available: 0, currency: 'USD_FIAT' },
+        { available: 0, currency: 'NGN' },
+    ]);
+    t('USD_FIAT is dropped', parsed.has('USD_FIAT'), false);
+    t('real USD survives', parsed.get('USD'), '5000');
+    t('and the rest', parsed.get('NGN'), '0');
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
