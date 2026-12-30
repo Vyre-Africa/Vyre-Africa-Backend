@@ -12,6 +12,7 @@ import type {
 } from '../../core/types';
 import { PayoutError } from '../../core/errors';
 import { CURRENCIES } from '../../core/currencies';
+import { buildSender } from './sender';
 
 /* ═══════════════════════════════════════════════════════════════════════
    Country
@@ -316,38 +317,6 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
         );
     }
 
-    /**
-     * Yellow Card refuses a send with no sender phone. Checked here so the
-     * error names the field, rather than arriving as a validation error
-     * after a round trip.
-     */
-    const senderPhone = (req.customer.phone ?? '').trim();
-    const senderDob = (req.customer.dob ?? '').trim();
-
-    if (!senderDob) {
-        throw new PayoutError(
-            'INVALID_REQUEST',
-            'Yellow Card needs the sender\'s date of birth.',
-            {
-                detail:
-                    'customer.dob is required, as ISO YYYY-MM-DD. Yellow Card refuses with ' +
-                    '"missing dob in sender". It forms part of their travel-rule record.',
-            },
-        );
-    }
-
-    if (!senderPhone) {
-        throw new PayoutError(
-            'INVALID_REQUEST',
-            'Yellow Card needs the sender\'s phone number.',
-            {
-                detail:
-                    'customer.phone is required, in international format (+234…). ' +
-                    'Yellow Card refuses with "missing phone in sender".',
-            },
-        );
-    }
-
     const body: Record<string, unknown> = {
         sequenceId: req.reference,
         channelType: accountType,
@@ -368,40 +337,10 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
         /**
          * The originating party.
          *
-         * `phone` is required — measured as `missing phone in sender` on
-         * 2026-12-30 — and is checked above so the refusal names it.
-         *
-         * `country` here is the PAYOUT's country, which is very likely
-         * wrong for a cross-border remittance: a Nigerian sending to a
-         * Kenyan wallet is in NG, not KE. It stands only because nothing
-         * upstream carries the sender's own country yet, and it is called
-         * out rather than left to look deliberate — this field feeds
-         * travel-rule reporting at a regulated counterparty.
+         * Built by sender.ts, which decides between the institution and
+         * the end customer — a compliance choice, not a mapping one.
          */
-        sender: {
-            name: req.customer.name,
-            email: req.customer.email,
-            phone: senderPhone,
-            dob: toYcDob(senderDob),
-
-            /**
-             * The SENDER's country, falling back to the payout's.
-             *
-             * The fallback is wrong for every cross-border payment — a
-             * Nigerian sending to an M-PESA wallet is in NG, not KE — and
-             * it stands only so a payout is not blocked on a field no
-             * caller fills yet. It feeds travel-rule reporting at a
-             * regulated counterparty, so it is worth filling properly.
-             */
-            country: (req.customer.country ?? country).toUpperCase(),
-
-            // Passed through when known. Yellow Card has not yet refused a
-            // send for any of these, so none is required here — if one
-            // starts being asked for, it joins the checks above.
-            ...(req.customer.address ? { address: req.customer.address } : {}),
-            ...(req.customer.idNumber ? { idNumber: req.customer.idNumber } : {}),
-            ...(req.customer.idType ? { idType: req.customer.idType } : {}),
-        },
+        sender: buildSender(req.customer, country),
 
         destination: {
             accountNumber,

@@ -39,6 +39,7 @@ import {
     findNetworkIn, limitProblem,
 } from '../providers/yellowcard/client';
 import { toSendBody, countryFor, toPayoutStatus } from '../providers/yellowcard/mapper';
+import { senderMode } from '../providers/yellowcard/sender';
 import {
     configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
     SettlementUndecidable,
@@ -161,9 +162,15 @@ async function main() {
     console.log(`  amount       ${amount} ${currency}   (sent as localAmount, NOT amount)`);
     console.log(`  destination  ${momo ?? account}`);
     console.log(`  account name ${val('name') ?? '(none — Yellow Card will refuse)'}`);
-    console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone — will refuse)'}` +
-        ` · ${req.customer.dob ?? '(no dob — will refuse)'}` +
-        `${req.customer.country ? ` · ${req.customer.country}` : ''}`);
+    const whoSends = senderMode();
+    console.log(`  sender mode  ${whoSends}`);
+    if (whoSends === 'institution') {
+        console.log(`  sender       ${process.env.YELLOWCARD_BUSINESS_NAME ?? '(not configured)'}` +
+            ` · ${process.env.YELLOWCARD_BUSINESS_ID ?? '(no businessId)'}`);
+    } else {
+        console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone)'}` +
+            ` · ${req.customer.dob ?? '(no dob)'}`);
+    }
 
     // ── Is there a rail? ─────────────────────────────────────────────
 
