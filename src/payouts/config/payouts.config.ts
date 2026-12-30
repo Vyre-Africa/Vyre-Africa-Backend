@@ -62,6 +62,34 @@ import type { ProviderName } from '../core/port';
  */
 export type Route = ProviderName | Partial<Record<DestinationKind, ProviderName>>;
 
+/**
+ * One country's slice of a currency that spans several.
+ *
+ * ── Why this exists ──────────────────────────────────────────────────
+ *
+ * The table below is keyed by CURRENCY, which was right while every
+ * currency in it belonged to one country: NGN is Nigeria, KES is Kenya.
+ *
+ * It stops being right at XOF. That currency is legal tender in Benin,
+ * Burkina Faso, Côte d'Ivoire, Senegal and Togo, and a provider does not
+ * serve them as one thing — measured at Yellow Card on 2026-12-30, Côte
+ * d'Ivoire's mobile-money COLLECTION channel was down while Senegal's was
+ * up, in the same currency, in the same minute. XAF is the same across
+ * Cameroon, Congo and Gabon; USD is worse, spanning eight.
+ *
+ * A single XOF key cannot say "Senegal yes, Côte d'Ivoire not today", and
+ * a payout that picks the wrong one does not fail — it goes to a rail in
+ * the wrong country.
+ *
+ * `route` and `maxPerPayout` are inherited from the currency when omitted
+ * here, so a country entry states only what differs.
+ */
+export interface CountryPayoutConfig {
+    enabled: boolean;
+    route?: Route;
+    maxPerPayout?: string;
+}
+
 export interface CurrencyPayoutConfig {
     /**
      * Whether payouts in this currency are live.
@@ -85,6 +113,19 @@ export interface CurrencyPayoutConfig {
      * that works, and the difference is cheaper to learn at ₦2,000.
      */
     maxPerPayout?: string;
+
+    /**
+     * Present ONLY for a currency used in more than one country.
+     *
+     * When present, a country is REQUIRED on the request and there is no
+     * default. Choosing one for the caller would mean picking a country to
+     * send money to, which is not a decision this file gets to make
+     * silently — "XOF" names a currency, not a destination.
+     *
+     * When absent, the currency belongs to one country and any country on
+     * the request is ignored.
+     */
+    countries?: Record<string, CountryPayoutConfig>;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -218,6 +259,53 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
         maxPerPayout: '200',
     },
 
+    /* ── MULTI-COUNTRY, AWAITING A TESTED CORRIDOR ────────────────── */
+    //
+    // Measured at Yellow Card's SANDBOX on 2026-12-30. Sandbox channel
+    // availability is not an entitlement list and production may differ,
+    // so what is recorded below is which rails ANSWERED, not which ones
+    // Yellow Card can serve. Every country is `enabled: false` regardless:
+    // a live channel is not a tested corridor, and the checklist at the
+    // top of this file has not been run for any of them.
+    //
+    // These exist as entries rather than as a comment because XOF and XAF
+    // are the reason `countries` exists at all — one key per currency
+    // could not express a rail being up in Senegal and down in Côte
+    // d'Ivoire in the same minute.
+
+    XOF: {
+        enabled: false,
+        route: { mobileMoney: 'yellowcard', bank: 'yellowcard' },
+        maxPerPayout: '500',
+        countries: {
+            // Sandbox, 2026-12-30: 2 pay-out momo channels, both active.
+            BF: { enabled: false, route: { mobileMoney: 'yellowcard' } },
+            // 1 pay-out momo, active.
+            BJ: { enabled: false, route: { mobileMoney: 'yellowcard' } },
+            // 3 pay-out (2 momo, 1 bank). One momo COLLECTION was down
+            // while Senegal's was up — the case this structure exists for.
+            CI: { enabled: false },
+            // 3 pay-out (2 momo, 1 bank), all active.
+            SN: { enabled: false },
+            // 2 pay-out momo, active.
+            TG: { enabled: false, route: { mobileMoney: 'yellowcard' } },
+        },
+    },
+
+    XAF: {
+        enabled: false,
+        route: { mobileMoney: 'yellowcard', bank: 'yellowcard' },
+        maxPerPayout: '500',
+        countries: {
+            // 1 pay-out bank, active. No momo answered for Congo.
+            CG: { enabled: false, route: { bank: 'yellowcard' } },
+            // 2 of 8 usable: 1 bank, 1 momo. Four momo rails were down.
+            CM: { enabled: false },
+            // 2 pay-out (bank + momo), active.
+            GA: { enabled: false },
+        },
+    },
+
     /* ── CATALOGUED, NO PROVIDER YET ──────────────────────────────── */
     //
     // Left out of this table on purpose rather than listed with a route
@@ -258,3 +346,74 @@ export const PAYOUT_CONFIG: Partial<Record<CurrencyCode, CurrencyPayoutConfig>> 
 //       covers every kind, `CURRENCY:kind=provider` one kind. Still checked
 //       against the provider's declared capabilities, so this cannot route
 //       a currency to a provider that does not claim it.
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Resolving a corridor
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * The config entry that governs ONE payout.
+ *
+ * Every reader goes through here rather than indexing PAYOUT_CONFIG
+ * directly, because the country rule has to be enforced in one place. Six
+ * call sites each deciding for themselves what a missing country means is
+ * six chances to decide it differently, and the wrong decision sends money
+ * to a rail in another country.
+ *
+ * Returns a `reason` rather than throwing: a corridor being unavailable is
+ * an ordinary answer, and callers already have shapes for reporting it.
+ */
+export function resolveCorridor(
+    currency: string,
+    country?: string,
+): { entry: CurrencyPayoutConfig | null; reason?: string } {
+    const base = PAYOUT_CONFIG[currency as CurrencyCode];
+    /**
+     * Names the FILE, because that is the actionable part. A developer
+     * reading "not configured for payouts" has to go and find where
+     * payouts are configured; this says it.
+     */
+    if (!base) return { entry: null, reason: `${currency} has no entry in payouts.config.ts.` };
+
+    // Single-country currency: the country, if given, is not ours to check.
+    // Yellow Card will refuse a mismatch at submit with better information
+    // than this table has.
+    if (!base.countries) return { entry: base };
+
+    const want = country?.trim().toUpperCase();
+    if (!want) {
+        const known = Object.keys(base.countries).sort().join(', ');
+        return {
+            entry: null,
+            reason:
+                `${currency} is used in several countries (${known}) and the request named ` +
+                `none. Picking one would mean choosing a country to send money to.`,
+        };
+    }
+
+    const slice = base.countries[want];
+    if (!slice) {
+        const known = Object.keys(base.countries).sort().join(', ');
+        return { entry: null, reason: `${currency} is not configured for ${want} (have: ${known})` };
+    }
+
+    /**
+     * The country's slice wins where it speaks, and inherits where it does
+     * not. `enabled` is deliberately NOT inherited — a country is off
+     * until someone turns that country on, so adding a country to a live
+     * currency cannot enable it by accident.
+     */
+    return {
+        entry: {
+            enabled: slice.enabled,
+            route: slice.route ?? base.route,
+            maxPerPayout: slice.maxPerPayout ?? base.maxPerPayout,
+        },
+    };
+}
+
+/** Countries a currency is configured for, empty when it spans only one. */
+export function countriesFor(currency: string): string[] {
+    const base = PAYOUT_CONFIG[currency as CurrencyCode];
+    return base?.countries ? Object.keys(base.countries).sort() : [];
+}
