@@ -246,7 +246,7 @@ const TS = '2026-12-30T00:00:00.000Z';
     const req = (over: any = {}) => ({
         reference: 'vyre-1',
         money: { amount: '160000', currency: 'NGN' },
-        customer: { name: 'Ada Okafor', email: 'ada@example.com' },
+        customer: { name: 'Ada Okafor', email: 'ada@example.com', phone: '+2348031234567' },
         destination: { kind: 'bank', bank: '011', account: '0123456789',
                        accountName: 'Chidi Okonkwo' },
         ...over,
@@ -350,6 +350,31 @@ const TS = '2026-12-30T00:00:00.000Z';
                 account: '0123456789', accountName: '   ' } }), { directSettlement: false });
         } catch { blank = true; }
         t('whitespace is not a name', blank, true);
+    }
+
+    // ── The sender's phone, which Yellow Card requires ───────────────
+    //
+    // Measured 2026-12-30: `PaymentValidationError — missing phone in
+    // sender`. Kora has never asked for one, which is why the field did
+    // not exist on PayoutCustomer.
+    {
+        const noPhone = req({ customer: { name: 'Ada Okafor', email: 'ada@example.com' } });
+        let detail = '';
+        try { m.toSendBody(noPhone, { directSettlement: false }); }
+        catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+
+        t('refused without a sender phone', detail.includes('customer.phone'), true);
+        t('and quotes their wording', detail.includes('missing phone in sender'), true);
+
+        const withPhone: any = m.toSendBody(req(), { directSettlement: false });
+        t('and travels when given', withPhone.sender.phone, '+2348031234567');
+
+        let blank = false;
+        try {
+            m.toSendBody(req({ customer: { name: 'A', email: 'a@b.c', phone: '  ' } }),
+                { directSettlement: false });
+        } catch { blank = true; }
+        t('whitespace is not a phone', blank, true);
     }
 
     // ── reason is a closed enum, not free text ───────────────────────
