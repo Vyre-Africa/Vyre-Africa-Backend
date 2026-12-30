@@ -218,6 +218,42 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
     const accountNumber = dest.kind === 'bank' ? dest.account : dest.mobileNumber;
     const accountType = dest.kind === 'bank' ? 'bank' : 'momo';
 
+    /**
+     * The recipient's name, which Yellow Card requires.
+     *
+     * Measured 2026-12-30: a KE momo send was refused with
+     * `missing required properties (["accountName"])`. Their schema calls
+     * the field conditional — "required fields vary by payout rail and
+     * country" — so rather than guess which corridors want it, it is
+     * required for all of them. Every real payout has one: the
+     * beneficiary flow collects a verified recipient before a transfer
+     * can be confirmed.
+     *
+     * Refused HERE, before the request is built, because this can name
+     * the field and the corridor while Yellow Card's 400 arrives after a
+     * round trip and reads as a malformed body.
+     *
+     * One risk worth stating: their errorCode enum includes NAME_MISMATCH,
+     * so a name that disagrees with the account on file can fail the
+     * payout. The name passed must be the RESOLVED one where the corridor
+     * resolves, not whatever a customer typed.
+     */
+    const accountName =
+        (opts.destination?.accountName ?? (dest as any).accountName ?? '').trim();
+
+    if (!accountName) {
+        throw new PayoutError(
+            'INVALID_DESTINATION',
+            'Yellow Card needs the name on the receiving account.',
+            {
+                detail:
+                    `A ${accountType} payout to ${req.money.currency.toUpperCase()} requires ` +
+                    `accountName. Use the resolved beneficiary name, not a typed one — a ` +
+                    `mismatch is refused as NAME_MISMATCH.`,
+            },
+        );
+    }
+
     if (accountType === 'momo' && !opts.destination?.networkId) {
         throw new PayoutError(
             'INVALID_DESTINATION',
@@ -255,7 +291,7 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
             country,
             ...(opts.destination?.networkId ? { networkId: opts.destination.networkId } : {}),
             ...(opts.destination?.accountBank ? { accountBank: opts.destination.accountBank } : {}),
-            ...(opts.destination?.accountName ? { accountName: opts.destination.accountName } : {}),
+            accountName,
         },
     };
 

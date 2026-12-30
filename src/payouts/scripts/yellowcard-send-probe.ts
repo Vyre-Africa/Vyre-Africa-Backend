@@ -50,7 +50,7 @@ const argv: string[] = nodeProcess.argv.slice(2);
 
 const FLAGS = [
     'currency', 'amount', 'account', 'bank', 'momo', 'operator',
-    'country', 'reference', 'narration', 'send', 'status',
+    'country', 'reference', 'narration', 'send', 'status', 'name',
 ];
 
 const unknown = argv.filter((a) => a.startsWith('--') && !FLAGS.includes(a.slice(2)));
@@ -113,6 +113,8 @@ async function main() {
 
     if (!currency || !amount || (!account && !momo)) {
         console.log('\n  ✗ Needs --currency, --amount, and one of --account or --momo.\n');
+        console.log('    Yellow Card also requires --name: the name on the receiving');
+        console.log('    account, as RESOLVED — a mismatch is refused as NAME_MISMATCH.\n');
         console.log('    An account number is never invented here: a plausible one is');
         console.log('    somebody\'s real account.\n');
         nodeProcess.exit(2);
@@ -131,8 +133,14 @@ async function main() {
             email: process.env.YELLOWCARD_SENDER_EMAIL || 'payouts@vyre.africa',
         },
         destination: momo
-            ? { kind: 'mobileMoney', mobileNumber: momo, operator: val('operator') } as any
-            : { kind: 'bank', bank: val('bank') ?? '', account: account! } as any,
+            ? {
+                  kind: 'mobileMoney', mobileNumber: momo, operator: val('operator'),
+                  accountName: val('name'),
+              } as any
+            : {
+                  kind: 'bank', bank: val('bank') ?? '', account: account!,
+                  accountName: val('name'),
+              } as any,
         ...(val('country') ? { country: String(val('country')) } : {}),
         ...(val('narration') ? { narration: String(val('narration')) } : {}),
     };
@@ -145,6 +153,7 @@ async function main() {
     console.log(`  corridor     ${currency} / ${country} / ${kind}`);
     console.log(`  amount       ${amount} ${currency}   (sent as localAmount, NOT amount)`);
     console.log(`  destination  ${momo ?? account}`);
+    console.log(`  account name ${val('name') ?? '(none — Yellow Card will refuse)'}`);
 
     // ── Is there a rail? ─────────────────────────────────────────────
 

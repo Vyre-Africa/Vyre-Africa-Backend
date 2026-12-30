@@ -109,6 +109,23 @@ export interface MobileMoneyDestination {
     kind: 'mobileMoney';
 
     /**
+     * Who the wallet belongs to.
+     *
+     * Measured at Yellow Card on 2026-12-30: a Kenyan M-PESA payout was
+     * refused with `missing required properties (["accountName"])`. Their
+     * destination schema documents the field as conditional — "required
+     * fields vary by payout rail and country" — and KE momo is one of the
+     * rails that wants it.
+     *
+     * Optional on the type because Kora's NGN momo corridor does not ask
+     * for it and adding a required field would break every existing
+     * caller. The Yellow Card mapper refuses without it, which is a better
+     * error than theirs: it names the field before a request is built
+     * rather than after one is rejected.
+     */
+    accountName?: string;
+
+    /**
      * ⚠️ CORRECTED 17 Dec. This said Kora requires NO operator field and
      * infers the network from the number. That was WRONG, and it cost
      * several failed disburses to find out. Kora's own payout

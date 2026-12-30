@@ -247,7 +247,8 @@ const TS = '2026-12-30T00:00:00.000Z';
         reference: 'vyre-1',
         money: { amount: '160000', currency: 'NGN' },
         customer: { name: 'Ada Okafor', email: 'ada@example.com' },
-        destination: { kind: 'bank', bank: '011', account: '0123456789' },
+        destination: { kind: 'bank', bank: '011', account: '0123456789',
+                       accountName: 'Chidi Okonkwo' },
         ...over,
     });
 
@@ -287,7 +288,8 @@ const TS = '2026-12-30T00:00:00.000Z';
 
     // ── Mobile money ─────────────────────────────────────────────────
     {
-        const momo = req({ destination: { kind: 'mobileMoney', mobileNumber: '+254712345678' },
+        const momo = req({ destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
+                                          accountName: 'Wanjiru Kamau' },
                            money: { amount: '1000', currency: 'KES' } });
 
         // The MSISDN goes in accountNumber — their field. In phoneNumber
@@ -312,11 +314,42 @@ const TS = '2026-12-30T00:00:00.000Z';
 
         const ke: any = m.toSendBody(
             req({ narration: 'March rent', money: { amount: '1000', currency: 'KES' },
-                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678' } }),
+                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
+                                 accountName: 'Wanjiru Kamau' } }),
             { directSettlement: false, destination: { networkId: 'n' } });
         // A field the corridor does not accept is a validation failure, and
         // losing a payout to a narration would be a poor trade.
         t('KES drops it', 'reference' in ke, false);
+    }
+
+    // ── accountName, which Yellow Card requires ──────────────────────
+    //
+    // Measured 2026-12-30: a KE momo send was refused with
+    // `missing required properties (["accountName"])`. Their schema calls
+    // the field conditional, so rather than guess which rails want it, it
+    // is required for all — every real payout has one, because the
+    // beneficiary flow resolves a name before a transfer is confirmed.
+    {
+        const nameless = req({ destination: { kind: 'bank', bank: '011', account: '0123456789' } });
+        let detail = '';
+        try { m.toSendBody(nameless, { directSettlement: false }); }
+        catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+
+        t('refused without a name', detail.includes('accountName'), true);
+        // The error must warn about the mismatch risk, since a typed name
+        // is refused as NAME_MISMATCH rather than silently accepted.
+        t('and names the risk', detail.includes('NAME_MISMATCH'), true);
+
+        const named: any = m.toSendBody(req(), { directSettlement: false });
+        t('and travels when given', named.destination.accountName, 'Chidi Okonkwo');
+
+        // Whitespace is not a name.
+        let blank = false;
+        try {
+            m.toSendBody(req({ destination: { kind: 'bank', bank: '011',
+                account: '0123456789', accountName: '   ' } }), { directSettlement: false });
+        } catch { blank = true; }
+        t('whitespace is not a name', blank, true);
     }
 
     // ── reason is a closed enum, not free text ───────────────────────
