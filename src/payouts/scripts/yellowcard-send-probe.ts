@@ -50,7 +50,8 @@ const argv: string[] = nodeProcess.argv.slice(2);
 
 const FLAGS = [
     'currency', 'amount', 'account', 'bank', 'momo', 'operator',
-    'country', 'reference', 'narration', 'send', 'status', 'name', 'phone',
+    'country', 'reference', 'narration', 'send', 'status', 'name', 'phone', 'dob', 'address', 'id-number', 'id-type',
+    'sender-country',
 ];
 
 const unknown = argv.filter((a) => a.startsWith('--') && !FLAGS.includes(a.slice(2)));
@@ -132,6 +133,11 @@ async function main() {
             name: process.env.YELLOWCARD_SENDER_NAME || 'Vyre Africa Ltd',
             email: process.env.YELLOWCARD_SENDER_EMAIL || 'payouts@vyre.africa',
             phone: val('phone') || process.env.YELLOWCARD_SENDER_PHONE,
+            dob: val('dob') || process.env.YELLOWCARD_SENDER_DOB,
+            address: val('address') || process.env.YELLOWCARD_SENDER_ADDRESS,
+            country: val('sender-country') || process.env.YELLOWCARD_SENDER_COUNTRY,
+            idNumber: val('id-number') || process.env.YELLOWCARD_SENDER_ID_NUMBER,
+            idType: val('id-type') || process.env.YELLOWCARD_SENDER_ID_TYPE,
         },
         destination: momo
             ? {
@@ -155,7 +161,9 @@ async function main() {
     console.log(`  amount       ${amount} ${currency}   (sent as localAmount, NOT amount)`);
     console.log(`  destination  ${momo ?? account}`);
     console.log(`  account name ${val('name') ?? '(none — Yellow Card will refuse)'}`);
-    console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone — will refuse)'}`);
+    console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone — will refuse)'}` +
+        ` · ${req.customer.dob ?? '(no dob — will refuse)'}` +
+        `${req.customer.country ? ` · ${req.customer.country}` : ''}`);
 
     // ── Is there a rail? ─────────────────────────────────────────────
 

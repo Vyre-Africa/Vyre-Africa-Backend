@@ -77,6 +77,60 @@ export function amountFields(money: Money): { localAmount: number } {
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
+   Date of birth
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * ISO `1990-05-14` → Yellow Card's `05/14/1990`.
+ *
+ * Their format is MM/DD/YYYY — American order — and the example in their
+ * schema is `05/14/1990`, which is the 14th of May. Every corridor this
+ * serves writes dates DD/MM/YYYY, so a date of birth passed through
+ * unconverted is either refused or, worse, accepted as a different date:
+ * 05/06/1990 is June 5th to them and the 5th of June to nobody here.
+ *
+ * Only ISO is accepted as input. A slashed string is REJECTED rather than
+ * parsed, because `05/06/1990` cannot be told apart from itself — there is
+ * no way to know which half is the month, and guessing produces a
+ * travel-rule record with the wrong date of birth on it.
+ */
+export function toYcDob(iso: string): string {
+    const value = iso.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+
+    if (!match) {
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            'Date of birth must be ISO format (YYYY-MM-DD).',
+            {
+                detail:
+                    `Got "${value}". A slashed date is refused on purpose: 05/06/1990 could ` +
+                    `be May 6th or June 5th, and Yellow Card wants MM/DD/YYYY while every ` +
+                    `corridor here writes DD/MM/YYYY.`,
+            },
+        );
+    }
+
+    const [, year, month, day] = match;
+
+    // A real date, not merely a well-shaped string: 2000-02-31 matches the
+    // pattern and is not a day.
+    const asDate = new Date(`${year}-${month}-${day}T00:00:00Z`);
+    if (
+        Number.isNaN(asDate.getTime()) ||
+        asDate.getUTCFullYear() !== Number(year) ||
+        asDate.getUTCMonth() + 1 !== Number(month) ||
+        asDate.getUTCDate() !== Number(day)
+    ) {
+        throw new PayoutError('INVALID_REQUEST', `"${value}" is not a real date.`, {
+            detail: 'The shape is right but the day does not exist.',
+        });
+    }
+
+    return `${month}/${day}/${year}`;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
    Reason
    ═══════════════════════════════════════════════════════════════════════ */
 
@@ -268,6 +322,20 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
      * after a round trip.
      */
     const senderPhone = (req.customer.phone ?? '').trim();
+    const senderDob = (req.customer.dob ?? '').trim();
+
+    if (!senderDob) {
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            'Yellow Card needs the sender\'s date of birth.',
+            {
+                detail:
+                    'customer.dob is required, as ISO YYYY-MM-DD. Yellow Card refuses with ' +
+                    '"missing dob in sender". It forms part of their travel-rule record.',
+            },
+        );
+    }
+
     if (!senderPhone) {
         throw new PayoutError(
             'INVALID_REQUEST',
@@ -314,7 +382,25 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
             name: req.customer.name,
             email: req.customer.email,
             phone: senderPhone,
-            country,
+            dob: toYcDob(senderDob),
+
+            /**
+             * The SENDER's country, falling back to the payout's.
+             *
+             * The fallback is wrong for every cross-border payment — a
+             * Nigerian sending to an M-PESA wallet is in NG, not KE — and
+             * it stands only so a payout is not blocked on a field no
+             * caller fills yet. It feeds travel-rule reporting at a
+             * regulated counterparty, so it is worth filling properly.
+             */
+            country: (req.customer.country ?? country).toUpperCase(),
+
+            // Passed through when known. Yellow Card has not yet refused a
+            // send for any of these, so none is required here — if one
+            // starts being asked for, it joins the checks above.
+            ...(req.customer.address ? { address: req.customer.address } : {}),
+            ...(req.customer.idNumber ? { idNumber: req.customer.idNumber } : {}),
+            ...(req.customer.idType ? { idType: req.customer.idType } : {}),
         },
 
         destination: {

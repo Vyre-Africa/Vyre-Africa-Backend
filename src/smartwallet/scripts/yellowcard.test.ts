@@ -246,7 +246,10 @@ const TS = '2026-12-30T00:00:00.000Z';
     const req = (over: any = {}) => ({
         reference: 'vyre-1',
         money: { amount: '160000', currency: 'NGN' },
-        customer: { name: 'Ada Okafor', email: 'ada@example.com', phone: '+2348031234567' },
+        customer: {
+            name: 'Ada Okafor', email: 'ada@example.com',
+            phone: '+2348031234567', dob: '1990-05-14',
+        },
         destination: { kind: 'bank', bank: '011', account: '0123456789',
                        accountName: 'Chidi Okonkwo' },
         ...over,
@@ -358,7 +361,8 @@ const TS = '2026-12-30T00:00:00.000Z';
     // sender`. Kora has never asked for one, which is why the field did
     // not exist on PayoutCustomer.
     {
-        const noPhone = req({ customer: { name: 'Ada Okafor', email: 'ada@example.com' } });
+        const noPhone = req({ customer: {
+            name: 'Ada Okafor', email: 'ada@example.com', dob: '1990-05-14' } });
         let detail = '';
         try { m.toSendBody(noPhone, { directSettlement: false }); }
         catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
@@ -371,10 +375,82 @@ const TS = '2026-12-30T00:00:00.000Z';
 
         let blank = false;
         try {
-            m.toSendBody(req({ customer: { name: 'A', email: 'a@b.c', phone: '  ' } }),
+            m.toSendBody(req({ customer: {
+                name: 'A', email: 'a@b.c', phone: '  ', dob: '1990-05-14' } }),
                 { directSettlement: false });
         } catch { blank = true; }
         t('whitespace is not a phone', blank, true);
+    }
+
+    // ── Date of birth: MM/DD/YYYY, which is not how anyone here writes it
+    //
+    // Yellow Card's schema example is 05/14/1990 — the 14th of May, in
+    // American order. Every corridor this serves writes DD/MM/YYYY, so an
+    // unconverted date is refused or, worse, accepted as a different day.
+    {
+        t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
+        t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
+
+        const body: any = m.toSendBody(req(), { directSettlement: false });
+        t('the body carries their format', body.sender.dob, '05/14/1990');
+
+        // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
+        // to them and the 5th of June here, and nothing in the string says
+        // which was meant.
+        let detail = '';
+        try { m.toYcDob('05/06/1990'); } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+        t('a slashed date is refused', detail.includes('May 6th or June 5th'), true);
+
+        for (const bad of ['14/05/1990', '1990/05/14', '1990-5-4', 'yesterday', '']) {
+            let threw = false;
+            try { m.toYcDob(bad); } catch { threw = true; }
+            t(`"${bad}" is rejected`, threw, true);
+        }
+
+        // Well-shaped but not a day.
+        let impossible = false;
+        try { m.toYcDob('2000-02-31'); } catch { impossible = true; }
+        t('2000-02-31 is not a date', impossible, true);
+        t('but 2000-02-29 is', m.toYcDob('2000-02-29'), '02/29/2000');
+
+        // Missing dob is refused before the request is built.
+        let d2 = '';
+        try {
+            m.toSendBody(req({ customer: { name: 'A', email: 'a@b.c', phone: '+234803' } }),
+                { directSettlement: false });
+        } catch (e: any) { d2 = String(e?.meta?.detail ?? ''); }
+        t('refused without a dob', d2.includes('customer.dob'), true);
+        t('quoting their wording', d2.includes('missing dob in sender'), true);
+    }
+
+    // ── Sender country ───────────────────────────────────────────────
+    {
+        // Falls back to the payout's country, which is wrong for every
+        // cross-border payment and is why the caller should set it.
+        const fallback: any = m.toSendBody(req(), { directSettlement: false });
+        t('falls back to the payout country', fallback.sender.country, 'NG');
+
+        const ngSender: any = m.toSendBody(
+            req({ money: { amount: '1000', currency: 'KES' },
+                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
+                                 accountName: 'W K' },
+                  customer: { name: 'Ada', email: 'a@b.c', phone: '+234803',
+                              dob: '1990-05-14', country: 'ng' } }),
+            { directSettlement: false, destination: { networkId: 'n' } });
+        t('a Nigerian paying Kenya is in NG', ngSender.sender.country, 'NG');
+        t('while the payout is in KE', ngSender.country, 'KE');
+
+        // KYC travels when present, and is absent otherwise rather than
+        // sent empty.
+        const kyc: any = m.toSendBody(
+            req({ customer: { name: 'Ada', email: 'a@b.c', phone: '+234803',
+                              dob: '1990-05-14', idNumber: '22212345678', idType: 'BVN',
+                              address: '14 Awolowo Road' } }),
+            { directSettlement: false });
+        t('idNumber travels', kyc.sender.idNumber, '22212345678');
+        t('idType travels', kyc.sender.idType, 'BVN');
+        t('address travels', kyc.sender.address, '14 Awolowo Road');
+        t('and absent fields are omitted', 'idNumber' in fallback.sender, false);
     }
 
     // ── reason is a closed enum, not free text ───────────────────────

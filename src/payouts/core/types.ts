@@ -200,6 +200,39 @@ export interface PayoutCustomer {
      * Yellow Card mapper refuses without it.
      */
     phone?: string;
+
+    /**
+     * ── Sender KYC, for providers that carry travel-rule data ────────
+     *
+     * Yellow Card validates these one per round trip: a send was refused
+     * for `missing phone in sender`, then `missing dob in sender`, on
+     * 2026-12-30. Their sender schema also carries address, idNumber and
+     * idType, which are the fields a travel-rule record is made of.
+     *
+     * This is the ORIGINATING PARTY's data — the person whose money is
+     * moving — not the platform's. Yellow Card offers businessName and
+     * businessId separately for an institutional sender, which is a
+     * different filing.
+     *
+     * All optional: Kora asks for none of them, and the Yellow Card mapper
+     * refuses on the ones it has measured as required rather than on the
+     * whole set.
+     */
+
+    /** ISO 8601, YYYY-MM-DD. Converted per provider — Yellow Card wants MM/DD/YYYY. */
+    dob?: string;
+
+    /** Residential address, free text. */
+    address?: string;
+
+    /** ISO-3166 alpha-2 of the SENDER, which is not the payout's country. */
+    country?: string;
+
+    /** e.g. the 11-digit BVN. */
+    idNumber?: string;
+
+    /** e.g. BVN, NIN, PASSPORT. */
+    idType?: string;
 }
 
 export interface PayoutRequest {
