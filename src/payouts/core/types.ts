@@ -212,6 +212,23 @@ export interface PayoutRequest {
     customer: PayoutCustomer;
     /** Shown to the recipient where the rail carries one. */
     narration?: string;
+
+    /**
+     * ISO-3166 alpha-2, for a currency that spans several countries.
+     *
+     * XOF is legal tender in five countries Yellow Card serves and XAF in
+     * three, and they are not one rail: a Senegalese mobile wallet and an
+     * Ivorian bank account sit behind one currency code. `resolveCorridor`
+     * refuses a multi-country currency that names none, because choosing
+     * one would mean choosing a country to send money to.
+     *
+     * Optional because a single-country currency answers for itself —
+     * `currencies.ts` carries `countries` per currency, and where that
+     * list has one entry it IS the country. Supplying one there is
+     * harmless; the provider will refuse a genuine mismatch with better
+     * information than we have.
+     */
+    country?: string;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════

@@ -17,6 +17,7 @@
 import clog from './core/log';
 import { auditRoutes, listCorridors, liveCurrencies, registerProvider, registeredProviders } from './core/routing';
 import { describeKoraPayouts, koraPayoutProvider } from './providers/kora/adapter';
+import { yellowcardProvider } from './providers/yellowcard/adapter';
 
 let done = false;
 
@@ -43,6 +44,15 @@ export function registerPayoutProviders(): void {
     done = true;
 
     registerProvider(koraPayoutProvider);
+
+    /**
+     * Registered, but it carries no corridor yet: every Yellow Card entry
+     * in payouts.config.ts is `enabled: false`. Registering an adapter
+     * makes it AVAILABLE to route to; the config decides whether anything
+     * routes there. Step 3 above is still outstanding and deliberately so
+     * — nothing has sent money through this provider.
+     */
+    registerProvider(yellowcardProvider);
     clog.info('Payout provider registered: kora', describeKoraPayouts());
 
     const live = listCorridors({ scope: 'live' });

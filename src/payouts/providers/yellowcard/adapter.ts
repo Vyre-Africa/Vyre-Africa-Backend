@@ -1,0 +1,459 @@
+// src/payouts/providers/yellowcard/adapter.ts
+//
+// Yellow Card against the PayoutProvider port.
+//
+// ── Status of this file ──────────────────────────────────────────────
+//
+// NOTHING HERE HAS SENT MONEY. The client, the mapper and this adapter are
+// built from Yellow Card's OpenAPI documents. The signature and the
+// reference endpoints are measured — a probe returned 200 on /account,
+// /channels and /rates on 2026-12-30 — but /send has never been called.
+//
+// `proven` below is therefore EMPTY, and that is not an oversight. A
+// corridor is proven when money has moved through it and been seen to
+// arrive, not when the code to attempt it exists.
+
+import type {
+    PayoutProvider, PayoutCapabilities, DestinationKind, ResolvedAccount,
+} from '../../core/port';
+import type { PayoutRequest, PayoutResult } from '../../core/types';
+import { PayoutError } from '../../core/errors';
+import clog from '../../core/log';
+import {
+    call, getChannels, getNetworks, getAccounts, isApiUsable, isConfigured,
+    type YcNetwork,
+} from './client';
+import {
+    toSendBody, toPayoutStatus, feeFrom, countryFor,
+} from './mapper';
+import {
+    configuredMode, decideSettlement, balancesByCurrency, SettlementUndecidable,
+    type SettlementDecision,
+} from './settlement';
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Capabilities
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * What this adapter CLAIMS it can carry.
+ *
+ * These are the corridors the code knows how to build a request for. They
+ * are not a promise that Yellow Card will accept one today — channels go
+ * down, and `/channels` is the live word on that. Routing checks this list
+ * and the config; the channel check happens per payout, inside send().
+ *
+ * Measured in sandbox on 2026-12-30. NGN showed only a p2p pay-out rail
+ * and GHS showed none at all, which is recorded as an observation and NOT
+ * as a claim about production: a sandbox channel list is not an
+ * entitlement list, and both are expected to work live.
+ */
+const BANK = [
+    'NGN', 'KES', 'ZAR', 'GHS', 'UGX', 'TZS', 'ZMW', 'RWF', 'MWK', 'BWP',
+    'XOF', 'XAF', 'CDF',
+];
+
+const MOBILE_MONEY = [
+    'KES', 'GHS', 'UGX', 'TZS', 'ZMW', 'RWF', 'MWK', 'BWP', 'XOF', 'XAF',
+];
+
+const capabilities: PayoutCapabilities = {
+    supports: {
+        bank: BANK,
+        mobileMoney: MOBILE_MONEY,
+        crypto: [],
+    } as Record<DestinationKind, string[]>,
+
+    /**
+     * Empty, deliberately. A corridor joins this list when a payout has
+     * gone through it and been seen to arrive — not when the code to
+     * attempt it compiles.
+     */
+    proven: [],
+
+    /** POST /business/details/bank. Documented as Nigeria-only for now. */
+    canResolveAccount: true,
+
+    /** GET /business/networks. */
+    hasBankDirectory: true,
+
+    /**
+     * They do offer POST /business/convert/fiat, but it is a two-legged
+     * fiat settlement with its own accept/deny lifecycle, not the simple
+     * quote-and-execute the port's conversion methods describe. Claiming
+     * it here would route conversions into something shaped differently.
+     */
+    canConvert: false,
+
+    /**
+     * Yellow Card do send webhooks, but no signing scheme for them appears
+     * in the documents supplied. Claiming verification we cannot perform
+     * would be worse than claiming none: a caller that trusts this flag
+     * would accept an unsigned callback as verified.
+     */
+    verifiesWebhooks: false,
+};
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Networks
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Network lists change rarely and are asked for on every payout, so they
+ * are cached per country for a few minutes. Short, because an operator
+ * going inactive matters and a day-old list would keep routing into it.
+ */
+const NETWORK_TTL_MS = 5 * 60 * 1000;
+const networkCache = new Map<string, { at: number; networks: YcNetwork[] }>();
+
+async function networksFor(country: string): Promise<YcNetwork[]> {
+    const hit = networkCache.get(country);
+    if (hit && Date.now() - hit.at < NETWORK_TTL_MS) return hit.networks;
+
+    const networks = await getNetworks(country);
+    networkCache.set(country, { at: Date.now(), networks });
+    return networks;
+}
+
+/**
+ * Find the network a destination names.
+ *
+ * Matches on `code` first, then on name, and only among ACTIVE networks —
+ * an inactive operator is not a fallback, it is a rail that will refuse.
+ */
+async function findNetwork(
+    country: string,
+    hint: string | undefined,
+    kind: DestinationKind,
+): Promise<YcNetwork | null> {
+    if (!hint) return null;
+
+    const want = hint.trim().toUpperCase();
+    const all = (await networksFor(country)).filter((n) => n.status === 'active');
+
+    const wantKind = kind === 'bank' ? 'bank' : 'momo';
+    const candidates = all.filter((n) => !n.channelType || n.channelType === wantKind);
+
+    return (
+        candidates.find((n) => (n.code ?? '').toUpperCase() === want) ??
+        candidates.find((n) => n.name.toUpperCase() === want) ??
+        candidates.find((n) => n.name.toUpperCase().includes(want)) ??
+        null
+    );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Channels
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * Is there a live pay-out rail for this corridor right now?
+ *
+ * Checked before submitting rather than letting the send fail, because the
+ * refusal we can give here names the actual problem — "no active rail" —
+ * while theirs would be a validation error about a channel.
+ */
+async function hasLivePayoutChannel(
+    country: string, currency: string, kind: DestinationKind,
+): Promise<boolean> {
+    const wantType = kind === 'bank' ? 'bank' : 'momo';
+    const channels = await getChannels(country);
+
+    return channels.some(
+        (c) =>
+            c.currency?.toUpperCase() === currency.toUpperCase() &&
+            c.rampType === 'withdraw' &&
+            isApiUsable(c) &&
+            // Nigeria's live pay-out rail is `p2p`, not `bank`, so an exact
+            // type match would report no channel where one exists. The
+            // type is a hint; what matters is a usable withdraw rail in
+            // this currency.
+            (c.channelType === wantType || wantType === 'bank'),
+    );
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   The provider
+   ═══════════════════════════════════════════════════════════════════════ */
+
+async function resolveSettlement(
+    req: PayoutRequest, country: string, kind: DestinationKind,
+): Promise<SettlementDecision> {
+    const mode = configuredMode();
+
+    if (mode !== 'auto') {
+        return decideSettlement(mode, {
+            debitCurrency: null, debitAmount: null, balances: new Map(),
+        });
+    }
+
+    /**
+     * The quote says which wallet would pay — local or USD — and that is
+     * not guessable from the corridor. Asked with directSettlement false,
+     * because the question is specifically "could float cover this".
+     */
+    const quote = await call<any>({
+        method: 'POST',
+        path: '/business/api/quote',
+        body: {
+            currency: req.money.currency.toUpperCase(),
+            country,
+            channelType: kind === 'bank' ? 'bank' : 'momo',
+            transactionType: 'Sell',
+            directSettlement: false,
+            localAmount: Number(req.money.amount),
+        },
+    });
+
+    const balances = balancesByCurrency(await getAccounts());
+
+    const debitLocal = quote?.amountDebitedLocal;
+    const debitUsd = quote?.amountDebitedUSD;
+
+    return decideSettlement('auto', {
+        debitCurrency: debitLocal !== undefined
+            ? req.money.currency.toUpperCase()
+            : debitUsd !== undefined ? 'USD' : null,
+        debitAmount: debitLocal !== undefined
+            ? String(debitLocal)
+            : debitUsd !== undefined ? String(debitUsd) : null,
+        balances,
+    });
+}
+
+export const yellowcardProvider: PayoutProvider = {
+    name: 'yellowcard',
+    capabilities,
+
+    async send(req: PayoutRequest): Promise<PayoutResult> {
+        if (!isConfigured()) {
+            throw new PayoutError('PROVIDER_CREDENTIALS', 'Yellow Card is not configured.', {
+                detail: 'Set YELLOWCARD_PUBLIC_KEY and YELLOWCARD_SECRET_KEY.',
+            });
+        }
+
+        const country = countryFor(req);
+        const kind: DestinationKind = req.destination.kind === 'bank' ? 'bank' : 'mobileMoney';
+
+        if (!(await hasLivePayoutChannel(country, req.money.currency, kind))) {
+            throw new PayoutError(
+                'PROVIDER_UNAVAILABLE',
+                `No live ${kind === 'bank' ? 'bank' : 'mobile money'} pay-out rail for ` +
+                `${req.money.currency} in ${country} right now.`,
+                { detail: 'No withdraw channel for this corridor is API-active at Yellow Card.' },
+            );
+        }
+
+        // Mobile money cannot be submitted without the operator resolved.
+        let destination;
+        if (kind === 'mobileMoney') {
+            const hint = (req.destination as any).operator;
+            const net = await findNetwork(country, hint, kind);
+            if (!net) {
+                throw new PayoutError(
+                    'INVALID_DESTINATION',
+                    'That mobile money operator could not be matched.',
+                    {
+                        detail: hint
+                            ? `No ACTIVE network in ${country} matched "${hint}".`
+                            : `No operator was named, and ${country} has several.`,
+                    },
+                );
+            }
+            destination = { networkId: net.id, accountBank: net.code };
+        } else {
+            const net = await findNetwork(country, (req.destination as any).bank, kind);
+            destination = net
+                ? { networkId: net.id, accountBank: net.code }
+                : { accountBank: (req.destination as any).bank };
+        }
+
+        let decision: SettlementDecision;
+        try {
+            decision = await resolveSettlement(req, country, kind);
+        } catch (err) {
+            if (err instanceof SettlementUndecidable) {
+                /**
+                 * Refusing here costs a payout. Guessing costs either an
+                 * overdrawn float or a crypto send nobody intended, and
+                 * only one of those is recoverable by retrying.
+                 */
+                throw new PayoutError(
+                    'PROVIDER_UNAVAILABLE',
+                    'Could not determine how to fund this payout.',
+                    { detail: err.message },
+                );
+            }
+            throw err;
+        }
+
+        clog.info('yellowcard settlement chosen', {
+            reference: req.reference,
+            choice: decision.choice,
+            reason: decision.reason,
+            ...(decision.checked ?? {}),
+        });
+
+        const body = toSendBody(req, {
+            directSettlement: decision.choice === 'direct',
+            destination,
+            ...(decision.choice === 'direct'
+                ? {
+                      coin: process.env.YELLOWCARD_SETTLEMENT_COIN || 'USDT',
+                      network: process.env.YELLOWCARD_SETTLEMENT_NETWORK || 'TRC20',
+                  }
+                : {}),
+        });
+
+        const sent = await call<any>({ method: 'POST', path: '/business/send', body });
+
+        /**
+         * forceAccept was sent as true. Seeing pending_approval back means
+         * it did not take, and that payout WILL sit there — so it is said
+         * loudly rather than returned as an ordinary PROCESSING.
+         */
+        if (String(sent?.status ?? '').toLowerCase() === 'pending_approval') {
+            clog.warn('yellowcard payment is awaiting approval despite forceAccept', {
+                reference: req.reference, id: sent?.id,
+                detail: 'It will not progress until POST /business/send/{id}/accept is called.',
+            });
+        }
+
+        if (decision.choice === 'direct') {
+            /**
+             * The crypto leg is NOT sent here. Yellow Card returns an
+             * address and an expiry in settlementInfo, and moving coin is
+             * a second transaction with its own failure modes — it belongs
+             * to the caller that owns the treasury wallet, not to an HTTP
+             * adapter. Logged so it cannot be missed.
+             */
+            clog.warn('yellowcard payout needs a crypto settlement leg', {
+                reference: req.reference,
+                id: sent?.id,
+                address: sent?.settlementInfo?.walletAddress,
+                coin: sent?.settlementInfo?.cryptoCurrency,
+                network: sent?.settlementInfo?.cryptoNetwork,
+                amount: sent?.settlementInfo?.cryptoAmount,
+                expiresAt: sent?.settlementInfo?.expiresAt,
+            });
+        }
+
+        return {
+            reference: req.reference,
+            status: toPayoutStatus(sent?.status),
+            fee: feeFrom(sent),
+            providerId: sent?.id ? String(sent.id) : null,
+            /**
+             * Their errorCode when there is one — EXPIRED, NAME_MISMATCH,
+             * INSUFFICIENT_BALANCE and the rest are far more useful than
+             * the status alone, which only says it failed.
+             */
+            message: sent?.errorCode ? String(sent.errorCode) : null,
+        };
+    },
+
+    async status(reference: string): Promise<PayoutResult> {
+        const found = await call<any>({
+            method: 'GET',
+            path: `/business/send/sequence-id/${encodeURIComponent(reference)}`,
+        });
+
+        return {
+            reference,
+            status: toPayoutStatus(found?.status),
+            fee: feeFrom(found),
+            providerId: found?.id ? String(found.id) : null,
+            message: found?.errorCode ? String(found.errorCode) : null,
+        };
+    },
+
+    /**
+     * The PAYOUT float for one currency.
+     *
+     * `USD_FIAT` appeared beside a real `USD` in the sandbox account, and
+     * balancesByCurrency drops it — reading the wrong one reports funds
+     * that cannot pay anything, which is the mistake the port's comment
+     * warns about on Kora's card float.
+     *
+     * Returns null when the currency has no wallet at all, rather than
+     * "0": no wallet and an empty wallet are different facts.
+     */
+    async float(currency: string): Promise<string | null> {
+        const balances = balancesByCurrency(await getAccounts());
+        return balances.get(currency.trim().toUpperCase()) ?? null;
+    },
+
+    /**
+     * Name enquiry.
+     *
+     * The port gives a bank and an account and no country, which Yellow
+     * Card's /details/bank cannot be called without — it wants a
+     * networkId, and networks are listed per country.
+     *
+     * Nigeria is assumed, and that is defensible rather than lazy: their
+     * documents say this endpoint is "currently only required for
+     * Nigeria". If another corridor gains name enquiry, this needs a
+     * country and the port needs to carry one — and that will show up as
+     * a bank that cannot be matched, not as a wrong name.
+     */
+    async resolveAccount(bank: string, account: string): Promise<ResolvedAccount> {
+        const country = 'NG';
+        const net = await findNetwork(country, bank, 'bank');
+
+        if (!net) {
+            throw new PayoutError('INVALID_DESTINATION', 'That bank could not be matched.', {
+                detail: `No ACTIVE network in ${country} matched "${bank}". ` +
+                    `Yellow Card documents name enquiry as Nigeria-only.`,
+            });
+        }
+
+        const got = await call<any>({
+            method: 'POST',
+            path: '/business/details/bank',
+            body: { accountNumber: account, networkId: net.id },
+        });
+
+        const name = String(got?.accountName ?? '').trim();
+        if (!name) {
+            /**
+             * An empty name is not a resolved account. Returning one would
+             * put a blank where a customer expects to recognise who they
+             * are paying — the whole point of the call.
+             */
+            throw new PayoutError('INVALID_DESTINATION', 'That account could not be verified.', {
+                detail: 'Yellow Card returned no accountName.',
+            });
+        }
+
+        return {
+            accountName: name,
+            accountNumber: String(got?.accountNumber ?? account),
+            bankName: String(got?.accountBank ?? net.name),
+            bankCode: net.code ?? net.id,
+        };
+    },
+
+    /**
+     * The port passes a COUNTRY code here, not a currency — which suits
+     * Yellow Card exactly, since /networks is listed per country and XOF
+     * spanning five of them would otherwise have no answer.
+     */
+    async listBanks(countryCode: string) {
+        const country = countryCode.trim().toUpperCase();
+        if (!/^[A-Z]{2}$/.test(country)) return [];
+
+        const networks = (await networksFor(country)).filter((n) => n.status === 'active');
+
+        return networks
+            // Banks only. A mobile money operator in a bank picker is a
+            // payout addressed to the wrong kind of rail.
+            .filter((n) => !n.channelType || n.channelType === 'bank')
+            .map((n) => ({
+                name: n.name,
+                code: n.code ?? n.id,
+                altCode: n.bankId ?? null,
+            }));
+    },
+};
+
+export default yellowcardProvider;

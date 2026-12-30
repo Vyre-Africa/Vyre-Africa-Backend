@@ -298,6 +298,13 @@ export interface YcNetwork {
     channelIds?: string[];
     accountNumberType?: 'phone' | 'bank' | 'app';
     channelType?: 'bank' | 'momo';
+    /**
+     * The local banking code — "011" for First Bank. Distinct from `code`,
+     * which is Yellow Card's own ("FIRSTBANK"). Kept because 92 of 285
+     * Nigerian banks differ between the two columns, and a saved
+     * beneficiary that stored one cannot be matched against the other.
+     */
+    bankId?: string;
 }
 
 export async function getChannels(country?: string): Promise<YcChannel[]> {

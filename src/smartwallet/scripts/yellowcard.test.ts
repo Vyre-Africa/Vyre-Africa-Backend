@@ -202,5 +202,157 @@ const TS = '2026-12-30T00:00:00.000Z';
     t('and the rest', parsed.get('NGN'), '0');
 }
 
+// ── Mapper ───────────────────────────────────────────────────────────
+{
+    const m = require('../../payouts/providers/yellowcard/mapper');
+
+    const req = (over: any = {}) => ({
+        reference: 'vyre-1',
+        money: { amount: '160000', currency: 'NGN' },
+        customer: { name: 'Ada Okafor', email: 'ada@example.com' },
+        destination: { kind: 'bank', bank: '011', account: '0123456789' },
+        ...over,
+    });
+
+    // ── The one that pays out 1600× too much ─────────────────────────
+    //
+    // USD is their base currency: `amount` means USD, `localAmount` means
+    // the channel's. Our Money.currency is always the destination's, so
+    // 160000 NGN sent as `amount` is read as $160,000.
+    {
+        const body: any = m.toSendBody(req(), { directSettlement: false });
+        t('sends localAmount', body.localAmount, 160000);
+        t('and never amount', 'amount' in body, false);
+        t('currency is the destination\'s', body.currency, 'NGN');
+    }
+
+    // ── forceAccept, the pending-payout guard ────────────────────────
+    t('forceAccept is always true',
+        (m.toSendBody(req(), { directSettlement: false }) as any).forceAccept, true);
+
+    // ── Country ──────────────────────────────────────────────────────
+    {
+        // A single-country currency answers for itself.
+        t('NGN resolves to NG', m.countryFor(req()), 'NG');
+        t('an explicit country wins', m.countryFor(req({ country: 'ng' })), 'NG');
+
+        // A multi-country one must be told, and the error must say which.
+        let detail = '';
+        try {
+            m.countryFor(req({ money: { amount: '1000', currency: 'XOF' } }));
+        } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+        t('XOF demands a country', detail.includes('request.country'), true);
+        t('and names the options', detail.includes('SN'), true);
+
+        t('XOF accepts one',
+            m.countryFor(req({ money: { amount: '1000', currency: 'XOF' }, country: 'SN' })), 'SN');
+    }
+
+    // ── Mobile money ─────────────────────────────────────────────────
+    {
+        const momo = req({ destination: { kind: 'mobileMoney', mobileNumber: '+254712345678' },
+                           money: { amount: '1000', currency: 'KES' } });
+
+        // The MSISDN goes in accountNumber — their field. In phoneNumber
+        // it would be a payout with no account to credit.
+        const body: any = m.toSendBody(momo, {
+            directSettlement: false, destination: { networkId: 'net-1' },
+        });
+        t('MSISDN is the accountNumber', body.destination.accountNumber, '+254712345678');
+        t('channelType is momo', body.channelType, 'momo');
+        t('networkId travels', body.destination.networkId, 'net-1');
+
+        // Without a resolved operator there is nowhere for it to land.
+        let threw = false;
+        try { m.toSendBody(momo, { directSettlement: false }); } catch { threw = true; }
+        t('momo without networkId is refused', threw, true);
+    }
+
+    // ── Narration is Nigeria-only ────────────────────────────────────
+    {
+        const ng: any = m.toSendBody(req({ narration: 'March rent' }), { directSettlement: false });
+        t('NGN carries the narration', ng.reference, 'March rent');
+
+        const ke: any = m.toSendBody(
+            req({ narration: 'March rent', money: { amount: '1000', currency: 'KES' },
+                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678' } }),
+            { directSettlement: false, destination: { networkId: 'n' } });
+        // A field the corridor does not accept is a validation failure, and
+        // losing a payout to a narration would be a poor trade.
+        t('KES drops it', 'reference' in ke, false);
+    }
+
+    // ── reason is a closed enum, not free text ───────────────────────
+    t('reason is from their list',
+        ['gift','bills','groceries','travel','health','entertainment','housing','school-fees','other']
+            .includes((m.toSendBody(req({ narration: 'anything' }), { directSettlement: false }) as any).reason),
+        true);
+
+    // ── Direct settlement needs its coin ─────────────────────────────
+    {
+        let threw = false;
+        try { m.toSendBody(req(), { directSettlement: true }); } catch { threw = true; }
+        t('crypto settlement without a coin is refused', threw, true);
+
+        const ok: any = m.toSendBody(req(), {
+            directSettlement: true, coin: 'USDT', network: 'TRC20',
+        });
+        t('and travels when given', [ok.coin, ok.network], ['USDT', 'TRC20']);
+    }
+
+    // ── Amounts that are not amounts ─────────────────────────────────
+    for (const bad of ['0', '-5', 'abc', '']) {
+        let threw = false;
+        try { m.amountFields({ amount: bad, currency: 'NGN' }); } catch { threw = true; }
+        t(`"${bad}" is not payable`, threw, true);
+    }
+
+    // ── Status: 29 of theirs into 5 of ours ──────────────────────────
+    {
+        t('complete is SUCCESS', m.toPayoutStatus('complete'), 'SUCCESS');
+        t('settlement_complete too', m.toPayoutStatus('settlement_complete'), 'SUCCESS');
+        t('failed is FAILED', m.toPayoutStatus('failed'), 'FAILED');
+        t('denied is FAILED', m.toPayoutStatus('denied'), 'FAILED');
+        t('expired is FAILED', m.toPayoutStatus('expired'), 'FAILED');
+
+        // Money that reached the customer and came back is not the same as
+        // never having left.
+        t('refunded is REVERSED', m.toPayoutStatus('refunded'), 'REVERSED');
+
+        // The default. An unseen state is far likelier to be a new waypoint
+        // than a new way of succeeding, and calling it SUCCESS would credit
+        // a payout that has not landed.
+        t('an unknown state is PROCESSING', m.toPayoutStatus('pending_moon_phase'), 'PROCESSING');
+        t('pending_liquidity is PROCESSING', m.toPayoutStatus('pending_liquidity'), 'PROCESSING');
+        t('pending_approval is PROCESSING', m.toPayoutStatus('pending_approval'), 'PROCESSING');
+        t('case is ignored', m.toPayoutStatus('COMPLETE'), 'SUCCESS');
+
+        // Absent is UNKNOWN, which is not PROCESSING: one says "still
+        // going", the other says "we were not told".
+        t('absent is UNKNOWN', m.toPayoutStatus(undefined), 'UNKNOWN');
+
+        t('terminal states stop the poller', m.isTerminal('complete'), true);
+        t('and pending ones do not', m.isTerminal('pending_provider'), false);
+    }
+
+    // ── Fees: our markup is revenue, not cost ────────────────────────
+    {
+        t('service + network only',
+            m.feeFrom({ serviceFeeAmountLocal: 2400, networkFeeAmountLocal: 400,
+                        partnerFeeAmountLocal: 800 }),
+            '2800');
+        // Not 3600 — partnerFee is our own margin, and summing it would
+        // overstate the cost by exactly what we earned.
+        t('partner fee excluded',
+            m.feeFrom({ serviceFeeAmountLocal: 2400, networkFeeAmountLocal: 400,
+                        partnerFeeAmountLocal: 800 }) === '3600',
+            false);
+        // A fee we were not told is not a fee of zero: recording zero makes
+        // a reconciliation look balanced when it has lost a number.
+        t('absent is null, not zero', m.feeFrom({}), null);
+        t('one of the two is enough', m.feeFrom({ serviceFeeAmountLocal: 100 }), '100');
+    }
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
