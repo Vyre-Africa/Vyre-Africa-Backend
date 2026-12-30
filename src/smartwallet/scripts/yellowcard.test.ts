@@ -129,7 +129,8 @@ const TS = '2026-12-30T00:00:00.000Z';
 
 // ── Settlement: float, direct, or refuse to guess ────────────────────
 {
-    const { configuredMode, decideSettlement, balancesByCurrency, SettlementUndecidable } =
+    const { configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
+            SettlementUndecidable } =
         require('../../payouts/providers/yellowcard/settlement');
 
     const bal = (o: Record<string, string>) => new Map(Object.entries(o));
@@ -147,30 +148,55 @@ const TS = '2026-12-30T00:00:00.000Z';
 
     // Pinned modes do not consult the balance at all.
     t('direct is direct',
-        decideSettlement('direct', { debitCurrency: null, debitAmount: null, balances: bal({}) }).choice,
-        'direct');
+        decideSettlement('direct', { candidates: [], balances: bal({}) }).choice, 'direct');
     t('float stays float even with nothing in it',
-        decideSettlement('float', { debitCurrency: 'NGN', debitAmount: '1000', balances: bal({ NGN: '0' }) }).choice,
-        'float');
+        decideSettlement('float', {
+            candidates: [{ currency: 'NGN', amount: '1000' }], balances: bal({ NGN: '0' }),
+        }).choice, 'float');
 
-    // auto, with the quote naming the wallet.
-    t('auto uses float when it covers',
-        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '5000' }) }).choice,
-        'float');
-    t('auto falls back when short',
-        decideSettlement('auto', { debitCurrency: 'NGN', debitAmount: '160000', balances: bal({ NGN: '5000' }) }).choice,
-        'direct');
+    // ── The real quote, 2026-12-30 ───────────────────────────────────
+    //
+    // A KES payout of 200 quoted amountDebitedLocal 204 AND
+    // amountDebitedUSD 1.58 — the same payment twice, not a statement of
+    // which wallet pays. Reading the local one first chose crypto
+    // settlement for a $1.58 payout while USD 5000 sat available.
+    {
+        const liveQuote = { amountDebitedLocal: 204, amountDebitedUSD: 1.58 };
+        const sandbox = bal({ USD: '5000', KES: '0' });
+
+        const candidates = candidatesFromQuote(liveQuote, 'KES');
+        t('both wallets are candidates', candidates.length, 2);
+        // USD first: a partner is likelier to hold USD than twenty-four
+        // local balances, and the sandbox account proves it.
+        t('USD is considered first', candidates[0].currency, 'USD');
+
+        const d = decideSettlement('auto', { candidates, balances: sandbox });
+        t('float, not crypto', d.choice, 'float');
+        t('against USD', d.checked?.currency, 'USD');
+    }
+
+    // Only when NEITHER wallet covers it does it settle in crypto.
+    t('both short → direct',
+        decideSettlement('auto', {
+            candidates: candidatesFromQuote({ amountDebitedLocal: 204, amountDebitedUSD: 1.58 }, 'KES'),
+            balances: bal({ USD: '0.50', KES: '0' }),
+        }).choice, 'direct');
+
+    // The local wallet alone is enough when it is the funded one.
+    t('local float is used when USD is empty',
+        decideSettlement('auto', {
+            candidates: candidatesFromQuote({ amountDebitedLocal: 204, amountDebitedUSD: 1.58 }, 'KES'),
+            balances: bal({ USD: '0', KES: '5000' }),
+        }).checked?.currency, 'KES');
+
+    // A quote naming only one wallet still works.
+    t('USD only', candidatesFromQuote({ amountDebitedUSD: 10 }, 'KES').length, 1);
+    t('local only', candidatesFromQuote({ amountDebitedLocal: 500 }, 'KES')[0].currency, 'KES');
+
     t('exactly enough is enough',
-        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '100' }) }).choice,
-        'float');
-
-    // The USD case the sandbox account made real: USD 5000, every other
-    // currency zero. Checking the NGN wallet for a Nigerian payout would
-    // report no float while the money to make it sat in USD — so the
-    // QUOTE decides which wallet, not an assumption about the corridor.
-    t('a NGN payout debited in USD checks USD',
-        decideSettlement('auto', { debitCurrency: 'USD', debitAmount: '100', balances: bal({ USD: '5000', NGN: '0' }) }).checked?.currency,
-        'USD');
+        decideSettlement('auto', {
+            candidates: [{ currency: 'USD', amount: '100' }], balances: bal({ USD: '100' }),
+        }).choice, 'float');
 
     // Refusals. Both branches move money, so a missing input is not a
     // reason to pick one.
@@ -178,17 +204,28 @@ const TS = '2026-12-30T00:00:00.000Z';
         try { decideSettlement('auto', check); return false; }
         catch (e) { return e instanceof SettlementUndecidable; }
     };
-    t('no debit field named → refuse',
-        undecidable({ debitCurrency: null, debitAmount: null, balances: bal({ USD: '5000' }) }), true);
-    t('balance absent → refuse, not zero',
-        undecidable({ debitCurrency: 'NGN', debitAmount: '10', balances: bal({ USD: '5000' }) }), true);
-    t('unparseable balance → refuse',
-        undecidable({ debitCurrency: 'USD', debitAmount: '10', balances: bal({ USD: 'n/a' }) }), true);
+    t('a quote naming no wallet → refuse',
+        undecidable({ candidates: [], balances: bal({ USD: '5000' }) }), true);
+    t('no balance for ANY candidate → refuse, not zero',
+        undecidable({ candidates: [{ currency: 'NGN', amount: '10' }], balances: bal({ USD: '5000' }) }),
+        true);
+    t('unparseable balances → refuse',
+        undecidable({ candidates: [{ currency: 'USD', amount: '10' }], balances: bal({ USD: 'n/a' }) }),
+        true);
 
     // A zero balance IS a balance, and means direct — unlike an absent one.
     t('zero is decidable',
-        decideSettlement('auto', { debitCurrency: 'NGN', debitAmount: '10', balances: bal({ NGN: '0' }) }).choice,
-        'direct');
+        decideSettlement('auto', {
+            candidates: [{ currency: 'NGN', amount: '10' }], balances: bal({ NGN: '0' }),
+        }).choice, 'direct');
+
+    // An absent wallet is skipped rather than counted as empty: the one we
+    // were not told about might be the one that pays.
+    t('an absent wallet does not veto a funded one',
+        decideSettlement('auto', {
+            candidates: [{ currency: 'GBP', amount: '5' }, { currency: 'USD', amount: '10' }],
+            balances: bal({ USD: '5000' }),
+        }).checked?.currency, 'USD');
 
     // The sandbox returned USD_FIAT beside a real USD. A map holding both
     // invites a lookup against the wrong one.

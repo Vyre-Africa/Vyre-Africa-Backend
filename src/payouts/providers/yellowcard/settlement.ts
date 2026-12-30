@@ -75,21 +75,26 @@ export function configuredMode(raw?: string): SettlementMode {
 
 export interface FloatCheck {
     /**
-     * Which wallet Yellow Card would debit, and how much, FROM THE QUOTE.
+     * The wallets Yellow Card MIGHT debit, from the quote.
      *
-     * The quote returns `amountDebitedLocal` when the payment comes out of
-     * the local-currency balance and `amountDebitedUSD` when it comes out
-     * of USD. Both are documented as conditional, so the quote — not a
-     * guess about which wallet a corridor uses — is what says which to
-     * check.
+     * ── Measured, 2026-12-30 ─────────────────────────────────────────
      *
-     * This matters on an account like the sandbox one, which held USD 5000
-     * and zero in all twenty-four other currencies: checking the NGN
-     * wallet for a Nigerian payout would report no float while the money
-     * to make it sat in USD.
+     * A KES quote returned amountDebitedLocal 204 AND amountDebitedUSD
+     * 1.58 — the same payment expressed twice, not a statement of which
+     * wallet pays. An earlier version of this file assumed exactly one
+     * would be present and read the local one first, which chose crypto
+     * settlement for a $1.58 payout while USD 5000 sat available.
+     *
+     * So both are candidates, and float is viable if ANY of them covers
+     * its own amount. Yellow Card picks; if it picks the empty one it
+     * answers INSUFFICIENT_BALANCE, which is a clean refusal rather than
+     * a wrong payout.
+     *
+     * Which one it actually picked comes back as `fiatWallet` on the send
+     * response. That is the measurement that would let this stop guessing,
+     * and until a real send has been seen it has not been made.
      */
-    debitCurrency: string | null;
-    debitAmount: string | null;
+    candidates: Array<{ currency: string; amount: string }>;
     /** Available balances by currency, from GET /business/account. */
     balances: Map<string, string>;
 }
@@ -120,71 +125,105 @@ export function decideSettlement(
 
     // ── auto ─────────────────────────────────────────────────────────
 
-    if (!check.debitCurrency || !check.debitAmount) {
+    if (!check.candidates.length) {
         throw new SettlementUndecidable(
             'The quote named neither amountDebitedLocal nor amountDebitedUSD, so there is no ' +
             'way to know which wallet would pay. Not guessing: both branches move money.',
         );
     }
 
-    const available = check.balances.get(check.debitCurrency);
-    if (available === undefined) {
-        throw new SettlementUndecidable(
-            `No balance was returned for ${check.debitCurrency}, the wallet this payout would ` +
-            `debit. A missing balance is not a zero balance.`,
-        );
+    const examined: Array<{ currency: string; available: string; needed: string }> = [];
+
+    for (const candidate of check.candidates) {
+        const available = check.balances.get(candidate.currency);
+
+        /**
+         * A missing balance is not a zero balance. It is skipped rather
+         * than counted as empty, because a wallet we were not told about
+         * might be the one that pays.
+         */
+        if (available === undefined) continue;
+
+        let have: Decimal;
+        let need: Decimal;
+        try {
+            have = new Decimal(available);
+            need = new Decimal(candidate.amount);
+        } catch {
+            continue;
+        }
+        if (!have.isFinite() || !need.isFinite()) continue;
+
+        examined.push({
+            currency: candidate.currency,
+            available: have.toString(),
+            needed: need.toString(),
+        });
+
+        /**
+         * `gte`, so a balance exactly equal to the debit uses float.
+         *
+         * Yellow Card re-applies rate and fees when the transaction is
+         * created — their quote says so — so an exact match can still come
+         * up short by submit time. Accepted rather than hidden behind a
+         * margin: a margin invented here is a number nobody chose, and
+         * what it prevents is a clean INSUFFICIENT_BALANCE, not a lost
+         * payout.
+         */
+        if (have.gte(need)) {
+            return {
+                choice: 'float',
+                reason: `${candidate.currency} float covers it (${have} ≥ ${need})`,
+                checked: examined[examined.length - 1],
+            };
+        }
     }
 
-    let have: Decimal;
-    let need: Decimal;
-    try {
-        have = new Decimal(available);
-        need = new Decimal(check.debitAmount);
-    } catch {
+    if (!examined.length) {
         throw new SettlementUndecidable(
-            `Could not read ${check.debitCurrency} balance "${available}" or debit ` +
-            `"${check.debitAmount}" as numbers.`,
+            `No balance was returned for any wallet this payout could debit ` +
+            `(${check.candidates.map((c) => c.currency).join(', ')}). ` +
+            `A missing balance is not a zero balance.`,
         );
-    }
-
-    if (!have.isFinite() || !need.isFinite()) {
-        throw new SettlementUndecidable(
-            `${check.debitCurrency} balance or debit amount is not a finite number.`,
-        );
-    }
-
-    const checked = {
-        currency: check.debitCurrency,
-        available: have.toString(),
-        needed: need.toString(),
-    };
-
-    /**
-     * `gte`, so a balance exactly equal to the debit uses float.
-     *
-     * Yellow Card applies the rate and fees AGAIN when the transaction is
-     * created — the quote says so explicitly — so an exact match can still
-     * come up short by the time it is submitted. That is a real risk and
-     * it is accepted here rather than hidden behind a margin: a margin
-     * invented in this file would be a number nobody chose, and the
-     * failure it prevents is a clean INSUFFICIENT_BALANCE from Yellow
-     * Card, not a lost payout.
-     */
-    if (have.gte(need)) {
-        return {
-            choice: 'float',
-            reason: `${checked.currency} float covers it (${checked.available} ≥ ${checked.needed})`,
-            checked,
-        };
     }
 
     return {
         choice: 'direct',
         reason:
-            `${checked.currency} float is short (${checked.available} < ${checked.needed}), ` +
-            `settling in crypto instead`,
-        checked,
+            `no float covers it (${examined.map((e) => `${e.currency} ${e.available} < ${e.needed}`)
+                .join('; ')}), settling in crypto instead`,
+        checked: examined[0],
     };
+}
+
+/**
+ * The wallets a quote says could fund the payout.
+ *
+ * Shared, because the adapter and the probe reading the same quote
+ * differently is how a dry run reassures you about a decision the real
+ * send will not make.
+ */
+export function candidatesFromQuote(
+    quote: any,
+    localCurrency: string,
+): Array<{ currency: string; amount: string }> {
+    const out: Array<{ currency: string; amount: string }> = [];
+
+    /**
+     * USD first. Yellow Card's base currency is USD and a partner is far
+     * likelier to hold a USD balance than twenty-four local ones — the
+     * sandbox account holds USD 5000 and zero in every other currency. If
+     * both wallets could cover it, checking USD first reports the one
+     * that actually has money in it.
+     */
+    if (quote?.amountDebitedUSD !== undefined) {
+        out.push({ currency: 'USD', amount: String(quote.amountDebitedUSD) });
+    }
+    if (quote?.amountDebitedLocal !== undefined) {
+        out.push({ currency: localCurrency.toUpperCase(), amount: String(quote.amountDebitedLocal) });
+    }
+
+    return out;
 }
 
 /**

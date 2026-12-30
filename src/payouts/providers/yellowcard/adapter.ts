@@ -28,8 +28,8 @@ import {
     toSendBody, toPayoutStatus, feeFrom, countryFor,
 } from './mapper';
 import {
-    configuredMode, decideSettlement, balancesByCurrency, SettlementUndecidable,
-    type SettlementDecision,
+    configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
+    SettlementUndecidable, type SettlementDecision,
 } from './settlement';
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -191,9 +191,7 @@ async function resolveSettlement(
     const mode = configuredMode();
 
     if (mode !== 'auto') {
-        return decideSettlement(mode, {
-            debitCurrency: null, debitAmount: null, balances: new Map(),
-        });
+        return decideSettlement(mode, { candidates: [], balances: new Map() });
     }
 
     /**
@@ -216,16 +214,8 @@ async function resolveSettlement(
 
     const balances = balancesByCurrency(await getAccounts());
 
-    const debitLocal = quote?.amountDebitedLocal;
-    const debitUsd = quote?.amountDebitedUSD;
-
     return decideSettlement('auto', {
-        debitCurrency: debitLocal !== undefined
-            ? req.money.currency.toUpperCase()
-            : debitUsd !== undefined ? 'USD' : null,
-        debitAmount: debitLocal !== undefined
-            ? String(debitLocal)
-            : debitUsd !== undefined ? String(debitUsd) : null,
+        candidates: candidatesFromQuote(quote, req.money.currency),
         balances,
     });
 }
