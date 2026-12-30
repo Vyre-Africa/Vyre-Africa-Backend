@@ -418,8 +418,15 @@ const TS = '2026-12-30T00:00:00.000Z';
         // A company has no date of birth.
         t('no dob on an institution', 'dob' in inst, false);
 
-        // The customer's details are NOT filed in institution mode.
-        t('the customer is not the sender', inst.name, 'Vyre Africa Ltd');
+        // No `name` at all. Their schema calls it "Full legal name of the
+        // sender" — a natural person — and sending one alongside the
+        // business fields made a send refuse for a missing dob, which is
+        // a retail field. The request must not look retail.
+        t('no person name on an institution', 'name' in inst, false);
+
+        // And certainly not the customer's: in institution mode the
+        // customer does not appear in the sender at all.
+        t('the customer is not the sender', inst.businessName, 'Vyre Africa Ltd');
 
         Object.assign(env, {
             YELLOWCARD_BUSINESS_NAME: saved.n, YELLOWCARD_BUSINESS_ID: saved.i,
