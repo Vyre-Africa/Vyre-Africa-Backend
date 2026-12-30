@@ -12,6 +12,7 @@ import type {
 } from '../../core/types';
 import { PayoutError } from '../../core/errors';
 import { CURRENCIES } from '../../core/currencies';
+import { buildSender } from './sender';
 
 /* ═══════════════════════════════════════════════════════════════════════
    Country
@@ -74,6 +75,60 @@ export function amountFields(money: Money): { localAmount: number } {
         });
     }
     return { localAmount: n };
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Date of birth
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * ISO `1990-05-14` → Yellow Card's `05/14/1990`.
+ *
+ * Their format is MM/DD/YYYY — American order — and the example in their
+ * schema is `05/14/1990`, which is the 14th of May. Every corridor this
+ * serves writes dates DD/MM/YYYY, so a date of birth passed through
+ * unconverted is either refused or, worse, accepted as a different date:
+ * 05/06/1990 is June 5th to them and the 5th of June to nobody here.
+ *
+ * Only ISO is accepted as input. A slashed string is REJECTED rather than
+ * parsed, because `05/06/1990` cannot be told apart from itself — there is
+ * no way to know which half is the month, and guessing produces a
+ * travel-rule record with the wrong date of birth on it.
+ */
+export function toYcDob(iso: string): string {
+    const value = iso.trim();
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+
+    if (!match) {
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            'Date of birth must be ISO format (YYYY-MM-DD).',
+            {
+                detail:
+                    `Got "${value}". A slashed date is refused on purpose: 05/06/1990 could ` +
+                    `be May 6th or June 5th, and Yellow Card wants MM/DD/YYYY while every ` +
+                    `corridor here writes DD/MM/YYYY.`,
+            },
+        );
+    }
+
+    const [, year, month, day] = match;
+
+    // A real date, not merely a well-shaped string: 2000-02-31 matches the
+    // pattern and is not a day.
+    const asDate = new Date(`${year}-${month}-${day}T00:00:00Z`);
+    if (
+        Number.isNaN(asDate.getTime()) ||
+        asDate.getUTCFullYear() !== Number(year) ||
+        asDate.getUTCMonth() + 1 !== Number(month) ||
+        asDate.getUTCDate() !== Number(day)
+    ) {
+        throw new PayoutError('INVALID_REQUEST', `"${value}" is not a real date.`, {
+            detail: 'The shape is right but the day does not exist.',
+        });
+    }
+
+    return `${month}/${day}/${year}`;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -262,24 +317,6 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
         );
     }
 
-    /**
-     * Yellow Card refuses a send with no sender phone. Checked here so the
-     * error names the field, rather than arriving as a validation error
-     * after a round trip.
-     */
-    const senderPhone = (req.customer.phone ?? '').trim();
-    if (!senderPhone) {
-        throw new PayoutError(
-            'INVALID_REQUEST',
-            'Yellow Card needs the sender\'s phone number.',
-            {
-                detail:
-                    'customer.phone is required, in international format (+234…). ' +
-                    'Yellow Card refuses with "missing phone in sender".',
-            },
-        );
-    }
-
     const body: Record<string, unknown> = {
         sequenceId: req.reference,
         channelType: accountType,
@@ -300,22 +337,10 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
         /**
          * The originating party.
          *
-         * `phone` is required — measured as `missing phone in sender` on
-         * 2026-12-30 — and is checked above so the refusal names it.
-         *
-         * `country` here is the PAYOUT's country, which is very likely
-         * wrong for a cross-border remittance: a Nigerian sending to a
-         * Kenyan wallet is in NG, not KE. It stands only because nothing
-         * upstream carries the sender's own country yet, and it is called
-         * out rather than left to look deliberate — this field feeds
-         * travel-rule reporting at a regulated counterparty.
+         * Built by sender.ts, which decides between the institution and
+         * the end customer — a compliance choice, not a mapping one.
          */
-        sender: {
-            name: req.customer.name,
-            email: req.customer.email,
-            phone: senderPhone,
-            country,
-        },
+        sender: buildSender(req.customer, country),
 
         destination: {
             accountNumber,

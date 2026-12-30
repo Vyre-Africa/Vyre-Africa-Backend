@@ -243,10 +243,24 @@ const TS = '2026-12-30T00:00:00.000Z';
 {
     const m = require('../../payouts/providers/yellowcard/mapper');
 
+    /**
+     * toSendBody builds a sender, and the default mode is `institution`,
+     * which refuses unless the business is configured. Set here so these
+     * tests exercise the MAPPING rather than the compliance config —
+     * which has its own block above.
+     */
+    process.env.YELLOWCARD_BUSINESS_NAME = 'Vyre Africa Ltd';
+    process.env.YELLOWCARD_BUSINESS_ID = 'RC-TEST';
+    process.env.YELLOWCARD_BUSINESS_COUNTRY = 'NG';
+    process.env.YELLOWCARD_BUSINESS_PHONE = '+2348000000000';
+
     const req = (over: any = {}) => ({
         reference: 'vyre-1',
         money: { amount: '160000', currency: 'NGN' },
-        customer: { name: 'Ada Okafor', email: 'ada@example.com', phone: '+2348031234567' },
+        customer: {
+            name: 'Ada Okafor', email: 'ada@example.com',
+            phone: '+2348031234567', dob: '1990-05-14',
+        },
         destination: { kind: 'bank', bank: '011', account: '0123456789',
                        accountName: 'Chidi Okonkwo' },
         ...over,
@@ -352,29 +366,162 @@ const TS = '2026-12-30T00:00:00.000Z';
         t('whitespace is not a name', blank, true);
     }
 
+    // ── Who is filed as the sender ───────────────────────────────────
+    //
+    // Yellow Card's `sender` carries a travel-rule record. Vyre files as
+    // an INSTITUTION, so every payout names Vyre Africa Ltd with its
+    // registration number, and Yellow Card sees one counterparty rather
+    // than a different natural person each time.
+    {
+        const sender = require('../../payouts/providers/yellowcard/sender');
+        const env = process.env;
+
+        t('institution is the default', sender.senderMode(undefined), 'institution');
+        t('customer can be chosen', sender.senderMode('customer'), 'customer');
+
+        // A typo must not quietly file the other kind of record.
+        let threw = false;
+        try { sender.senderMode('instutution'); } catch { threw = true; }
+        t('a typo throws', threw, true);
+
+        // Nothing is invented. A registration number guessed into a
+        // travel-rule record is a fabricated compliance fact filed under
+        // Vyre's name.
+        const saved = {
+            n: env.YELLOWCARD_BUSINESS_NAME, i: env.YELLOWCARD_BUSINESS_ID,
+            c: env.YELLOWCARD_BUSINESS_COUNTRY, p: env.YELLOWCARD_BUSINESS_PHONE,
+        };
+        delete env.YELLOWCARD_BUSINESS_NAME; delete env.YELLOWCARD_BUSINESS_ID;
+        delete env.YELLOWCARD_BUSINESS_COUNTRY; delete env.YELLOWCARD_BUSINESS_PHONE;
+
+        let detail = '';
+        try { sender.buildSender({ name: 'x', email: 'x@y.z' }, 'KE', 'institution'); }
+        catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+        t('refuses an unconfigured institution', detail.includes('YELLOWCARD_BUSINESS_ID'), true);
+        t('and names every missing field', detail.includes('YELLOWCARD_BUSINESS_NAME'), true);
+
+        // A name without a registration number is not an institution.
+        env.YELLOWCARD_BUSINESS_NAME = 'Vyre Africa Ltd';
+        env.YELLOWCARD_BUSINESS_COUNTRY = 'NG';
+        env.YELLOWCARD_BUSINESS_PHONE = '+2348031234567';
+        let noId = '';
+        try { sender.buildSender({ name: 'x', email: 'x@y.z' }, 'KE', 'institution'); }
+        catch (e: any) { noId = String(e?.meta?.detail ?? ''); }
+        t('a name alone is refused', noId.includes('YELLOWCARD_BUSINESS_ID'), true);
+
+        env.YELLOWCARD_BUSINESS_ID = 'RC-1234567';
+        const inst = sender.buildSender({ name: 'Ada', email: 'a@b.c' }, 'KE', 'institution');
+        t('files the business name', inst.businessName, 'Vyre Africa Ltd');
+        t('and its registration number', inst.businessId, 'RC-1234567');
+        // The institution's own country, never the payout's.
+        t('and its own country, not the payout\'s', inst.country, 'NG');
+        // A company has no date of birth.
+        t('no dob on an institution', 'dob' in inst, false);
+
+        // The customer's details are NOT filed in institution mode.
+        t('the customer is not the sender', inst.name, 'Vyre Africa Ltd');
+
+        Object.assign(env, {
+            YELLOWCARD_BUSINESS_NAME: saved.n, YELLOWCARD_BUSINESS_ID: saved.i,
+            YELLOWCARD_BUSINESS_COUNTRY: saved.c, YELLOWCARD_BUSINESS_PHONE: saved.p,
+        });
+    }
+
     // ── The sender's phone, which Yellow Card requires ───────────────
     //
     // Measured 2026-12-30: `PaymentValidationError — missing phone in
     // sender`. Kora has never asked for one, which is why the field did
     // not exist on PayoutCustomer.
     {
-        const noPhone = req({ customer: { name: 'Ada Okafor', email: 'ada@example.com' } });
+        const s2 = require('../../payouts/providers/yellowcard/sender');
         let detail = '';
-        try { m.toSendBody(noPhone, { directSettlement: false }); }
-        catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+        try {
+            s2.buildSender({ name: 'Ada Okafor', email: 'ada@example.com', dob: '1990-05-14' },
+                'KE', 'customer');
+        } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
 
         t('refused without a sender phone', detail.includes('customer.phone'), true);
         t('and quotes their wording', detail.includes('missing phone in sender'), true);
 
-        const withPhone: any = m.toSendBody(req(), { directSettlement: false });
-        t('and travels when given', withPhone.sender.phone, '+2348031234567');
+        const withPhone = s2.buildSender(
+            { name: 'Ada', email: 'a@b.c', phone: '+2348031234567', dob: '1990-05-14' },
+            'KE', 'customer');
+        t('and travels when given', withPhone.phone, '+2348031234567');
 
         let blank = false;
         try {
-            m.toSendBody(req({ customer: { name: 'A', email: 'a@b.c', phone: '  ' } }),
-                { directSettlement: false });
+            s2.buildSender({ name: 'A', email: 'a@b.c', phone: '  ', dob: '1990-05-14' },
+                'KE', 'customer');
         } catch { blank = true; }
         t('whitespace is not a phone', blank, true);
+    }
+
+    // ── Date of birth: MM/DD/YYYY, which is not how anyone here writes it
+    //
+    // Yellow Card's schema example is 05/14/1990 — the 14th of May, in
+    // American order. Every corridor this serves writes DD/MM/YYYY, so an
+    // unconverted date is refused or, worse, accepted as a different day.
+    {
+        t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
+        t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
+
+        // In institution mode the body carries no dob at all — a company
+        // does not have one. The conversion is tested directly above.
+        const body: any = m.toSendBody(req(), { directSettlement: false });
+        t('an institutional sender has no dob', 'dob' in body.sender, false);
+
+        // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
+        // to them and the 5th of June here, and nothing in the string says
+        // which was meant.
+        let detail = '';
+        try { m.toYcDob('05/06/1990'); } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
+        t('a slashed date is refused', detail.includes('May 6th or June 5th'), true);
+
+        for (const bad of ['14/05/1990', '1990/05/14', '1990-5-4', 'yesterday', '']) {
+            let threw = false;
+            try { m.toYcDob(bad); } catch { threw = true; }
+            t(`"${bad}" is rejected`, threw, true);
+        }
+
+        // Well-shaped but not a day.
+        let impossible = false;
+        try { m.toYcDob('2000-02-31'); } catch { impossible = true; }
+        t('2000-02-31 is not a date', impossible, true);
+        t('but 2000-02-29 is', m.toYcDob('2000-02-29'), '02/29/2000');
+
+        // A missing dob is refused in CUSTOMER mode, where the sender is
+        // a natural person. Institution mode never asks: a company has no
+        // date of birth.
+        const s3 = require('../../payouts/providers/yellowcard/sender');
+        let d2 = '';
+        try {
+            s3.buildSender({ name: 'A', email: 'a@b.c', phone: '+234803' }, 'KE', 'customer');
+        } catch (e: any) { d2 = String(e?.meta?.detail ?? ''); }
+        t('refused without a dob', d2.includes('customer.dob'), true);
+        t('quoting their wording', d2.includes('missing dob in sender'), true);
+
+        // And the customer path still converts it.
+        const asPerson = s3.buildSender(
+            { name: 'Ada', email: 'a@b.c', phone: '+234803', dob: '1990-05-14', country: 'NG' },
+            'KE', 'customer');
+        t('customer mode files the converted dob', asPerson.dob, '05/14/1990');
+        t('and the person, not the business', asPerson.name, 'Ada');
+    }
+
+    // ── Sender country ───────────────────────────────────────────────
+    {
+        // Institution mode files the BUSINESS's country, never the
+        // payout's — Vyre is in NG whatever corridor the money goes down.
+        const ke: any = m.toSendBody(
+            req({ money: { amount: '1000', currency: 'KES' },
+                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
+                                 accountName: 'W K' } }),
+            { directSettlement: false, destination: { networkId: 'n' } });
+
+        t('the payout is in KE', ke.country, 'KE');
+        t('the sender is in NG', ke.sender.country, 'NG');
+        t('and is the business', ke.sender.businessName, 'Vyre Africa Ltd');
+        t('with its registration number', ke.sender.businessId, 'RC-TEST');
     }
 
     // ── reason is a closed enum, not free text ───────────────────────
