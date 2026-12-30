@@ -93,7 +93,7 @@ async function main() {
 
     if (!isConfigured()) {
         console.log(`${line}\n  ✗ No credentials.\n`);
-        console.log('    Set YELLOWCARD_API_KEY_ID and YELLOWCARD_API_SECRET to go further.');
+        console.log('    Set YELLOWCARD_PUBLIC_KEY and YELLOWCARD_SECRET_KEY to go further.');
         console.log('    Everything below needs a signed request.\n');
         nodeProcess.exit(1);
     }

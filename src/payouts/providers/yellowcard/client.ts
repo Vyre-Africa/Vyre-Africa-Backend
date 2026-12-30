@@ -66,8 +66,14 @@ function baseUrl(): string {
 }
 
 function credentials(): { keyId: string; secret: string } {
-    const keyId = process.env.YELLOWCARD_API_KEY_ID || '';
-    const secret = process.env.YELLOWCARD_API_SECRET || '';
+    /**
+     * YELLOWCARD_PUBLIC_KEY is Yellow Card's `apiKeyId` — the half that
+     * travels in the Authorization header in clear, which is why "public"
+     * is a fair name for it. YELLOWCARD_SECRET_KEY is the HMAC secret and
+     * never leaves this process.
+     */
+    const keyId = process.env.YELLOWCARD_PUBLIC_KEY || '';
+    const secret = process.env.YELLOWCARD_SECRET_KEY || '';
     return { keyId, secret };
 }
 
@@ -201,7 +207,7 @@ export async function call<T = any>(req: YcRequest): Promise<T> {
     if (!isConfigured()) {
         throw new PayoutError(
             'PROVIDER_CREDENTIALS',
-            'Yellow Card is not configured: set YELLOWCARD_API_KEY_ID and YELLOWCARD_API_SECRET.',
+            'Yellow Card is not configured: set YELLOWCARD_PUBLIC_KEY and YELLOWCARD_SECRET_KEY.',
             { detail: req.path },
         );
     }
