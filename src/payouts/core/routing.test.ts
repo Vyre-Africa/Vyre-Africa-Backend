@@ -13,7 +13,7 @@
 // engineer told "not available" about a missing table entry reads adapter
 // code for an afternoon.
 
-import { PAYOUT_CONFIG, type CurrencyPayoutConfig } from '../config/payouts.config';
+import { PAYOUT_CONFIG, resolveCorridor, countriesFor, type CurrencyPayoutConfig } from '../config/payouts.config';
 import type { CurrencyCode } from './currencies';
 import { PayoutError } from './errors';
 import { corridor, type DestinationKind, type PayoutCapabilities, type PayoutProvider } from './port';
@@ -778,6 +778,94 @@ check('reports every problem, not just the first', () => {
 /* ── report ──────────────────────────────────────────────────────────── */
 
 console.log(`\n${pass} passed, ${failures.length} failed\n`);
+/* ═══════════════════════════════════════════════════════════════════════
+   A currency is not a corridor
+   ═══════════════════════════════════════════════════════════════════════ */
+//
+// XOF is legal tender in five countries and XAF in three. Measured at
+// Yellow Card on 2026-12-30, Côte d'Ivoire's mobile-money collection was
+// down while Senegal's was up — same currency, same minute. A payout that
+// resolves the wrong one does not fail; it reaches a rail in the wrong
+// country.
+
+check('a single-country currency ignores any country', () => {
+    const a = resolveCorridor('NGN');
+    const b = resolveCorridor('NGN', 'GH');
+    eq(a.entry?.enabled, b.entry?.enabled, 'NGN resolves the same either way');
+    eq(a.reason, undefined, 'and needs no country');
+});
+
+check('a multi-country currency REFUSES without a country', () => {
+    const { entry, reason } = resolveCorridor('XOF');
+    eq(entry, null, 'no entry');
+    eq(typeof reason, 'string', 'with a reason');
+    // The reason must NAME the countries, or the caller cannot fix it.
+    eq(reason!.includes('SN') && reason!.includes('CI'), true, 'naming the options');
+});
+
+check('and refuses a country it does not have', () => {
+    const { entry, reason } = resolveCorridor('XOF', 'GH');
+    eq(entry, null, 'Ghana is not a XOF country here');
+    eq(reason!.includes('GH'), true, 'says which was asked for');
+});
+
+check('a known country resolves', () => {
+    const { entry, reason } = resolveCorridor('XOF', 'SN');
+    eq(reason, undefined, 'no refusal');
+    eq(entry !== null, true, 'resolves');
+});
+
+check('country is case- and space-insensitive', () => {
+    eq(resolveCorridor('XOF', ' sn ').entry !== null, true, 'lowercase, padded');
+});
+
+check('a country inherits route and cap where it is silent', () => {
+    const sn = resolveCorridor('XOF', 'SN').entry!;
+    eq(sn.maxPerPayout, '500', 'cap inherited from the currency');
+    // SN states no route of its own, so it takes the currency's — which
+    // covers both kinds.
+    eq(typeof sn.route, 'object', 'route inherited');
+});
+
+check('and overrides where it speaks', () => {
+    const bf = resolveCorridor('XOF', 'BF').entry!;
+    // Burkina Faso answered on mobile money only, so its route says so and
+    // must NOT inherit the currency's wider one.
+    eq(JSON.stringify(bf.route), JSON.stringify({ mobileMoney: 'yellowcard' }), 'momo only');
+});
+
+check('enabled is NEVER inherited', () => {
+    // The currency being on must not turn a country on: adding a country
+    // to a live currency would otherwise enable it by accident.
+    const entry = resolveCorridor('XOF', 'SN').entry!;
+    eq(entry.enabled, false, 'country decides its own enabled');
+});
+
+check('countriesFor lists them, and is empty for single-country', () => {
+    eq(countriesFor('XOF'), ['BF', 'BJ', 'CI', 'SN', 'TG'], 'XOF spans five');
+    eq(countriesFor('XAF'), ['CG', 'CM', 'GA'], 'XAF spans three');
+    eq(countriesFor('NGN'), [], 'NGN is one country');
+});
+
+check('corridorState reports a missing country as NOT_ENABLED', () => {
+    // Not UNKNOWN: the currency IS known, the request just has not said
+    // where the money is going.
+    eq(corridorState('XOF', 'mobileMoney'), 'NOT_ENABLED', 'no country');
+    eq(corridorState('XOF', 'mobileMoney', 'SN'), 'NOT_ENABLED', 'and still off once named');
+});
+
+check('providerFor explains WHICH problem it hit', () => {
+    let detail = '';
+    try {
+        providerFor('XOF', 'mobileMoney');
+    } catch (err: any) {
+        detail = String(err?.meta?.detail ?? '');
+    }
+    // "named no country" must not read as "unsupported currency" — they
+    // are different bugs with different fixes.
+    eq(detail.includes('several countries'), true, 'names the real cause');
+});
+
 if (failures.length) {
     for (const f of failures) console.log(`  - ${f}`);
     process.exit(1);

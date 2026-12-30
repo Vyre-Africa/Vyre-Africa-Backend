@@ -21,7 +21,7 @@
 // customer is told "coming soon" about a currency that is actually down.
 
 import config from '../../config/env.config';
-import { PAYOUT_CONFIG, type Route } from '../config/payouts.config';
+import { PAYOUT_CONFIG, resolveCorridor, type Route } from '../config/payouts.config';
 import { CURRENCIES, isCurrencyCode, type CurrencyCode, type DestinationKind } from './currencies';
 import { PayoutError } from './errors';
 import clog from './log';
@@ -232,12 +232,17 @@ export type CorridorState = 'LIVE' | 'DISABLED' | 'NOT_ENABLED' | 'UNROUTED' | '
 export function assignedProviderName(
     currency: string,
     kind: DestinationKind,
+    country?: string,
 ): ProviderName | null {
     const code = currency.toUpperCase();
-    return isCurrencyCode(code) ? assignedProvider(code, kind) : null;
+    return isCurrencyCode(code) ? assignedProvider(code, kind, country) : null;
 }
 
-function assignedProvider(code: CurrencyCode, kind: DestinationKind): ProviderName | null {
+function assignedProvider(
+    code: CurrencyCode,
+    kind: DestinationKind,
+    country?: string,
+): ProviderName | null {
     const o = env().routes;
 
     // Most specific wins: an override for one kind beats one for the whole
@@ -248,7 +253,13 @@ function assignedProvider(code: CurrencyCode, kind: DestinationKind): ProviderNa
     const perCurrency = o.get(code);
     if (perCurrency) return perCurrency;
 
-    const entry = PAYOUT_CONFIG[code];
+    /**
+     * `resolveCorridor`, not a bare index, so a currency spanning several
+     * countries cannot be routed without one. An override above still
+     * wins — it is an operator naming a provider explicitly, and that
+     * remains more specific than the table.
+     */
+    const { entry } = resolveCorridor(code, country);
     if (!entry) return null;
 
     return routeFor(entry.route, kind);
@@ -272,15 +283,22 @@ function routeFor(route: Route, kind: DestinationKind): ProviderName | null {
  * mistake. Harmless, but worth knowing before trusting one to explain the
  * other.
  */
-export function corridorState(currency: string, kind: DestinationKind): CorridorState {
+export function corridorState(
+    currency: string,
+    kind: DestinationKind,
+    country?: string,
+): CorridorState {
     const code = currency.toUpperCase();
     if (!isCurrencyCode(code)) return 'UNKNOWN';
     if (env().disabled.has(code)) return 'DISABLED';
 
-    const entry = PAYOUT_CONFIG[code];
+    // A multi-country currency with no country reads as NOT_ENABLED rather
+    // than UNKNOWN: the currency is known, this request just has not said
+    // where it is going.
+    const { entry } = resolveCorridor(code, country);
     if (!entry?.enabled) return 'NOT_ENABLED';
 
-    const assigned = assignedProvider(code, kind);
+    const assigned = assignedProvider(code, kind, country);
     if (!assigned) return 'UNROUTED';
 
     const provider = providers.get(assigned);
@@ -301,7 +319,11 @@ export function corridorState(currency: string, kind: DestinationKind): Corridor
  * whoever happens to be first, and the first time anyone notices is when
  * money has already moved through a provider that was never chosen for it.
  */
-export function providerFor(currency: string, kind: DestinationKind): PayoutProvider {
+export function providerFor(
+    currency: string,
+    kind: DestinationKind,
+    country?: string,
+): PayoutProvider {
     const code = currency.toUpperCase();
 
     if (!isCurrencyCode(code)) {
@@ -323,20 +345,28 @@ export function providerFor(currency: string, kind: DestinationKind): PayoutProv
         );
     }
 
-    const entry = PAYOUT_CONFIG[code];
+    const { entry, reason } = resolveCorridor(code, country);
     if (!entry?.enabled) {
         throw new PayoutError(
             'INVALID_DESTINATION',
             `${currencyName(code)} payouts are not available yet.`,
             {
-                detail: entry
-                    ? `${code} is configured with enabled: false in payouts.config.ts.`
-                    : `${code} has no entry in payouts.config.ts.`,
+                /**
+                 * `reason` when resolveCorridor has one — it knows the
+                 * difference between "no entry", "this country is not
+                 * configured" and "the request named no country at all",
+                 * and the last of those is a caller bug that would
+                 * otherwise read as an unsupported currency.
+                 */
+                detail: reason
+                    ?? (entry
+                        ? `${code} is configured with enabled: false in payouts.config.ts.`
+                        : `${code} has no entry in payouts.config.ts.`),
             },
         );
     }
 
-    const assigned = assignedProvider(code, kind);
+    const assigned = assignedProvider(code, kind, country);
     if (!assigned) {
         const servedKinds = ALL_KINDS.filter((k) => routeFor(entry.route, k));
         throw new PayoutError(
