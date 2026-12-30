@@ -121,23 +121,30 @@ function institutionSender(): YcSender {
      * configured, and absent configuration this refuses with the whole
      * story rather than inventing a date.
      */
+    /**
+     * ── On the date of birth, deliberately absent ────────────────────
+     *
+     * Sandbox refuses an institutional send with `missing dob in sender`,
+     * and removing `name` is refused with `missing name in sender`. So on
+     * that host there is no shape that satisfies the validator without a
+     * retail field.
+     *
+     * It is not supplied anyway. A company has no date of birth, and the
+     * only one that could go here belongs to a natural person who is not
+     * the sender — filing that against a corporate payment is a
+     * misstatement to a regulated counterparty, not a workaround. Vyre's
+     * MLRO's position is that dob is a retail field and the sandbox is
+     * likely inconsistent with the documented institutional shape.
+     *
+     * So this builds what the documentation describes and lets the
+     * sandbox refuse. If Yellow Card confirm a dob is genuinely required
+     * on a corporate sender, that is a compliance decision with an
+     * answer — whose — and it can be configured then.
+     *
+     * YELLOWCARD_BUSINESS_DOB exists as an escape hatch for a deployment
+     * that has been told to send one. It is never defaulted.
+     */
     const dob = (process.env.YELLOWCARD_BUSINESS_DOB ?? '').trim();
-
-    if (!dob) {
-        throw new PayoutError(
-            'INVALID_REQUEST',
-            'Yellow Card requires a date of birth on the sender, which an institution has not.',
-            {
-                detail:
-                    'Measured: with businessName and businessId set, a send is still refused ' +
-                    'for "missing dob in sender"; removing name is refused for "missing name ' +
-                    'in sender". Their validator wants the retail set regardless. Either ask ' +
-                    'Yellow Card to enable institutional sending on the account, or set ' +
-                    'YELLOWCARD_BUSINESS_DOB to the authorised representative\'s date of ' +
-                    'birth (ISO YYYY-MM-DD) — a compliance decision, not a default.',
-            },
-        );
-    }
 
     return {
         /**
@@ -151,7 +158,7 @@ function institutionSender(): YcSender {
         businessId,
         country,
         phone,
-        dob: toYcDob(dob),
+        ...(dob ? { dob: toYcDob(dob) } : {}),
         ...(process.env.YELLOWCARD_BUSINESS_EMAIL
             ? { email: process.env.YELLOWCARD_BUSINESS_EMAIL.trim() } : {}),
         ...(process.env.YELLOWCARD_BUSINESS_ADDRESS

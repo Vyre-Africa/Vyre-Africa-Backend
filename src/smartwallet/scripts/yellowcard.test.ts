@@ -253,7 +253,6 @@ const TS = '2026-12-30T00:00:00.000Z';
     process.env.YELLOWCARD_BUSINESS_ID = 'RC-TEST';
     process.env.YELLOWCARD_BUSINESS_COUNTRY = 'NG';
     process.env.YELLOWCARD_BUSINESS_PHONE = '+2348000000000';
-    process.env.YELLOWCARD_BUSINESS_DOB = '1985-03-06';
 
     const req = (over: any = {}) => ({
         reference: 'vyre-1',
@@ -410,23 +409,23 @@ const TS = '2026-12-30T00:00:00.000Z';
         catch (e: any) { noId = String(e?.meta?.detail ?? ''); }
         t('a name alone is refused', noId.includes('YELLOWCARD_BUSINESS_ID'), true);
 
-        env.YELLOWCARD_BUSINESS_ID = 'RC-1234567';
-
-        // Measured: Yellow Card wants a dob even with business fields set,
-        // and refuses for a missing name without one. Both are required,
-        // so an institution with no configured dob is refused here with
-        // the whole story rather than having a date invented for it.
+        // A company has no date of birth, and the only one that could go
+        // here belongs to a natural person who is not the sender. None is
+        // sent, and none is invented, whatever the sandbox asks for.
         const savedDob = env.YELLOWCARD_BUSINESS_DOB;
         delete env.YELLOWCARD_BUSINESS_DOB;
-        let noDob = '';
-        try { sender.buildSender({ name: 'x', email: 'x@y.z' }, 'KE', 'institution'); }
-        catch (e: any) { noDob = String(e?.meta?.detail ?? ''); }
-        t('refused without a configured dob', noDob.includes('YELLOWCARD_BUSINESS_DOB'), true);
-        t('and explains it was measured', noDob.includes('missing dob in sender'), true);
-        t('and offers the other route', noDob.includes('institutional sending'), true);
 
-        env.YELLOWCARD_BUSINESS_DOB = savedDob ?? '1985-03-06';
+        env.YELLOWCARD_BUSINESS_ID = 'RC-1234567';
         const inst = sender.buildSender({ name: 'Ada', email: 'a@b.c' }, 'KE', 'institution');
+        t('no dob on an institution', 'dob' in inst, false);
+
+        // The escape hatch exists for a deployment that has been TOLD to
+        // send one, and is never defaulted.
+        env.YELLOWCARD_BUSINESS_DOB = '1985-03-06';
+        const withDob = sender.buildSender({ name: 'Ada', email: 'a@b.c' }, 'KE', 'institution');
+        t('but travels when configured', withDob.dob, '03/06/1985');
+        if (savedDob === undefined) delete env.YELLOWCARD_BUSINESS_DOB;
+        else env.YELLOWCARD_BUSINESS_DOB = savedDob;
         t('files the business name', inst.businessName, 'Vyre Africa Ltd');
         t('and its registration number', inst.businessId, 'RC-1234567');
         // The institution's own country, never the payout's.
@@ -437,7 +436,7 @@ const TS = '2026-12-30T00:00:00.000Z';
         // in sender`. It carries the business name so the filing reads
         // consistently with businessName.
         t('name is the business name', inst.name, 'Vyre Africa Ltd');
-        t('and the dob is converted', inst.dob, '03/06/1985');
+
 
         // And certainly not the customer's: in institution mode the
         // customer does not appear in the sender at all.
@@ -487,10 +486,9 @@ const TS = '2026-12-30T00:00:00.000Z';
         t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
         t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
 
-        // Measured: Yellow Card wants a dob even on an institutional
-        // sender, so the configured one is carried and converted.
+        // Nothing is sent, because nothing is configured by default.
         const body: any = m.toSendBody(req(), { directSettlement: false });
-        t('the body carries their format', body.sender.dob, '03/06/1985');
+        t('no dob reaches the body', 'dob' in body.sender, false);
 
         // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
         // to them and the 5th of June here, and nothing in the string says
