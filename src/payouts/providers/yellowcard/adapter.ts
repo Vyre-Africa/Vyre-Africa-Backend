@@ -21,6 +21,7 @@ import { PayoutError } from '../../core/errors';
 import clog from '../../core/log';
 import {
     call, getChannels, getNetworks, getAccounts, isApiUsable, isConfigured,
+    findNetworkIn, limitProblem,
     type YcNetwork,
 } from './client';
 import {
@@ -126,20 +127,8 @@ async function findNetwork(
     hint: string | undefined,
     kind: DestinationKind,
 ): Promise<YcNetwork | null> {
-    if (!hint) return null;
-
-    const want = hint.trim().toUpperCase();
-    const all = (await networksFor(country)).filter((n) => n.status === 'active');
-
-    const wantKind = kind === 'bank' ? 'bank' : 'momo';
-    const candidates = all.filter((n) => !n.channelType || n.channelType === wantKind);
-
-    return (
-        candidates.find((n) => (n.code ?? '').toUpperCase() === want) ??
-        candidates.find((n) => n.name.toUpperCase() === want) ??
-        candidates.find((n) => n.name.toUpperCase().includes(want)) ??
-        null
-    );
+    const networks = await networksFor(country);
+    return findNetworkIn(networks, hint, kind === 'bank' ? 'bank' : 'momo');
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -153,23 +142,43 @@ async function findNetwork(
  * refusal we can give here names the actual problem — "no active rail" —
  * while theirs would be a validation error about a channel.
  */
-async function hasLivePayoutChannel(
-    country: string, currency: string, kind: DestinationKind,
-): Promise<boolean> {
+async function payoutChannelProblem(
+    country: string, currency: string, kind: DestinationKind, amount: number,
+): Promise<string | null> {
     const wantType = kind === 'bank' ? 'bank' : 'momo';
     const channels = await getChannels(country);
 
-    return channels.some(
+    const forCorridor = channels.filter(
         (c) =>
             c.currency?.toUpperCase() === currency.toUpperCase() &&
             c.rampType === 'withdraw' &&
-            isApiUsable(c) &&
             // Nigeria's live pay-out rail is `p2p`, not `bank`, so an exact
             // type match would report no channel where one exists. The
-            // type is a hint; what matters is a usable withdraw rail in
-            // this currency.
+            // type is a hint; a usable withdraw rail in this currency is
+            // what matters.
             (c.channelType === wantType || wantType === 'bank'),
     );
+
+    if (!forCorridor.length) return 'no withdraw rail exists for this corridor';
+
+    const usable = forCorridor.filter(isApiUsable);
+    if (!usable.length) return 'every withdraw rail for this corridor is inactive right now';
+
+    /**
+     * Limits are checked here rather than left to the submit, because
+     * their refusal is a validation error about a channel while this can
+     * say "below the 150 minimum" — the number the customer needs.
+     *
+     * A payout passes if ANY usable rail accepts it: a corridor with a
+     * low-limit momo rail and a high-limit bank rail should not refuse an
+     * amount one of them would take.
+     */
+    const problems = usable.map((c) => limitProblem(c, amount));
+    if (problems.every((p) => p !== null)) {
+        return `amount is ${problems[0]} on every available rail`;
+    }
+
+    return null;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -235,12 +244,15 @@ export const yellowcardProvider: PayoutProvider = {
         const country = countryFor(req);
         const kind: DestinationKind = req.destination.kind === 'bank' ? 'bank' : 'mobileMoney';
 
-        if (!(await hasLivePayoutChannel(country, req.money.currency, kind))) {
+        const channelProblem = await payoutChannelProblem(
+            country, req.money.currency, kind, Number(req.money.amount),
+        );
+        if (channelProblem) {
             throw new PayoutError(
                 'PROVIDER_UNAVAILABLE',
-                `No live ${kind === 'bank' ? 'bank' : 'mobile money'} pay-out rail for ` +
-                `${req.money.currency} in ${country} right now.`,
-                { detail: 'No withdraw channel for this corridor is API-active at Yellow Card.' },
+                `${req.money.currency} payouts to ${kind === 'bank' ? 'a bank' : 'mobile money'} ` +
+                `in ${country} cannot be made right now.`,
+                { detail: `Yellow Card: ${channelProblem}.` },
             );
         }
 
