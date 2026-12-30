@@ -253,6 +253,7 @@ const TS = '2026-12-30T00:00:00.000Z';
     process.env.YELLOWCARD_BUSINESS_ID = 'RC-TEST';
     process.env.YELLOWCARD_BUSINESS_COUNTRY = 'NG';
     process.env.YELLOWCARD_BUSINESS_PHONE = '+2348000000000';
+    process.env.YELLOWCARD_BUSINESS_DOB = '1985-03-06';
 
     const req = (over: any = {}) => ({
         reference: 'vyre-1',
@@ -410,19 +411,33 @@ const TS = '2026-12-30T00:00:00.000Z';
         t('a name alone is refused', noId.includes('YELLOWCARD_BUSINESS_ID'), true);
 
         env.YELLOWCARD_BUSINESS_ID = 'RC-1234567';
+
+        // Measured: Yellow Card wants a dob even with business fields set,
+        // and refuses for a missing name without one. Both are required,
+        // so an institution with no configured dob is refused here with
+        // the whole story rather than having a date invented for it.
+        const savedDob = env.YELLOWCARD_BUSINESS_DOB;
+        delete env.YELLOWCARD_BUSINESS_DOB;
+        let noDob = '';
+        try { sender.buildSender({ name: 'x', email: 'x@y.z' }, 'KE', 'institution'); }
+        catch (e: any) { noDob = String(e?.meta?.detail ?? ''); }
+        t('refused without a configured dob', noDob.includes('YELLOWCARD_BUSINESS_DOB'), true);
+        t('and explains it was measured', noDob.includes('missing dob in sender'), true);
+        t('and offers the other route', noDob.includes('institutional sending'), true);
+
+        env.YELLOWCARD_BUSINESS_DOB = savedDob ?? '1985-03-06';
         const inst = sender.buildSender({ name: 'Ada', email: 'a@b.c' }, 'KE', 'institution');
         t('files the business name', inst.businessName, 'Vyre Africa Ltd');
         t('and its registration number', inst.businessId, 'RC-1234567');
         // The institution's own country, never the payout's.
         t('and its own country, not the payout\'s', inst.country, 'NG');
-        // A company has no date of birth.
-        t('no dob on an institution', 'dob' in inst, false);
 
-        // No `name` at all. Their schema calls it "Full legal name of the
-        // sender" — a natural person — and sending one alongside the
-        // business fields made a send refuse for a missing dob, which is
-        // a retail field. The request must not look retail.
-        t('no person name on an institution', 'name' in inst, false);
+
+        // `name` IS required: removing it was refused with `missing name
+        // in sender`. It carries the business name so the filing reads
+        // consistently with businessName.
+        t('name is the business name', inst.name, 'Vyre Africa Ltd');
+        t('and the dob is converted', inst.dob, '03/06/1985');
 
         // And certainly not the customer's: in institution mode the
         // customer does not appear in the sender at all.
@@ -472,10 +487,10 @@ const TS = '2026-12-30T00:00:00.000Z';
         t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
         t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
 
-        // In institution mode the body carries no dob at all — a company
-        // does not have one. The conversion is tested directly above.
+        // Measured: Yellow Card wants a dob even on an institutional
+        // sender, so the configured one is carried and converted.
         const body: any = m.toSendBody(req(), { directSettlement: false });
-        t('an institutional sender has no dob', 'dob' in body.sender, false);
+        t('the body carries their format', body.sender.dob, '03/06/1985');
 
         // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
         // to them and the 5th of June here, and nothing in the string says
@@ -673,4 +688,12 @@ const TS = '2026-12-30T00:00:00.000Z';
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);
-if (failed > 0) process.exit(1);
+/**
+ * `exitCode`, not `exit()`.
+ *
+ * console.log to a pipe is asynchronous, and process.exit() does not wait
+ * for it — so a run with enough failures to fill the buffer printed
+ * NOTHING at all, exit 1 and not a word about why. The suite went silent
+ * exactly when it had the most to say.
+ */
+if (failed > 0) process.exitCode = 1;

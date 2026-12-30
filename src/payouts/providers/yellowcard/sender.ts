@@ -54,8 +54,7 @@ export function senderMode(raw?: string): SenderMode {
 }
 
 export interface YcSender {
-    /** A natural person's name. ABSENT on an institutional sender. */
-    name?: string;
+    name: string;
     country: string;
     phone: string;
     email?: string;
@@ -102,23 +101,57 @@ function institutionSender(): YcSender {
     }
 
     /**
-     * `businessName` and `businessId` WITHOUT `name`.
+     * ── What Yellow Card actually requires, measured ─────────────────
      *
-     * Their schema documents `name` as "Full legal name of the sender" —
-     * a natural person — and businessName/businessId as the institutional
-     * pair. Sending both made a send refuse with `missing dob in sender`
-     * even with the business fields set, and a date of birth is a retail
-     * field: a company does not have one.
+     * Two sends on 2026-12-30 settled this, each costing one round trip:
      *
-     * So the request must not look retail. Omitting `name` is the
-     * difference between "a person called Vyre Africa Ltd, whose dob is
-     * missing" and "an institution".
+     *   businessName + businessId + name  → `missing dob in sender`
+     *   businessName + businessId, no name → `missing name in sender`
+     *
+     * So businessName and businessId are ADDITIVE, not a mode switch.
+     * Their validator wants the retail set — name, phone, dob — whatever
+     * business fields accompany it, and there is no combination of the
+     * documented fields that makes it stop asking.
+     *
+     * Which leaves a question this file cannot answer: a company has no
+     * date of birth, so whose goes in a corporate filing? Either Yellow
+     * Card enables institutional sending at the account level, or a
+     * named representative's details belong here. That is a conversation
+     * with Yellow Card, not a field to guess at — so the dob is
+     * configured, and absent configuration this refuses with the whole
+     * story rather than inventing a date.
      */
+    const dob = (process.env.YELLOWCARD_BUSINESS_DOB ?? '').trim();
+
+    if (!dob) {
+        throw new PayoutError(
+            'INVALID_REQUEST',
+            'Yellow Card requires a date of birth on the sender, which an institution has not.',
+            {
+                detail:
+                    'Measured: with businessName and businessId set, a send is still refused ' +
+                    'for "missing dob in sender"; removing name is refused for "missing name ' +
+                    'in sender". Their validator wants the retail set regardless. Either ask ' +
+                    'Yellow Card to enable institutional sending on the account, or set ' +
+                    'YELLOWCARD_BUSINESS_DOB to the authorised representative\'s date of ' +
+                    'birth (ISO YYYY-MM-DD) — a compliance decision, not a default.',
+            },
+        );
+    }
+
     return {
+        /**
+         * Required — measured as `missing name in sender` when omitted.
+         * Carries the business name, so the filing reads consistently
+         * with businessName rather than naming a person the account
+         * holder has not nominated.
+         */
+        name,
         businessName: name,
         businessId,
         country,
         phone,
+        dob: toYcDob(dob),
         ...(process.env.YELLOWCARD_BUSINESS_EMAIL
             ? { email: process.env.YELLOWCARD_BUSINESS_EMAIL.trim() } : {}),
         ...(process.env.YELLOWCARD_BUSINESS_ADDRESS
