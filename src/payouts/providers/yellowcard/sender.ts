@@ -54,7 +54,8 @@ export function senderMode(raw?: string): SenderMode {
 }
 
 export interface YcSender {
-    name: string;
+    /** A natural person's name. ABSENT on an institutional sender. */
+    name?: string;
     country: string;
     phone: string;
     email?: string;
@@ -100,8 +101,20 @@ function institutionSender(): YcSender {
         );
     }
 
+    /**
+     * `businessName` and `businessId` WITHOUT `name`.
+     *
+     * Their schema documents `name` as "Full legal name of the sender" —
+     * a natural person — and businessName/businessId as the institutional
+     * pair. Sending both made a send refuse with `missing dob in sender`
+     * even with the business fields set, and a date of birth is a retail
+     * field: a company does not have one.
+     *
+     * So the request must not look retail. Omitting `name` is the
+     * difference between "a person called Vyre Africa Ltd, whose dob is
+     * missing" and "an institution".
+     */
     return {
-        name,
         businessName: name,
         businessId,
         country,
