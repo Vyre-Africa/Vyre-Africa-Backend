@@ -27,6 +27,7 @@ import {
 import {
     toSendBody, toPayoutStatus, feeFrom, countryFor,
 } from './mapper';
+import { buildSender } from './sender';
 import {
     configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
     SettlementUndecidable, type SettlementDecision,
@@ -233,6 +234,15 @@ export const yellowcardProvider: PayoutProvider = {
 
         const country = countryFor(req);
         const kind: DestinationKind = req.destination.kind === 'bank' ? 'bank' : 'mobileMoney';
+
+        /**
+         * Built before any network call. The sender comes from
+         * configuration, so an unconfigured institution is knowable
+         * immediately — and refusing after three round trips and a
+         * ten-second quote wastes a customer's time on a problem that was
+         * never going to resolve itself.
+         */
+        buildSender(req.customer, country);
 
         const channelProblem = await payoutChannelProblem(
             country, req.money.currency, kind, Number(req.money.amount),

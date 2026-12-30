@@ -39,7 +39,7 @@ import {
     findNetworkIn, limitProblem,
 } from '../providers/yellowcard/client';
 import { toSendBody, countryFor, toPayoutStatus } from '../providers/yellowcard/mapper';
-import { senderMode } from '../providers/yellowcard/sender';
+import { senderMode, buildSender } from '../providers/yellowcard/sender';
 import {
     configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
     SettlementUndecidable,
@@ -162,15 +162,19 @@ async function main() {
     console.log(`  amount       ${amount} ${currency}   (sent as localAmount, NOT amount)`);
     console.log(`  destination  ${momo ?? account}`);
     console.log(`  account name ${val('name') ?? '(none — Yellow Card will refuse)'}`);
+    /**
+     * Built HERE, before any network call.
+     *
+     * The sender is configuration, not data from the API, so a missing
+     * registration number can be caught in a millisecond. The first run
+     * of this spent ten seconds on a quote and two other round trips
+     * before refusing on something knowable at the start.
+     */
     const whoSends = senderMode();
+    const sender = buildSender(req.customer, country, whoSends);
     console.log(`  sender mode  ${whoSends}`);
-    if (whoSends === 'institution') {
-        console.log(`  sender       ${process.env.YELLOWCARD_BUSINESS_NAME ?? '(not configured)'}` +
-            ` · ${process.env.YELLOWCARD_BUSINESS_ID ?? '(no businessId)'}`);
-    } else {
-        console.log(`  sender       ${req.customer.name} · ${req.customer.phone ?? '(no phone)'}` +
-            ` · ${req.customer.dob ?? '(no dob)'}`);
-    }
+    console.log(`  sender       ${sender.businessName ?? sender.name}` +
+        `${sender.businessId ? ` · ${sender.businessId}` : ''} · ${sender.country}`);
 
     // ── Is there a rail? ─────────────────────────────────────────────
 
