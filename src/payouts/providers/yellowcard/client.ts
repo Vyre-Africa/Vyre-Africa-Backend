@@ -350,6 +350,75 @@ export function isApiUsable(ch: YcChannel): boolean {
     return effective === 'active';
 }
 
+/**
+ * Punctuation-insensitive comparison for network names and codes.
+ *
+ * Measured on 2026-12-30: Kenya's only active mobile-money network has the
+ * code `M PESA` — with a space — and the name `Mobile Wallet (M-PESA)`,
+ * with a hyphen. A caller asking for "MPESA", which is how everyone
+ * writes it, matched neither, and a payout cannot be submitted without the
+ * network.
+ *
+ * This is not a Kenyan quirk. Operator and bank names across these
+ * corridors carry spaces, hyphens, dots, ampersands and brackets, applied
+ * inconsistently between the `code` and `name` columns of the same row.
+ */
+function normalise(value: string): string {
+    return value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+/**
+ * Find the network a caller named, among ACTIVE ones only.
+ *
+ * An inactive operator is not a fallback — it is a rail that will refuse,
+ * and matching it would turn "operator is down" into a failed payout with
+ * a confusing reason.
+ *
+ * Pure, so the matching can be tested against the real shapes without a
+ * network call, and shared so the adapter and the probe cannot disagree
+ * about what matches.
+ */
+export function findNetworkIn(
+    networks: YcNetwork[],
+    hint: string | undefined,
+    kind: 'bank' | 'momo',
+): YcNetwork | null {
+    if (!hint?.trim()) return null;
+
+    const want = normalise(hint);
+    if (!want) return null;
+
+    const candidates = networks.filter(
+        (n) => n.status === 'active' && (!n.channelType || n.channelType === kind),
+    );
+
+    // Exact on code, then on name, then contained — in that order, so a
+    // precise code is never beaten by a loose name match.
+    return (
+        candidates.find((n) => normalise(n.code ?? '') === want) ??
+        candidates.find((n) => normalise(n.name) === want) ??
+        candidates.find((n) => normalise(n.bankId ?? '') === want) ??
+        candidates.find((n) => normalise(n.name).includes(want)) ??
+        null
+    );
+}
+
+/**
+ * Is an amount inside a channel's API limits?
+ *
+ * `apiMin`/`apiMax` govern API requests; `widgetMin`/`widgetMax` are for
+ * their hosted widget and must not be read here. A `max` of 0 means no
+ * upper limit — NOT a limit of zero, which would refuse everything.
+ */
+export function limitProblem(ch: YcChannel, amount: number): string | null {
+    const min = ch.apiMin ?? ch.min ?? 0;
+    const rawMax = ch.apiMax ?? ch.max ?? 0;
+
+    if (min > 0 && amount < min) return `below the ${min} minimum`;
+    if (rawMax > 0 && amount > rawMax) return `above the ${rawMax} maximum`;
+    return null;
+}
+
 export function describeYellowCard(): Record<string, unknown> {
     return {
         baseUrl: baseUrl(),

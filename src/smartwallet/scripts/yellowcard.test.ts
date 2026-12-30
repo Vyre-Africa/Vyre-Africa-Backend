@@ -354,5 +354,74 @@ const TS = '2026-12-30T00:00:00.000Z';
     }
 }
 
+// ── Matching a network by name ───────────────────────────────────────
+//
+// From the live sandbox, 2026-12-30: Kenya's only active mobile-money
+// network has code "M PESA" — with a space — and name "Mobile Wallet
+// (M-PESA)", with a hyphen. A caller asking for "MPESA", which is how
+// everyone writes it, matched neither, and a momo payout cannot be
+// submitted without the network.
+{
+    const { findNetworkIn, limitProblem } = require('../../payouts/providers/yellowcard/client');
+
+    const MPESA = {
+        id: 'net-mpesa', name: 'Mobile Wallet (M-PESA)', country: 'KE',
+        code: 'M PESA', status: 'active', channelType: 'momo',
+    };
+    const DEAD = {
+        id: 'net-dead', name: 'Airtel Money', country: 'KE',
+        code: 'AIRTEL', status: 'inactive', channelType: 'momo',
+    };
+    const BANK = {
+        id: 'net-equity', name: 'Equity Bank', country: 'KE',
+        code: 'EQUITY', status: 'active', channelType: 'bank', bankId: '068',
+    };
+    const nets = [MPESA, DEAD, BANK];
+
+    t('the real case: MPESA finds "M PESA"',
+        findNetworkIn(nets, 'MPESA', 'momo')?.id, 'net-mpesa');
+    t('and the hyphenated name', findNetworkIn(nets, 'M-PESA', 'momo')?.id, 'net-mpesa');
+    t('and the spaced code', findNetworkIn(nets, 'm pesa', 'momo')?.id, 'net-mpesa');
+    t('and the full name', findNetworkIn(nets, 'Mobile Wallet (M-PESA)', 'momo')?.id, 'net-mpesa');
+
+    // An inactive operator is a rail that will refuse, not a fallback —
+    // matching it turns "operator is down" into a confusing failure.
+    t('an inactive network never matches', findNetworkIn(nets, 'AIRTEL', 'momo'), null);
+
+    // Kind is respected: a bank in a momo payout is the wrong rail.
+    t('kind is respected', findNetworkIn(nets, 'EQUITY', 'momo'), null);
+    t('and matches its own kind', findNetworkIn(nets, 'EQUITY', 'bank')?.id, 'net-equity');
+
+    // The local banking code is a third way in — a saved beneficiary may
+    // hold "068" where Yellow Card says "EQUITY".
+    t('bankId matches too', findNetworkIn(nets, '068', 'bank')?.id, 'net-equity');
+
+    t('no hint, no match', findNetworkIn(nets, undefined, 'momo'), null);
+    t('punctuation alone is not a hint', findNetworkIn(nets, '---', 'momo'), null);
+
+    // ── Limits ───────────────────────────────────────────────────────
+    //
+    // The same run: KES momo is 150–250000 and the probe was asked for
+    // 100, which would have been refused after submitting.
+    const momoCh = { apiMin: 150, apiMax: 250000 } as any;
+    t('100 is below the 150 minimum',
+        limitProblem(momoCh, 100), 'below the 150 minimum');
+    t('150 exactly is fine', limitProblem(momoCh, 150), null);
+    t('250000 exactly is fine', limitProblem(momoCh, 250000), null);
+    t('250001 is over', limitProblem(momoCh, 250001), 'above the 250000 maximum');
+
+    // 0 means NO upper limit, not a limit of zero — reading it as a
+    // number would refuse every payout on an unlimited rail.
+    t('max 0 means unlimited',
+        limitProblem({ apiMin: 0, apiMax: 0 } as any, 999999999), null);
+
+    // apiMin/apiMax govern the API; widgetMin/widgetMax are their hosted
+    // widget's and must not be read here.
+    t('apiMin wins over min',
+        limitProblem({ min: 10000, apiMin: 150, apiMax: 0 } as any, 200), null);
+    t('falls back to min when apiMin is absent',
+        limitProblem({ min: 500, max: 0 } as any, 200), 'below the 500 minimum');
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

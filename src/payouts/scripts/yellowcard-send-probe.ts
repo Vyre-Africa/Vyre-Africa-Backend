@@ -36,6 +36,7 @@ import 'dotenv/config';
 import type { PayoutRequest } from '../core/types';
 import {
     getChannels, getNetworks, isApiUsable, isConfigured, describeYellowCard, call,
+    findNetworkIn, limitProblem,
 } from '../providers/yellowcard/client';
 import { toSendBody, countryFor, toPayoutStatus } from '../providers/yellowcard/mapper';
 import {
@@ -152,12 +153,29 @@ async function main() {
         (c) => c.currency?.toUpperCase() === currency && c.rampType === 'withdraw');
     const usable = payout.filter(isApiUsable);
 
+    const n = Number(amount);
     for (const c of payout) {
-        console.log(`  ${isApiUsable(c) ? '✓' : '✗'} ${c.channelType.padEnd(14)}` +
-            `${(c.settlementType ?? '').padEnd(9)}${c.apiMin ?? c.min ?? ''}–${c.apiMax ?? c.max ?? ''}`);
+        const live = isApiUsable(c);
+        const problem = live ? limitProblem(c, n) : null;
+        const mark = !live ? '✗' : problem ? '⚠' : '✓';
+        console.log(`  ${mark} ${c.channelType.padEnd(14)}` +
+            `${(c.settlementType ?? '').padEnd(9)}` +
+            `${c.apiMin ?? c.min ?? ''}–${c.apiMax ?? c.max ?? ''}` +
+            `${problem ? `   ${amount} is ${problem}` : ''}`);
     }
     if (!usable.length) {
         console.log(`\n  ✗ No API-active withdraw rail for ${currency} in ${country}.\n`);
+        nodeProcess.exit(1);
+    }
+
+    /**
+     * Shown here rather than left to the submit: their refusal is a
+     * validation error about a channel, this is the number the customer
+     * needs. Passes if ANY usable rail takes it.
+     */
+    if (usable.every((c) => limitProblem(c, n) !== null)) {
+        console.log(`\n  ✗ ${amount} ${currency} is ${limitProblem(usable[0], n)} ` +
+            `on every available rail.\n`);
         nodeProcess.exit(1);
     }
 
@@ -169,11 +187,7 @@ async function main() {
     const wantKind = kind === 'bank' ? 'bank' : 'momo';
     const candidates = nets.filter((n) => !n.channelType || n.channelType === wantKind);
 
-    const net = hint
-        ? candidates.find((n) => (n.code ?? '').toUpperCase() === hint)
-          ?? candidates.find((n) => n.name.toUpperCase() === hint)
-          ?? candidates.find((n) => n.name.toUpperCase().includes(hint))
-        : undefined;
+    const net = findNetworkIn(nets, hint, wantKind) ?? undefined;
 
     if (net) {
         console.log(`  ✓ ${net.name}`);
