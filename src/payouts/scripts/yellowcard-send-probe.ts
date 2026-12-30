@@ -40,7 +40,8 @@ import {
 } from '../providers/yellowcard/client';
 import { toSendBody, countryFor, toPayoutStatus } from '../providers/yellowcard/mapper';
 import {
-    configuredMode, decideSettlement, balancesByCurrency, SettlementUndecidable,
+    configuredMode, decideSettlement, balancesByCurrency, candidatesFromQuote,
+    SettlementUndecidable,
 } from '../providers/yellowcard/settlement';
 import { getAccounts } from '../providers/yellowcard/client';
 
@@ -235,16 +236,21 @@ async function main() {
         console.log(`  limits           ${quote?.transactionLimitMin ?? '?'}–${quote?.transactionLimitMax ?? '∞'}\n`);
 
         const balances = balancesByCurrency(await getAccounts());
-        const debitLocal = quote?.amountDebitedLocal;
-        const debitUsd = quote?.amountDebitedUSD;
+        const candidates = candidatesFromQuote(quote, currency);
+
+        // Both fields come back for the same payment — the quote states
+        // two hypotheticals, not which wallet pays. Printed so the choice
+        // below is checkable rather than taken on trust.
+        console.log('  wallets that could fund it:');
+        for (const c of candidates) {
+            const held = balances.get(c.currency);
+            console.log(`    ${c.currency.padEnd(5)} needs ${String(c.amount).padStart(10)}` +
+                `   have ${held ?? '(not returned)'}`);
+        }
+        console.log();
 
         try {
-            const decision = decideSettlement('auto', {
-                debitCurrency: debitLocal !== undefined ? currency : debitUsd !== undefined ? 'USD' : null,
-                debitAmount: debitLocal !== undefined ? String(debitLocal)
-                    : debitUsd !== undefined ? String(debitUsd) : null,
-                balances,
-            });
+            const decision = decideSettlement('auto', { candidates, balances });
             console.log(`  → ${decision.choice.toUpperCase()}   ${decision.reason}`);
             directSettlement = decision.choice === 'direct';
         } catch (err) {
