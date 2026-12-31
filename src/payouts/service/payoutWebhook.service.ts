@@ -41,6 +41,9 @@ import {
     parseKoraPayoutEvent,
     type KoraPayoutEvent,
 } from '../providers/kora/webhook';
+import { readCallback, isActionable } from '../providers/yellowcard/webhook';
+import { yellowcardProvider } from '../providers/yellowcard/adapter';
+import { toPayoutStatus } from '../providers/yellowcard/mapper';
 import { generalQueue } from '../../workers/general.worker';
 import { ledgerIdsFor, settleFailed, settleSuccess } from './payout.service';
 
@@ -483,5 +486,132 @@ function koraProvider() {
             hint: 'Check PAYOUT_DISABLED and the routes table. The delivery cannot be verified.',
         });
         return null;
+    }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Yellow Card
+   ═══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * A Yellow Card callback.
+ *
+ * ── Why this looks nothing like the Kora path above ──────────────────
+ *
+ * Kora signs its webhooks, so that handler verifies the signature and
+ * then reads the outcome out of the body. Yellow Card documents no
+ * signing scheme for callbacks — not a header, not a secret, not an
+ * algorithm — which makes a callback an unauthenticated POST from the
+ * internet. Anyone who learns the URL could claim any payout succeeded.
+ *
+ * So the body is used only to find out WHICH payout to ask about, and the
+ * answer comes from GET /business/send/sequence-id/{id} over the signed
+ * API. A forged callback costs one wasted lookup of a payout we already
+ * own, and can never move money or mark anything complete.
+ *
+ * The claimed status is logged beside the confirmed one. That is the only
+ * way a forged or merely stale callback ever becomes visible — if they
+ * disagree, something is worth looking at.
+ */
+export async function handleYellowCardPayoutWebhook(body: unknown): Promise<WebhookOutcome> {
+    const callback = readCallback(body);
+
+    if (!isActionable(callback)) {
+        clog.warn('yellowcard webhook names no payout', {
+            providerId: callback.providerId,
+            claimedStatus: callback.claimedStatus,
+        });
+        return 'IGNORED';
+    }
+
+    const reference = callback.reference as string;
+
+    /**
+     * Claimed FIRST, so a replay of this log shows what arrived even if
+     * the lookup below throws.
+     */
+    clog.info('yellowcard webhook received', {
+        reference,
+        providerId: callback.providerId,
+        claimed: callback.claimedStatus,
+        note: 'claimed status is not believed; re-fetching over the signed API',
+    });
+
+    let confirmed;
+    try {
+        confirmed = await yellowcardProvider.status(reference);
+    } catch (error) {
+        /**
+         * FAILED, not IGNORED. A lookup that threw leaves the payout in
+         * whatever state it was, and that is a thing for a person to
+         * notice rather than a callback to swallow.
+         */
+        clog.error('[YELLOW CARD WEBHOOK] could not confirm a payout', {
+            reference,
+            claimed: callback.claimedStatus,
+            error: (error as Error).message,
+        });
+        return 'FAILED';
+    }
+
+    if (!confirmed) {
+        /**
+         * Yellow Card has never heard of this reference.
+         *
+         * Which is what a forged callback looks like — and also what a
+         * callback for another partner's payout, or a mistyped URL,
+         * looks like. Either way there is nothing of ours to act on.
+         */
+        clog.warn('yellowcard webhook names a payout Yellow Card does not have', {
+            reference, providerId: callback.providerId, claimed: callback.claimedStatus,
+        });
+        return 'IGNORED';
+    }
+
+    if (callback.claimedStatus &&
+        toPayoutStatus(callback.claimedStatus) !== confirmed.status) {
+        /**
+         * The body said one thing and the API says another. Stale is the
+         * ordinary explanation — a callback racing a later state — but it
+         * is also exactly what a forgery looks like, so it is recorded
+         * rather than passed over.
+         */
+        clog.warn('yellowcard webhook disagrees with the API', {
+            reference,
+            claimed: callback.claimedStatus,
+            confirmed: confirmed.status,
+        });
+    }
+
+    /**
+     * Only terminal states move a transfer. PROCESSING and UNKNOWN mean
+     * the payout is still in flight or unreadable, and writing either
+     * would be recording an absence of news as news.
+     */
+    if (confirmed.status !== 'SUCCESS' && confirmed.status !== 'FAILED') {
+        clog.info('yellowcard payout is not terminal yet', {
+            reference, status: confirmed.status,
+        });
+        return 'IGNORED';
+    }
+
+    try {
+        const applied = await apply({
+            event: 'yellowcard.payout',
+            outcome: confirmed.status === 'SUCCESS' ? 'SUCCESS' : 'FAILED',
+            reference,
+            fee: confirmed.fee ?? null,
+            amount: null,
+            currency: null,
+            batchReference: null,
+        });
+        return applied ? 'PROCESSED' : 'IGNORED';
+    } catch (error) {
+        clog.error('[YELLOW CARD WEBHOOK — MANUAL REPLAY NEEDED] confirmed but not applied', {
+            reference,
+            status: confirmed.status,
+            error: (error as Error).message,
+        });
+        return 'FAILED';
     }
 }

@@ -653,6 +653,62 @@ const TS = '2026-12-30T00:00:00.000Z';
         limitProblem({ min: 500, max: 0 } as any, 200), 'below the 500 minimum');
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+   Webhooks — what a callback is allowed to decide
+   ═══════════════════════════════════════════════════════════════════════
+
+   Yellow Card document no signing scheme, so a callback is an
+   unauthenticated POST. These tests pin the one property that makes that
+   safe: a body can name a payout to ASK about, and nothing more. If
+   someone later "improves" the handler by reading the status out of the
+   payload, the hostile cases below are what should stop them.
+   ═══════════════════════════════════════════════════════════════════════ */
+{
+    const { readCallback, isActionable, verifyYellowCardWebhook } =
+        require('../../payouts/providers/yellowcard/webhook');
+
+    t('reads a reference from a flat body',
+        readCallback({ sequenceId: 'vyre-1', id: 'yc-9', status: 'complete' }).reference,
+        'vyre-1');
+
+    t('reads a reference nested under data',
+        readCallback({ data: { sequenceId: 'vyre-2' } }).reference, 'vyre-2');
+
+    // Their own ids have arrived as numbers elsewhere in this API
+    // (bankId did), so a numeric sequenceId is coerced rather than
+    // dropped — a dropped reference reads as an empty callback.
+    t('coerces a numeric reference', readCallback({ sequenceId: 7385785 }).reference, '7385785');
+
+    t('a blank reference is no reference', readCallback({ sequenceId: '  ' }).reference, null);
+    t('an empty body yields nothing', readCallback({}).reference, null);
+    t('a null body does not throw', readCallback(null).reference, null);
+
+    /* ── The hostile cases ─────────────────────────────────────────── */
+
+    // A forged body claiming success, with no reference: must not be
+    // actionable. There is nothing to look up, so there is nothing to do.
+    t('a status claim alone is not actionable',
+        isActionable(readCallback({ status: 'complete', amount: '1000000' })), false);
+
+    // And with a reference: actionable, but ONLY because the reference
+    // sends us to the signed API. The claim itself is carried for the log
+    // and never consulted.
+    const forged = readCallback({ sequenceId: 'vyre-3', status: 'complete' });
+    t('a reference makes it actionable', isActionable(forged), true);
+    t('the claim is recorded, not obeyed', forged.claimedStatus, 'complete');
+
+    // The claim is kept verbatim — not normalised, not mapped — so the
+    // log shows exactly what arrived.
+    t('an unknown claim is kept as sent',
+        readCallback({ sequenceId: 'v', status: 'totally-made-up' }).claimedStatus,
+        'totally-made-up');
+
+    // verify() returns false, always. A caller that branches on it must
+    // take the re-fetch path; one that treats true as "safe to believe
+    // the body" can never be handed a true here.
+    t('verification is never claimed', verifyYellowCardWebhook(), false);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 /**
  * `exitCode`, not `exit()`.
