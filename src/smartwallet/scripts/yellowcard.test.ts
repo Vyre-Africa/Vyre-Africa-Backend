@@ -709,6 +709,54 @@ const TS = '2026-12-30T00:00:00.000Z';
     t('verification is never claimed', verifyYellowCardWebhook(), false);
 }
 
+/* ═══════════════════════════════════════════════════════════════════════
+   Direct settlement refuses rather than strands
+   ═══════════════════════════════════════════════════════════════════════
+
+   The adapter used to submit a direct payout and then warn that the
+   crypto leg was outstanding. Yellow Card would accept it, wait for coin
+   that never came, and expire it — with our record reading PROCESSING.
+
+   These check the refusal is reachable and says what to do. The guard
+   itself lives in adapter.send, which needs a live call to exercise, so
+   what is pinned here is the decision that leads into it: direct must
+   stay a distinct, detectable choice, or the guard has nothing to catch.
+   ═══════════════════════════════════════════════════════════════════════ */
+{
+    const { decideSettlement, configuredMode } =
+        require('../../payouts/providers/yellowcard/settlement');
+
+    const short = {
+        candidates: [{ currency: 'KES', amount: '204' }],
+        balances: new Map([['KES', '0']]),
+    };
+
+    // float mode never reaches the guard: a short float fails as float.
+    t('float mode stays float when short', decideSettlement('float', short).choice, 'float');
+
+    // auto is the mode that can reach it, and must still SAY direct — a
+    // mode that quietly downgraded to float would pay from a float that
+    // cannot cover it.
+    const autoShort = decideSettlement('auto', short);
+    t('auto falls through to direct when float cannot cover', autoShort.choice, 'direct');
+
+    // The shortfall is carried on the decision, so the refusal names the
+    // corridor and the numbers rather than just saying no.
+    t('the shortfall is recorded for the refusal',
+        autoShort.checked?.currency, 'KES');
+
+    // Enough float and auto must stay on it.
+    t('auto uses float when it covers',
+        decideSettlement('auto', {
+            candidates: [{ currency: 'USD', amount: '1.58' }],
+            balances: new Map([['USD', '5000']]),
+        }).choice, 'float');
+
+    t('a typo in the mode throws rather than defaulting', (() => {
+        try { configuredMode('flaot'); return false; } catch { return true; }
+    })(), true);
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 /**
  * `exitCode`, not `exit()`.

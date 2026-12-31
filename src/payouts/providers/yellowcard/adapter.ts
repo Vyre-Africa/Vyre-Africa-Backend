@@ -306,16 +306,50 @@ export const yellowcardProvider: PayoutProvider = {
             ...(decision.checked ?? {}),
         });
 
-        const body = toSendBody(req, {
-            directSettlement: decision.choice === 'direct',
-            destination,
-            ...(decision.choice === 'direct'
-                ? {
-                      coin: process.env.YELLOWCARD_SETTLEMENT_COIN || 'USDT',
-                      network: process.env.YELLOWCARD_SETTLEMENT_NETWORK || 'TRC20',
-                  }
-                : {}),
-        });
+        /**
+         * ── Direct settlement is decided, but not deliverable ──────────
+         *
+         * A direct payout is a promise to send coin to an address Yellow
+         * Card return, before an expiry they set. The leg that sends it
+         * does not exist.
+         *
+         * Submitting anyway is the worst of the options: Yellow Card accept
+         * the payment, wait for coin that never arrives, and expire it —
+         * while our record says PROCESSING and the recipient is told their
+         * money is on the way. A warning in a log file is not a mechanism;
+         * nothing reads it in time. This used to warn, after the POST.
+         *
+         * So it refuses HERE, before the POST, while the payout is still
+         * ours to fail cleanly. A payout that did not go out is
+         * recoverable; one that went out and stranded is not.
+         *
+         * Everything that decided this stays as written — the toggle, the
+         * float check, the fallback — because the decision logic is right
+         * and only the leg is missing. When it lands, delete this guard.
+         */
+        if (decision.choice === 'direct') {
+            const detail = decision.checked
+                ? ` Float was short: ${JSON.stringify(decision.checked)}.`
+                : '';
+            throw new Error(
+                'Yellow Card direct settlement is not available: the crypto settlement leg ' +
+                'is not implemented, so this payout would be accepted and then expire ' +
+                `unpaid.${detail} Fund the Yellow Card float for this corridor, or set ` +
+                'YELLOWCARD_SETTLEMENT=float to fail fast instead of falling back.',
+            );
+        }
+
+        /**
+         * Always float, because the guard above is the only way past it.
+         *
+         * When the crypto leg is built this becomes conditional again, and
+         * direct sends `coin` and `network` alongside (YELLOWCARD_SETTLEMENT_COIN,
+         * _NETWORK; USDT on TRC20 by default). Yellow Card then answer with
+         * settlementInfo: walletAddress, cryptoCurrency, cryptoNetwork,
+         * cryptoAmount, expiresAt. Those five are what the leg must act on,
+         * and the expiry is what makes it urgent rather than eventual.
+         */
+        const body = toSendBody(req, { directSettlement: false, destination });
 
         const sent = await call<any>({ method: 'POST', path: '/business/send', body });
 
@@ -328,25 +362,6 @@ export const yellowcardProvider: PayoutProvider = {
             clog.warn('yellowcard payment is awaiting approval despite forceAccept', {
                 reference: req.reference, id: sent?.id,
                 detail: 'It will not progress until POST /business/send/{id}/accept is called.',
-            });
-        }
-
-        if (decision.choice === 'direct') {
-            /**
-             * The crypto leg is NOT sent here. Yellow Card returns an
-             * address and an expiry in settlementInfo, and moving coin is
-             * a second transaction with its own failure modes — it belongs
-             * to the caller that owns the treasury wallet, not to an HTTP
-             * adapter. Logged so it cannot be missed.
-             */
-            clog.warn('yellowcard payout needs a crypto settlement leg', {
-                reference: req.reference,
-                id: sent?.id,
-                address: sent?.settlementInfo?.walletAddress,
-                coin: sent?.settlementInfo?.cryptoCurrency,
-                network: sent?.settlementInfo?.cryptoNetwork,
-                amount: sent?.settlementInfo?.cryptoAmount,
-                expiresAt: sent?.settlementInfo?.expiresAt,
             });
         }
 
