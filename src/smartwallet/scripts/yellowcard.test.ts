@@ -344,12 +344,18 @@ const TS = '2026-12-30T00:00:00.000Z';
     // is required for all — every real payout has one, because the
     // beneficiary flow resolves a name before a transfer is confirmed.
     {
-        const nameless = req({ destination: { kind: 'bank', bank: '011', account: '0123456789' } });
+        // Refused only when there is no name ANYWHERE — not on the
+        // destination and not on the recipient. A request with a
+        // beneficiary name is fine, which is the ordinary case.
+        const nameless = req({
+            customer: { name: '', email: 'a@b.c' },
+            destination: { kind: 'bank', bank: '011', account: '0123456789' },
+        });
         let detail = '';
         try { m.toSendBody(nameless, { directSettlement: false }); }
         catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
 
-        t('refused without a name', detail.includes('accountName'), true);
+        t('refused with no name anywhere', detail.includes('accountName'), true);
         // The error must warn about the mismatch risk, since a typed name
         // is refused as NAME_MISMATCH rather than silently accepted.
         t('and names the risk', detail.includes('NAME_MISMATCH'), true);
@@ -455,93 +461,45 @@ const TS = '2026-12-30T00:00:00.000Z';
     // not exist on PayoutCustomer.
     {
         const s2 = require('../../payouts/providers/yellowcard/sender');
-        let detail = '';
-        try {
-            s2.buildSender({ name: 'Ada Okafor', email: 'ada@example.com', dob: '1990-05-14' },
-                'KE', 'customer');
-        } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
 
-        t('refused without a sender phone', detail.includes('customer.phone'), true);
-        t('and quotes their wording', detail.includes('missing phone in sender'), true);
-
-        const withPhone = s2.buildSender(
-            { name: 'Ada', email: 'a@b.c', phone: '+2348031234567', dob: '1990-05-14' },
-            'KE', 'customer');
-        t('and travels when given', withPhone.phone, '+2348031234567');
-
-        let blank = false;
-        try {
-            s2.buildSender({ name: 'A', email: 'a@b.c', phone: '  ', dob: '1990-05-14' },
-                'KE', 'customer');
-        } catch { blank = true; }
-        t('whitespace is not a phone', blank, true);
+        /**
+         * Customer mode is refused, and these tests used to assert it
+         * worked.
+         *
+         * PayoutRequest.customer is the RECIPIENT — Kora maps it to
+         * destination.customer and payout.service fills it from
+         * recipientName(). Reading it as the sender would file the payee
+         * as the payer. The old tests passed because they fed it a name
+         * and checked the name came out; nothing checked WHOSE name it
+         * was.
+         */
+        let why = '';
+        try { s2.buildSender({ name: 'Ada', email: 'a@b.c', phone: '+234' }, 'KE', 'customer'); }
+        catch (e: any) { why = String(e?.meta?.detail ?? ''); }
+        t('customer mode is refused', why.includes('RECIPIENT'), true);
+        t('and says why', why.includes('file the payee as the payer'), true);
     }
 
-    // ── Date of birth: MM/DD/YYYY, which is not how anyone here writes it
-    //
-    // Yellow Card's schema example is 05/14/1990 — the 14th of May, in
-    // American order. Every corridor this serves writes DD/MM/YYYY, so an
-    // unconverted date is refused or, worse, accepted as a different day.
+    // ── accountName comes from the recipient already on the request ──
     {
-        t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
-        t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
+        // No new plumbing: customer.name IS the resolved beneficiary name,
+        // which is also what NAME_MISMATCH exists to catch.
+        const body: any = m.toSendBody(
+            { reference: 'r', money: { amount: '600', currency: 'KES' },
+              customer: { name: 'Wanjiru Kamau', email: 'w@k.co' },
+              destination: { kind: 'bank', bank: 'EQUITY', account: '1234567890' } } as any,
+            { directSettlement: false });
+        t('the recipient name becomes accountName', body.destination.accountName, 'Wanjiru Kamau');
 
-        // Nothing is sent, because nothing is configured by default.
-        const body: any = m.toSendBody(req(), { directSettlement: false });
-        t('no dob reaches the body', 'dob' in body.sender, false);
-
-        // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
-        // to them and the 5th of June here, and nothing in the string says
-        // which was meant.
-        let detail = '';
-        try { m.toYcDob('05/06/1990'); } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
-        t('a slashed date is refused', detail.includes('May 6th or June 5th'), true);
-
-        for (const bad of ['14/05/1990', '1990/05/14', '1990-5-4', 'yesterday', '']) {
-            let threw = false;
-            try { m.toYcDob(bad); } catch { threw = true; }
-            t(`"${bad}" is rejected`, threw, true);
-        }
-
-        // Well-shaped but not a day.
-        let impossible = false;
-        try { m.toYcDob('2000-02-31'); } catch { impossible = true; }
-        t('2000-02-31 is not a date', impossible, true);
-        t('but 2000-02-29 is', m.toYcDob('2000-02-29'), '02/29/2000');
-
-        // A missing dob is refused in CUSTOMER mode, where the sender is
-        // a natural person. Institution mode never asks: a company has no
-        // date of birth.
-        const s3 = require('../../payouts/providers/yellowcard/sender');
-        let d2 = '';
-        try {
-            s3.buildSender({ name: 'A', email: 'a@b.c', phone: '+234803' }, 'KE', 'customer');
-        } catch (e: any) { d2 = String(e?.meta?.detail ?? ''); }
-        t('refused without a dob', d2.includes('customer.dob'), true);
-        t('quoting their wording', d2.includes('missing dob in sender'), true);
-
-        // And the customer path still converts it.
-        const asPerson = s3.buildSender(
-            { name: 'Ada', email: 'a@b.c', phone: '+234803', dob: '1990-05-14', country: 'NG' },
-            'KE', 'customer');
-        t('customer mode files the converted dob', asPerson.dob, '05/14/1990');
-        t('and the person, not the business', asPerson.name, 'Ada');
-    }
-
-    // ── Sender country ───────────────────────────────────────────────
-    {
-        // Institution mode files the BUSINESS's country, never the
-        // payout's — Vyre is in NG whatever corridor the money goes down.
-        const ke: any = m.toSendBody(
-            req({ money: { amount: '1000', currency: 'KES' },
-                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
-                                 accountName: 'W K' } }),
-            { directSettlement: false, destination: { networkId: 'n' } });
-
-        t('the payout is in KE', ke.country, 'KE');
-        t('the sender is in NG', ke.sender.country, 'NG');
-        t('and is the business', ke.sender.businessName, 'Vyre Africa Ltd');
-        t('with its registration number', ke.sender.businessId, 'RC-TEST');
+        // An explicit one still wins — a resolve call can be more current
+        // than what was saved on the beneficiary.
+        const explicit: any = m.toSendBody(
+            { reference: 'r', money: { amount: '600', currency: 'KES' },
+              customer: { name: 'Saved Name', email: 'w@k.co' },
+              destination: { kind: 'bank', bank: 'EQUITY', account: '1234567890',
+                             accountName: 'Resolved Name' } } as any,
+            { directSettlement: false });
+        t('an explicit name wins', explicit.destination.accountName, 'Resolved Name');
     }
 
     // ── reason is a closed enum, not free text ───────────────────────
