@@ -293,8 +293,24 @@ export function toSendBody(req: PayoutRequest, opts: BuildSendOptions): Record<s
      * payout. The name passed must be the RESOLVED one where the corridor
      * resolves, not whatever a customer typed.
      */
-    const accountName =
-        (opts.destination?.accountName ?? (dest as any).accountName ?? '').trim();
+    const accountName = (
+        opts.destination?.accountName ??
+        (dest as any).accountName ??
+        /**
+         * `req.customer` is the RECIPIENT, not the sender.
+         *
+         * Kora maps it to `destination.customer`, and payout.service
+         * fills it from `recipientName(beneficiary, paymentDetail)` —
+         * the resolved account name on the beneficiary. So the name
+         * Yellow Card wants on the destination is already here, and
+         * needed no new plumbing.
+         *
+         * It is also the RESOLVED name rather than a typed one, which is
+         * what NAME_MISMATCH exists to catch.
+         */
+        req.customer.name ??
+        ''
+    ).trim();
 
     if (!accountName) {
         throw new PayoutError(

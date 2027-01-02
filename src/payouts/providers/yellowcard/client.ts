@@ -304,7 +304,7 @@ export interface YcNetwork {
      * Nigerian banks differ between the two columns, and a saved
      * beneficiary that stored one cannot be matched against the other.
      */
-    bankId?: string;
+    bankId?: string | number;
 }
 
 export async function getChannels(country?: string): Promise<YcChannel[]> {
@@ -363,8 +363,19 @@ export function isApiUsable(ch: YcChannel): boolean {
  * corridors carry spaces, hyphens, dots, ampersands and brackets, applied
  * inconsistently between the `code` and `name` columns of the same row.
  */
-function normalise(value: string): string {
-    return value.toUpperCase().replace(/[^A-Z0-9]/g, '');
+function normalise(value: unknown): string {
+    /**
+     * Coerced, not assumed.
+     *
+     * Crashed on a live KE bank list with "value.toUpperCase is not a
+     * function": `bankId` is documented with the example "011" but comes
+     * back as a NUMBER for at least some networks, and a number has no
+     * toUpperCase. The whole probe died inside a lookup.
+     *
+     * A type from an external API is a claim, not a guarantee.
+     */
+    if (value === null || value === undefined) return '';
+    return String(value).toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
 /**

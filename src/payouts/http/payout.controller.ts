@@ -35,6 +35,7 @@ import { listCorridors, liveCurrencies, providerFor } from '../core/routing';
 import { confirmPayout } from '../service/payout.service';
 import { createQuote } from '../service/payoutQuote.service';
 import { handleKoraPayoutWebhook } from '../service/payoutWebhook.service';
+import { handleYellowCardPayoutWebhook } from '../service/payoutWebhook.service';
 import { KORA_SIGNATURE_HEADER } from '../providers/kora/webhook';
 import type {
     ConfirmRequestBody,
@@ -516,6 +517,34 @@ class PayoutController {
      * checked, because an unverified body must not be allowed to claim an
      * event id and block the real delivery.
      */
+    /**
+     * Yellow Card callbacks.
+     *
+     * Always answers 200. A webhook endpoint that returns an error to an
+     * unauthenticated caller tells that caller something — whether a
+     * reference exists, whether a body shape was understood — and a
+     * provider that retries on non-200 would hammer us for a payload we
+     * were never going to act on.
+     *
+     * The outcome is in the body for our own logs, not for the caller's
+     * benefit.
+     */
+    async yellowcardWebhook(req: Request & Record<string, any>, res: Response) {
+        try {
+            const outcome = await handleYellowCardPayoutWebhook(req.body);
+            logger.info(`Yellow Card payout webhook outcome=${outcome}`);
+            return res.status(200).json({ received: true, outcome });
+        } catch (error: any) {
+            /**
+             * handleYellowCardPayoutWebhook is written not to throw. If
+             * it does, the delivery is lost — so it is logged loudly and
+             * still acknowledged, because a retry would hit the same bug.
+             */
+            logger.error('[YELLOW CARD WEBHOOK] handler threw', { error: error?.message });
+            return res.status(200).json({ received: true, outcome: 'FAILED' });
+        }
+    }
+
     async koraWebhook(req: Request & Record<string, any>, res: Response) {
         const signature = req.header(KORA_SIGNATURE_HEADER) ?? undefined;
 

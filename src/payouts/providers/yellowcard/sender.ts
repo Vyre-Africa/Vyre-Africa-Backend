@@ -167,47 +167,39 @@ function institutionSender(): YcSender {
 }
 
 /**
- * The end user, for a deployment filing per-customer.
+ * ── Why there is no customer-sender path ─────────────────────────────
  *
- * `dob` is required here and absent above: a company does not have one,
- * and Yellow Card's refusal for a missing dob came from a sender carrying
- * no business fields at all. Whether they still want one alongside a
- * businessId is unmeasured — if they do, it joins the institution path
- * and the question of WHOSE becomes a real one.
+ * There was one, and it was wrong.
+ *
+ * `PayoutRequest.customer` is the RECIPIENT. Kora maps it to
+ * `destination.customer`, and payout.service fills it from
+ * `recipientName(beneficiary, paymentDetail)` — the name on the account
+ * being paid. Reading it as the sender would have filed the person
+ * RECEIVING the money as the person sending it, which is a travel-rule
+ * misstatement in the worst available direction and would have looked
+ * entirely plausible in the request body.
+ *
+ * It never ran: Vyre files as an institution, so the sender has always
+ * come from configuration. But it compiled, it was tested, and the tests
+ * asserted the wrong thing confidently.
+ *
+ * A per-customer filing is still a coherent thing to want. It needs the
+ * SENDER's identity threaded through PayoutRequest — which nothing
+ * carries today — rather than borrowing a field that means something
+ * else. So this refuses instead of guessing which person it has.
  */
-function customerSender(customer: PayoutCustomer, payoutCountry: string): YcSender {
-    const phone = (customer.phone ?? '').trim();
-    const dob = (customer.dob ?? '').trim();
-
-    if (!phone) {
-        throw new PayoutError('INVALID_REQUEST', 'Yellow Card needs the sender\'s phone number.', {
-            detail: 'customer.phone is required in international format (+234…). ' +
-                'Yellow Card refuses with "missing phone in sender".',
-        });
-    }
-
-    if (!dob) {
-        throw new PayoutError('INVALID_REQUEST', 'Yellow Card needs the sender\'s date of birth.', {
-            detail: 'customer.dob is required, as ISO YYYY-MM-DD. Yellow Card refuses with ' +
-                '"missing dob in sender". It forms part of their travel-rule record.',
-        });
-    }
-
-    return {
-        name: customer.name,
-        email: customer.email,
-        phone,
-        dob: toYcDob(dob),
-        /**
-         * The sender's own country, falling back to the payout's — which
-         * is wrong for every cross-border payment and is why a caller
-         * should set it. A Nigerian paying an M-PESA wallet is in NG.
-         */
-        country: (customer.country ?? payoutCountry).toUpperCase(),
-        ...(customer.address ? { address: customer.address } : {}),
-        ...(customer.idNumber ? { idNumber: customer.idNumber } : {}),
-        ...(customer.idType ? { idType: customer.idType } : {}),
-    };
+function customerSender(_customer: PayoutCustomer, _payoutCountry: string): YcSender {
+    throw new PayoutError(
+        'INVALID_REQUEST',
+        'Yellow Card cannot file a per-customer sender yet.',
+        {
+            detail:
+                'YELLOWCARD_SENDER_MODE=customer is not supported: PayoutRequest.customer is ' +
+                'the RECIPIENT, so using it as the sender would file the payee as the payer. ' +
+                'Filing per customer needs the sender\'s own identity on the request. Use ' +
+                'institution mode.',
+        },
+    );
 }
 
 export function buildSender(

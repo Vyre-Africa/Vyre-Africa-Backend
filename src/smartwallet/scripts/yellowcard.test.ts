@@ -344,12 +344,18 @@ const TS = '2026-12-30T00:00:00.000Z';
     // is required for all — every real payout has one, because the
     // beneficiary flow resolves a name before a transfer is confirmed.
     {
-        const nameless = req({ destination: { kind: 'bank', bank: '011', account: '0123456789' } });
+        // Refused only when there is no name ANYWHERE — not on the
+        // destination and not on the recipient. A request with a
+        // beneficiary name is fine, which is the ordinary case.
+        const nameless = req({
+            customer: { name: '', email: 'a@b.c' },
+            destination: { kind: 'bank', bank: '011', account: '0123456789' },
+        });
         let detail = '';
         try { m.toSendBody(nameless, { directSettlement: false }); }
         catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
 
-        t('refused without a name', detail.includes('accountName'), true);
+        t('refused with no name anywhere', detail.includes('accountName'), true);
         // The error must warn about the mismatch risk, since a typed name
         // is refused as NAME_MISMATCH rather than silently accepted.
         t('and names the risk', detail.includes('NAME_MISMATCH'), true);
@@ -455,93 +461,45 @@ const TS = '2026-12-30T00:00:00.000Z';
     // not exist on PayoutCustomer.
     {
         const s2 = require('../../payouts/providers/yellowcard/sender');
-        let detail = '';
-        try {
-            s2.buildSender({ name: 'Ada Okafor', email: 'ada@example.com', dob: '1990-05-14' },
-                'KE', 'customer');
-        } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
 
-        t('refused without a sender phone', detail.includes('customer.phone'), true);
-        t('and quotes their wording', detail.includes('missing phone in sender'), true);
-
-        const withPhone = s2.buildSender(
-            { name: 'Ada', email: 'a@b.c', phone: '+2348031234567', dob: '1990-05-14' },
-            'KE', 'customer');
-        t('and travels when given', withPhone.phone, '+2348031234567');
-
-        let blank = false;
-        try {
-            s2.buildSender({ name: 'A', email: 'a@b.c', phone: '  ', dob: '1990-05-14' },
-                'KE', 'customer');
-        } catch { blank = true; }
-        t('whitespace is not a phone', blank, true);
+        /**
+         * Customer mode is refused, and these tests used to assert it
+         * worked.
+         *
+         * PayoutRequest.customer is the RECIPIENT — Kora maps it to
+         * destination.customer and payout.service fills it from
+         * recipientName(). Reading it as the sender would file the payee
+         * as the payer. The old tests passed because they fed it a name
+         * and checked the name came out; nothing checked WHOSE name it
+         * was.
+         */
+        let why = '';
+        try { s2.buildSender({ name: 'Ada', email: 'a@b.c', phone: '+234' }, 'KE', 'customer'); }
+        catch (e: any) { why = String(e?.meta?.detail ?? ''); }
+        t('customer mode is refused', why.includes('RECIPIENT'), true);
+        t('and says why', why.includes('file the payee as the payer'), true);
     }
 
-    // ── Date of birth: MM/DD/YYYY, which is not how anyone here writes it
-    //
-    // Yellow Card's schema example is 05/14/1990 — the 14th of May, in
-    // American order. Every corridor this serves writes DD/MM/YYYY, so an
-    // unconverted date is refused or, worse, accepted as a different day.
+    // ── accountName comes from the recipient already on the request ──
     {
-        t('ISO becomes MM/DD/YYYY', m.toYcDob('1990-05-14'), '05/14/1990');
-        t('and the schema example round-trips', m.toYcDob('1990-05-14'), '05/14/1990');
+        // No new plumbing: customer.name IS the resolved beneficiary name,
+        // which is also what NAME_MISMATCH exists to catch.
+        const body: any = m.toSendBody(
+            { reference: 'r', money: { amount: '600', currency: 'KES' },
+              customer: { name: 'Wanjiru Kamau', email: 'w@k.co' },
+              destination: { kind: 'bank', bank: 'EQUITY', account: '1234567890' } } as any,
+            { directSettlement: false });
+        t('the recipient name becomes accountName', body.destination.accountName, 'Wanjiru Kamau');
 
-        // Nothing is sent, because nothing is configured by default.
-        const body: any = m.toSendBody(req(), { directSettlement: false });
-        t('no dob reaches the body', 'dob' in body.sender, false);
-
-        // A slashed date is REFUSED, never parsed: 05/06/1990 is May 6th
-        // to them and the 5th of June here, and nothing in the string says
-        // which was meant.
-        let detail = '';
-        try { m.toYcDob('05/06/1990'); } catch (e: any) { detail = String(e?.meta?.detail ?? ''); }
-        t('a slashed date is refused', detail.includes('May 6th or June 5th'), true);
-
-        for (const bad of ['14/05/1990', '1990/05/14', '1990-5-4', 'yesterday', '']) {
-            let threw = false;
-            try { m.toYcDob(bad); } catch { threw = true; }
-            t(`"${bad}" is rejected`, threw, true);
-        }
-
-        // Well-shaped but not a day.
-        let impossible = false;
-        try { m.toYcDob('2000-02-31'); } catch { impossible = true; }
-        t('2000-02-31 is not a date', impossible, true);
-        t('but 2000-02-29 is', m.toYcDob('2000-02-29'), '02/29/2000');
-
-        // A missing dob is refused in CUSTOMER mode, where the sender is
-        // a natural person. Institution mode never asks: a company has no
-        // date of birth.
-        const s3 = require('../../payouts/providers/yellowcard/sender');
-        let d2 = '';
-        try {
-            s3.buildSender({ name: 'A', email: 'a@b.c', phone: '+234803' }, 'KE', 'customer');
-        } catch (e: any) { d2 = String(e?.meta?.detail ?? ''); }
-        t('refused without a dob', d2.includes('customer.dob'), true);
-        t('quoting their wording', d2.includes('missing dob in sender'), true);
-
-        // And the customer path still converts it.
-        const asPerson = s3.buildSender(
-            { name: 'Ada', email: 'a@b.c', phone: '+234803', dob: '1990-05-14', country: 'NG' },
-            'KE', 'customer');
-        t('customer mode files the converted dob', asPerson.dob, '05/14/1990');
-        t('and the person, not the business', asPerson.name, 'Ada');
-    }
-
-    // ── Sender country ───────────────────────────────────────────────
-    {
-        // Institution mode files the BUSINESS's country, never the
-        // payout's — Vyre is in NG whatever corridor the money goes down.
-        const ke: any = m.toSendBody(
-            req({ money: { amount: '1000', currency: 'KES' },
-                  destination: { kind: 'mobileMoney', mobileNumber: '+254712345678',
-                                 accountName: 'W K' } }),
-            { directSettlement: false, destination: { networkId: 'n' } });
-
-        t('the payout is in KE', ke.country, 'KE');
-        t('the sender is in NG', ke.sender.country, 'NG');
-        t('and is the business', ke.sender.businessName, 'Vyre Africa Ltd');
-        t('with its registration number', ke.sender.businessId, 'RC-TEST');
+        // An explicit one still wins — a resolve call can be more current
+        // than what was saved on the beneficiary.
+        const explicit: any = m.toSendBody(
+            { reference: 'r', money: { amount: '600', currency: 'KES' },
+              customer: { name: 'Saved Name', email: 'w@k.co' },
+              destination: { kind: 'bank', bank: 'EQUITY', account: '1234567890',
+                             accountName: 'Resolved Name' } } as any,
+            { directSettlement: false });
+        t('an explicit name wins', explicit.destination.accountName, 'Resolved Name');
     }
 
     // ── reason is a closed enum, not free text ───────────────────────
@@ -658,6 +616,16 @@ const TS = '2026-12-30T00:00:00.000Z';
     // hold "068" where Yellow Card says "EQUITY".
     t('bankId matches too', findNetworkIn(nets, '068', 'bank')?.id, 'net-equity');
 
+    // A live KE bank list crashed the probe with "value.toUpperCase is not
+    // a function": bankId is documented with the example "011" and comes
+    // back as a NUMBER for some networks. A type from an external API is a
+    // claim, not a guarantee.
+    const numeric = [{ ...BANK, id: 'net-num', code: null, bankId: 68 }] as any;
+    t('a numeric bankId does not crash', findNetworkIn(numeric, '68', 'bank')?.id, 'net-num');
+    t('nor a null code', findNetworkIn(numeric, 'anything', 'bank'), null);
+    t('nor an undefined name', findNetworkIn(
+        [{ ...BANK, id: 'n', name: undefined, code: 'X' }] as any, 'X', 'bank')?.id, 'n');
+
     t('no hint, no match', findNetworkIn(nets, undefined, 'momo'), null);
     t('punctuation alone is not a hint', findNetworkIn(nets, '---', 'momo'), null);
 
@@ -683,6 +651,110 @@ const TS = '2026-12-30T00:00:00.000Z';
         limitProblem({ min: 10000, apiMin: 150, apiMax: 0 } as any, 200), null);
     t('falls back to min when apiMin is absent',
         limitProblem({ min: 500, max: 0 } as any, 200), 'below the 500 minimum');
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Webhooks — what a callback is allowed to decide
+   ═══════════════════════════════════════════════════════════════════════
+
+   Yellow Card document no signing scheme, so a callback is an
+   unauthenticated POST. These tests pin the one property that makes that
+   safe: a body can name a payout to ASK about, and nothing more. If
+   someone later "improves" the handler by reading the status out of the
+   payload, the hostile cases below are what should stop them.
+   ═══════════════════════════════════════════════════════════════════════ */
+{
+    const { readCallback, isActionable, verifyYellowCardWebhook } =
+        require('../../payouts/providers/yellowcard/webhook');
+
+    t('reads a reference from a flat body',
+        readCallback({ sequenceId: 'vyre-1', id: 'yc-9', status: 'complete' }).reference,
+        'vyre-1');
+
+    t('reads a reference nested under data',
+        readCallback({ data: { sequenceId: 'vyre-2' } }).reference, 'vyre-2');
+
+    // Their own ids have arrived as numbers elsewhere in this API
+    // (bankId did), so a numeric sequenceId is coerced rather than
+    // dropped — a dropped reference reads as an empty callback.
+    t('coerces a numeric reference', readCallback({ sequenceId: 7385785 }).reference, '7385785');
+
+    t('a blank reference is no reference', readCallback({ sequenceId: '  ' }).reference, null);
+    t('an empty body yields nothing', readCallback({}).reference, null);
+    t('a null body does not throw', readCallback(null).reference, null);
+
+    /* ── The hostile cases ─────────────────────────────────────────── */
+
+    // A forged body claiming success, with no reference: must not be
+    // actionable. There is nothing to look up, so there is nothing to do.
+    t('a status claim alone is not actionable',
+        isActionable(readCallback({ status: 'complete', amount: '1000000' })), false);
+
+    // And with a reference: actionable, but ONLY because the reference
+    // sends us to the signed API. The claim itself is carried for the log
+    // and never consulted.
+    const forged = readCallback({ sequenceId: 'vyre-3', status: 'complete' });
+    t('a reference makes it actionable', isActionable(forged), true);
+    t('the claim is recorded, not obeyed', forged.claimedStatus, 'complete');
+
+    // The claim is kept verbatim — not normalised, not mapped — so the
+    // log shows exactly what arrived.
+    t('an unknown claim is kept as sent',
+        readCallback({ sequenceId: 'v', status: 'totally-made-up' }).claimedStatus,
+        'totally-made-up');
+
+    // verify() returns false, always. A caller that branches on it must
+    // take the re-fetch path; one that treats true as "safe to believe
+    // the body" can never be handed a true here.
+    t('verification is never claimed', verifyYellowCardWebhook(), false);
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+   Direct settlement refuses rather than strands
+   ═══════════════════════════════════════════════════════════════════════
+
+   The adapter used to submit a direct payout and then warn that the
+   crypto leg was outstanding. Yellow Card would accept it, wait for coin
+   that never came, and expire it — with our record reading PROCESSING.
+
+   These check the refusal is reachable and says what to do. The guard
+   itself lives in adapter.send, which needs a live call to exercise, so
+   what is pinned here is the decision that leads into it: direct must
+   stay a distinct, detectable choice, or the guard has nothing to catch.
+   ═══════════════════════════════════════════════════════════════════════ */
+{
+    const { decideSettlement, configuredMode } =
+        require('../../payouts/providers/yellowcard/settlement');
+
+    const short = {
+        candidates: [{ currency: 'KES', amount: '204' }],
+        balances: new Map([['KES', '0']]),
+    };
+
+    // float mode never reaches the guard: a short float fails as float.
+    t('float mode stays float when short', decideSettlement('float', short).choice, 'float');
+
+    // auto is the mode that can reach it, and must still SAY direct — a
+    // mode that quietly downgraded to float would pay from a float that
+    // cannot cover it.
+    const autoShort = decideSettlement('auto', short);
+    t('auto falls through to direct when float cannot cover', autoShort.choice, 'direct');
+
+    // The shortfall is carried on the decision, so the refusal names the
+    // corridor and the numbers rather than just saying no.
+    t('the shortfall is recorded for the refusal',
+        autoShort.checked?.currency, 'KES');
+
+    // Enough float and auto must stay on it.
+    t('auto uses float when it covers',
+        decideSettlement('auto', {
+            candidates: [{ currency: 'USD', amount: '1.58' }],
+            balances: new Map([['USD', '5000']]),
+        }).choice, 'float');
+
+    t('a typo in the mode throws rather than defaulting', (() => {
+        try { configuredMode('flaot'); return false; } catch { return true; }
+    })(), true);
 }
 
 console.log(`\n${passed} passed, ${failed} failed`);

@@ -155,6 +155,21 @@ router.post(
   payoutController.koraWebhook)
 ;
 
+//
+// Yellow Card callbacks.
+//
+// UNAUTHENTICATED — and unavoidably so: Yellow Card document no signing
+// scheme for webhooks. The handler reads only an identifier from the body
+// and re-fetches the payout over the signed API, so a forged POST costs
+// one wasted lookup and can never mark anything paid.
+//
+// Not in express.raw() for the same reason as Kora's: there is no
+// signature to compute over the raw bytes.
+router.post(
+  '/webhook/yellowcard',
+  payoutController.yellowcardWebhook)
+;
+
 router.post(
   '/webhook/didit', 
   diditController.diditWebhook
