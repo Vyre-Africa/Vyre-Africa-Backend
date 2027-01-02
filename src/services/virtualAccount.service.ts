@@ -4,6 +4,7 @@ import { Prisma } from '@prisma/client';
 import prisma from '../config/prisma.client';
 import config from '../config/env.config';
 import { Decimal } from 'decimal.js';
+import { DecimalUtil } from './decimal.util';
 import { 
     LedgerEntryType,
     TransactionType, 
@@ -511,7 +512,7 @@ class VirtualAccountService {
         // inside ONE shared transaction. If either step fails, BOTH roll
         // back together — no more possibility of an orphaned, permanently
         // frozen block with no VirtualTransaction to ever release it.
-        return await prisma.$transaction(async (tx) => {
+        const held = await prisma.$transaction(async (tx) => {
  
             await tx.$queryRaw`
                 SELECT id FROM "VirtualAccount"
@@ -555,14 +556,109 @@ class VirtualAccountService {
             });
  
             return { transaction, block };
- 
+
         }, { isolationLevel: 'Serializable' });
+
+        // Outside the transaction on purpose: the hold is the thing that must
+        // be atomic, and a cache write has no business being able to abort it.
+        await this.syncWalletCache(held.block.walletId!);
+
+        return held;
     }
 
     // Called once Nuvion's outflows.completed webhook confirms the
     // payout genuinely landed. THIS is the point the debit becomes
     // real and permanent — funds move from the user to admin's pooled
     // wallet via transferFromBlock, ready for later replenishment.
+    /**
+     * ── Mirror the ledger onto the row the app actually reads ────────────
+     *
+     * There are TWO balance stores in this system and they are not the same
+     * table:
+     *
+     *   VirtualAccount.balance / .available / .frozen
+     *       The ledger. Every movement in this file writes here, inside a
+     *       serializable transaction with the row locked FOR UPDATE. This is
+     *       the number that decides whether a payout is allowed to happen.
+     *
+     *   Wallet.accountBalance / .availableBalance
+     *       A CACHE of the above, and what `balance.service.ts` reads to
+     *       answer GET /user/balance — the home total, the wallets page, the
+     *       per-currency cards. Nothing the customer ever sees comes from
+     *       VirtualAccount directly.
+     *
+     * Before this existed, the payout path updated the first and never the
+     * second. The money really did leave — block created, funds transferred
+     * to the admin account, VirtualAccount.balance decremented — and the app
+     * went on showing the pre-payout figure, because the only thing that
+     * refreshed the cache was `walletService.getAccount()` on the wallet
+     * DETAIL route. Open the wallet and the number corrected itself; look at
+     * the home screen and it never did. There is no periodic reconcile job,
+     * so the stale value could sit there indefinitely.
+     *
+     * Worth being precise about what that was and was not: it was never a
+     * double-spend. `initiateGlobalPayoutBlock` checks
+     * `VirtualAccount.available`, not the cache, so a second payout was
+     * always measured against the true ledger and a customer could not
+     * overdraw by trusting the stale figure. It was a lie on the screen, not
+     * a hole in the ledger — but a balance that does not move after money
+     * leaves is the single most alarming thing a payments app can show, and
+     * it destroys trust faster than an outage.
+     *
+     * ── Why storage rounding and not display rounding ────────────────────
+     *
+     * `getAccount()` wrote `roundForDisplay` into these columns, which are
+     * Decimal(20,8). For USDC, USD, NGN, BTC and ETH display and storage
+     * precision agree, so nothing was lost. For SOL, TRX, MATIC, XRP, DOGE
+     * and ADA they do NOT: display is 2 and storage is 6, so every visit to
+     * the wallet detail screen truncated four decimals off the cached
+     * balance. `roundForStorage` is the right function for a storage column,
+     * and `getAccount()` now uses it too — two paths writing one column must
+     * agree, or this file has simply moved the disagreement somewhere else.
+     *
+     * ── Never throws ─────────────────────────────────────────────────────
+     *
+     * A failed cache write must not roll back a real payout. The recipient
+     * has their money; the worst case here is the stale number we already
+     * had. It logs loudly instead, in the same register as the ledger-repair
+     * marker above it, because a silent failure is a balance that never
+     * comes right.
+     */
+    async syncWalletCache(accountId: string): Promise<void> {
+        try {
+            const [account, wallet] = await Promise.all([
+                prisma.virtualAccount.findUnique({ where: { id: accountId } }),
+                prisma.wallet.findUnique({
+                    where: { id: accountId },
+                    select: { id: true, currency: { select: { ISO: true } } },
+                }),
+            ]);
+
+            // A VirtualAccount with no Wallet row is an admin or treasury
+            // account. Those have no customer looking at them and nothing to
+            // cache, so this is a normal exit, not a failure.
+            if (!account || !wallet) return;
+
+            const iso = wallet.currency?.ISO ?? 'USDC';
+
+            await prisma.wallet.update({
+                where: { id: accountId },
+                data: {
+                    accountBalance: DecimalUtil.roundForStorage(account.balance.toString(), iso).toString(),
+                    availableBalance: DecimalUtil.roundForStorage(account.available.toString(), iso).toString(),
+                    updatedAt: new Date(),
+                },
+            });
+        } catch (error) {
+            logger.error(
+                '[BALANCE CACHE — STALE] Ledger moved but the Wallet row did not follow. ' +
+                'The ledger is correct and spending is safe; the displayed balance is not. ' +
+                'Opening the wallet detail screen will repair it.',
+                { accountId, error: (error as Error).message },
+            );
+        }
+    }
+
     async completeGlobalPayoutBlock(payload: {
         transactionId: string;
         blockId: string;
@@ -619,6 +715,9 @@ class VirtualAccountService {
             data: { status: 'COMPLETED', completedAt: new Date(), externalRef },
         });
 
+        // The money has left. Make the number the customer is looking at say so.
+        await this.syncWalletCache(block.walletId);
+
         return result;
     }
     
@@ -646,7 +745,12 @@ class VirtualAccountService {
             where: { id: transactionId },
             data: { status: 'FAILED', failureReason: reason },
         });
- 
+
+        // The hold released, so `available` climbed back. Without this the
+        // customer is told their funds were returned by a push notification
+        // while the screen still shows them locked.
+        if (block.walletId) await this.syncWalletCache(block.walletId);
+
         return updated;
     }
  

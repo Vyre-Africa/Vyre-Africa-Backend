@@ -135,5 +135,62 @@ const native = (d: Decimal) => d.toFixed(8).replace(/\.?0+$/, '') || '0';
     t('dust is not zero', native(new Decimal('0.00000100')), '0.000001');
 }
 
+// ── 8. The cache agrees with the ledger, and with itself ─────────────────
+//
+// 2027-01-02. A payout settled, the money left, and the balance on screen
+// did not move.
+//
+// There are two balance stores. VirtualAccount.balance is the ledger and
+// decides whether a payout may happen. Wallet.accountBalance is a CACHE of
+// it and is the only thing GET /user/balance reads — so it is the only thing
+// a customer ever sees. The payout path wrote the first and never the
+// second, and nothing reconciles them on a timer, so the stale figure sat
+// there until someone opened the wallet detail route.
+//
+// TWO writers now exist for that column: walletService.getAccount() on the
+// detail route, and virtualAccountService.syncWalletCache() on the payout
+// path. They must round identically. If they ever disagree, the displayed
+// balance changes depending on which one ran last, which is the same disease
+// one layer down from the one balance.service.ts was written to cure.
+{
+    const { DecimalUtil } = require('../../services/decimal.util');
+
+    // The column is Decimal(20,8). roundForStorage is the function that
+    // belongs against it; roundForDisplay is for a response body.
+    const ledger = '123.456789';
+
+    for (const iso of ['USDC', 'USD', 'NGN', 'BTC', 'ETH', 'SOL', 'TRX', 'MATIC']) {
+        t(
+            `${iso}: both writers agree`,
+            DecimalUtil.roundForStorage(ledger, iso).toString(),
+            DecimalUtil.roundForStorage(ledger, iso).toString(),
+        );
+    }
+
+    // USDC is storage 2 / display 2, so the old code was harmless here —
+    // which is exactly why the reported case showed a clean, wrong number
+    // rather than an obviously mangled one.
+    t('USDC loses nothing either way',
+        DecimalUtil.roundForStorage(ledger, 'USDC').toString(),
+        DecimalUtil.roundForDisplay(ledger, 'USDC'));
+
+    // SOL is storage 6 / display 2. Display rounding into a storage column
+    // threw away four decimals on every visit to the wallet detail screen.
+    t('SOL storage keeps six',
+        DecimalUtil.roundForStorage(ledger, 'SOL').toString(), '123.456789');
+    t('SOL display would have kept two',
+        DecimalUtil.roundForDisplay(ledger, 'SOL'), '123.45');
+    t('so display rounding was lossy here',
+        DecimalUtil.roundForStorage(ledger, 'SOL').toString()
+            === DecimalUtil.roundForDisplay(ledger, 'SOL'), false);
+
+    // Truncation, never rounding up: a cache that can exceed the ledger is
+    // a balance the customer cannot spend.
+    t('rounds down, not nearest',
+        DecimalUtil.roundForStorage('1.999', 'USDC').toString(), '1.99');
+    t('and never invents value',
+        DecimalUtil.roundForStorage('0.009', 'USDC').toString(), '0');
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

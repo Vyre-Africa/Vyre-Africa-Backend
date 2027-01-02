@@ -1613,16 +1613,32 @@ class WalletService
             // const result = tatumResponse.data;
             const currencyISO = wallet.currency?.ISO || 'USDC';
 
-            // ✅ Round balances (in-memory, fast)
-            const accountBalance = DecimalUtil.roundForDisplay(
+            /**
+             * roundForSTORAGE, not roundForDisplay.
+             *
+             * These two values go straight into Wallet.accountBalance and
+             * Wallet.availableBalance, which are Decimal(20,8) storage
+             * columns — not a response body. Display rounding here truncated
+             * the cached balance of every currency whose display precision
+             * is coarser than its storage precision: SOL, TRX, MATIC, XRP,
+             * DOGE and ADA are all display 2 / storage 6, so four decimals
+             * were lost on each visit to this route. USDC, USD, NGN, BTC and
+             * ETH were unaffected, their two precisions being equal.
+             *
+             * virtualAccountService.syncWalletCache() writes the same two
+             * columns from the same ledger fields on the payout path. Two
+             * writers of one column must round identically or the column
+             * changes value depending on which one touched it last.
+             */
+            const accountBalance = DecimalUtil.roundForStorage(
                 account.balance || 0,
                 currencyISO
-            );
+            ).toString();
 
-            const availableBalance = DecimalUtil.roundForDisplay(
+            const availableBalance = DecimalUtil.roundForStorage(
                 account.available || 0,
                 currencyISO
-            );
+            ).toString();
 
             // ✅ Single update with all data
             return await prisma.wallet.update({
