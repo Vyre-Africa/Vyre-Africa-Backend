@@ -321,6 +321,11 @@ class VirtualAccountService {
             const block = await tx.block.create({
                 data: {
                     walletId: account.id,
+                    // Block.walletId and Block.virtualAccountId are the same
+                    // id — VirtualAccount.id IS Wallet.id in this schema — but
+                    // both relations exist and only one was ever written, so a
+                    // join from the account side found nothing. Set both.
+                    virtualAccountId: account.id,
                     amount: totalDebit,
                     description: `Bank withdrawal pending - ${reference}`,
                     active: true,
@@ -341,6 +346,14 @@ class VirtualAccountService {
                     bankDetails,
                     metadata
                 }
+            });
+
+            // The link is circular — the transaction needs block.id at
+            // creation, so the block can only learn the transaction's id
+            // afterwards. Same transaction, so the pair is never half-linked.
+            await tx.block.update({
+                where: { id: block.id },
+                data: { virtualTransactionId: transaction.id },
             });
 
             // Freeze funds
@@ -527,12 +540,16 @@ class VirtualAccountService {
             const block = await tx.block.create({
                 data: {
                     walletId: wallet.id,
+                    // Same id as walletId — VirtualAccount.id IS Wallet.id —
+                    // but both relations exist and only one was written, so a
+                    // join from the account side found nothing.
+                    virtualAccountId: wallet.id,
                     amount: decimalAmount,
                     description: `Global payout pending - ${reference}`,
                     active: true,
                 },
             });
- 
+
             await tx.virtualAccount.update({
                 where: { id: wallet.id },
                 data: {
@@ -540,7 +557,7 @@ class VirtualAccountService {
                     available: { decrement: decimalAmount },
                 },
             });
- 
+
             const transaction = await tx.virtualTransaction.create({
                 data: {
                     fromAccountId: wallet.id,
@@ -554,7 +571,15 @@ class VirtualAccountService {
                     metadata,
                 },
             });
- 
+
+            // Circular link: the transaction needs block.id at creation, so
+            // the block learns the transaction's id afterwards. Inside the
+            // same transaction, so the pair is never half-linked.
+            await tx.block.update({
+                where: { id: block.id },
+                data: { virtualTransactionId: transaction.id },
+            });
+
             return { transaction, block };
 
         }, { isolationLevel: 'Serializable' });
@@ -1271,6 +1296,11 @@ class VirtualAccountService {
             const block = await tx.block.create({
                 data: {
                     walletId: accountId,
+                    // Generic hold with no transaction of its own, so there is
+                    // no virtualTransactionId to set here — the caller owns
+                    // whatever this hold is for. The account link still gets
+                    // written, which is what makes the hold findable.
+                    virtualAccountId: accountId,
                     amount: decimalAmount,
                     description,
                     active: true,
@@ -1969,10 +1999,22 @@ class VirtualAccountService {
             const block = await tx.block.create({
                 data: {
                     walletId: virtualAccountId,
+                    virtualAccountId,
+                    // This path creates the transaction BEFORE the block, so
+                    // unlike the other three it can be linked inline.
+                    virtualTransactionId: transaction.id,
                     amount: totalDebit,
                     description: `Crypto withdrawal pending - ${reference}`,
                     active: true,
                 }
+            });
+
+            // And the reverse link, which this path never wrote either — a
+            // crypto withdrawal's block and transaction were connected in
+            // NEITHER direction, so neither could be found from the other.
+            await tx.virtualTransaction.update({
+                where: { id: transaction.id },
+                data: { blockId: block.id },
             });
 
             // Move from available to frozen
